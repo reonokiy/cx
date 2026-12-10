@@ -1,75 +1,147 @@
 import {
+  flexRender,
+  getCoreRowModel,
+  useReactTable,
+  type VisibilityState,
+} from "@tanstack/react-table"
+import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  Columns3,
   Download,
+  Inbox,
   RefreshCw,
   RotateCcw,
   Search,
   X,
 } from "lucide-react"
-import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
+import { ButtonGroup } from "@/components/ui/button-group"
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import {
+  Empty,
+  EmptyContent,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty"
+import { Field, FieldLabel } from "@/components/ui/field"
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group"
-import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { DataTable } from "@/components/data-table/data-table"
-import { PageHeader } from "@/components/shared/page-header"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import {
   createAuditColumns,
   getAuditColumnLabels,
 } from "@/features/audit/audit-columns"
 import { AuditDetailSheet } from "@/features/audit/audit-detail-sheet"
 import { useAuditPageQuery } from "@/hooks/use-console-queries"
+import type { AppRoute } from "@/hooks/use-hash-route"
 import {
   getErrorMessage,
   type AuditEntry,
   type AuditQueryParams,
 } from "@/lib/api"
-import {
-  exportAuditAsCsv,
-  exportAuditAsJson,
-  formatLatency,
-} from "@/lib/format"
+import { exportAuditAsCsv, exportAuditAsJson } from "@/lib/format"
 import { useI18n } from "@/lib/i18n"
 import { useActiveProfile } from "@/lib/profile-context"
+import { cn } from "@/lib/utils"
+
+const SKELETON_ROW_COUNT = 6
 
 interface AuditPageProps {
   initialSearch?: string
   initialPlatform?: string
+  initialDecision?: string
+  onFilterChange?: (filters: {
+    q?: string
+    platform?: string
+    decision?: string
+  }) => void
+  onNavigate?: (route: AppRoute, params?: Record<string, string>) => void
 }
 
-export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
+export function AuditPage({
+  initialSearch,
+  initialPlatform,
+  initialDecision,
+  onFilterChange,
+  onNavigate,
+}: AuditPageProps) {
   const { activeProfile, activeProfileMeta } = useActiveProfile()
   const { locale, t } = useI18n()
   const [searchInput, setSearchInput] = useState(initialSearch ?? "")
   const [search, setSearch] = useState(initialSearch ?? "")
   const [platform, setPlatform] = useState(initialPlatform ?? "all")
-  const [decision, setDecision] = useState("all")
+  const [decision, setDecision] = useState(
+    initialDecision === "allow" || initialDecision === "deny"
+      ? initialDecision
+      : "all"
+  )
   const [cursors, setCursors] = useState<number[]>([])
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [selected, setSelected] = useState<AuditEntry | null>(null)
+  const [columnVisibility, setColumnVisibility] = useState<VisibilityState>({
+    client_ip: false,
+  })
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) {
+        return
+      }
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      event.preventDefault()
+      searchInputRef.current?.focus()
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [])
 
   const platforms = activeProfileMeta?.platforms ?? []
 
@@ -94,6 +166,28 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
     }
   }, [initialPlatform])
 
+  useEffect(() => {
+    if (initialDecision === "allow" || initialDecision === "deny") {
+      setDecision(initialDecision)
+      setCursors([])
+    }
+  }, [initialDecision])
+
+  function syncUrlFilters(next: {
+    search?: string
+    platform?: string
+    decision?: string
+  }) {
+    const q = next.search !== undefined ? next.search : search
+    const p = next.platform !== undefined ? next.platform : platform
+    const d = next.decision !== undefined ? next.decision : decision
+    onFilterChange?.({
+      q: q || undefined,
+      platform: p !== "all" ? p : undefined,
+      decision: d !== "all" ? d : undefined,
+    })
+  }
+
   const queryParams = useMemo<AuditQueryParams>(() => {
     const params: AuditQueryParams = {}
     if (activeProfile) params.profile = activeProfile
@@ -117,24 +211,28 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
   )
   const columnLabels = useMemo(() => getAuditColumnLabels(locale), [locale])
 
-  const pageStats = useMemo(() => {
-    const deny = events.filter((e) => e.decision === "deny").length
-    const avgLatency =
-      events.length > 0
-        ? Math.round(
-            events.reduce((acc, ev) => acc + ev.latency_ms, 0) / events.length
-          )
-        : null
-    return { total: events.length, deny, avgLatency }
-  }, [events])
+  const table = useReactTable({
+    data: events,
+    columns,
+    state: { columnVisibility },
+    onColumnVisibilityChange: setColumnVisibility,
+    getCoreRowModel: getCoreRowModel(),
+  })
+
+  const hideableColumns = table
+    .getAllColumns()
+    .filter((column) => column.getCanHide())
+  const visibleColumns = table.getVisibleLeafColumns()
 
   const hasActiveFilters =
     platform !== "all" || decision !== "all" || search.length > 0
 
   function handleSearchSubmit(event: FormEvent) {
     event.preventDefault()
-    setSearch(searchInput.trim())
+    const trimmed = searchInput.trim()
+    setSearch(trimmed)
     setCursors([])
+    syncUrlFilters({ search: trimmed })
   }
 
   function resetFilters() {
@@ -143,122 +241,45 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
     setPlatform("all")
     setDecision("all")
     setCursors([])
+    syncUrlFilters({ search: "", platform: "all", decision: "all" })
   }
 
   return (
-    <div className="flex flex-col gap-5">
-      <PageHeader
-        title={t("nav.audit")}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2 px-1">
-              <Switch
-                id="audit-auto-refresh"
-                checked={autoRefresh}
-                onCheckedChange={setAutoRefresh}
-                disabled={cursors.length > 0}
-              />
-              <Label
-                htmlFor="audit-auto-refresh"
-                className="cursor-pointer text-xs font-normal text-muted-foreground"
-              >
-                {t("audit.autoRefresh")}
-              </Label>
-            </div>
+    <div className="flex flex-col gap-6">
+      {auditQuery.isError && (
+        <Alert variant="destructive" role="alert">
+          <CircleAlert />
+          <AlertDescription>
+            {getErrorMessage(auditQuery.error)}
+          </AlertDescription>
+        </Alert>
+      )}
 
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={events.length === 0}
-                >
-                  <Download />
-                  {t("common.export")}
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => exportAuditAsCsv(events)}>
-                  {t("audit.exportCsv")}
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => exportAuditAsJson(events)}>
-                  {t("audit.exportJson")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setCursors([])
-                void auditQuery.refetch()
-              }}
-              disabled={auditQuery.isFetching}
-            >
-              <RefreshCw
-                className={auditQuery.isFetching ? "animate-spin" : undefined}
-              />
-              {t("common.refresh")}
-            </Button>
-          </div>
-        }
-      />
-
-      <Card className="min-w-0 gap-0 overflow-hidden py-0 shadow-xs">
-        {auditQuery.isError && (
-          <div className="border-b p-4 sm:px-5">
-            <Alert variant="destructive" role="alert">
-              <CircleAlert />
-              <AlertDescription>
-                {getErrorMessage(auditQuery.error)}
-              </AlertDescription>
-            </Alert>
-          </div>
-        )}
-
-        <DataTable
-          columns={columns}
-          data={events}
-          loading={auditQuery.isLoading}
-          enableColumnVisibility
-          columnLabels={columnLabels}
-          initialColumnVisibility={{ client_ip: false }}
-          onRowClick={(entry) => setSelected(entry)}
-          selectedRowId={(entry) => selected?.id === entry.id}
-          emptyTitle={t("audit.emptyTitle")}
-          emptyDescription={
-            hasActiveFilters ? t("audit.emptyFiltered") : t("audit.emptyIdle")
-          }
-          emptyAction={
-            hasActiveFilters ? (
-              <Button variant="outline" size="sm" onClick={resetFilters}>
-                <RotateCcw />
-                {t("common.resetFilters")}
-              </Button>
-            ) : undefined
-          }
-          toolbar={
-            <>
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+            <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto sm:flex-1">
               <form
                 onSubmit={handleSearchSubmit}
-                className="w-full min-w-[200px] sm:max-w-xs"
+                className="w-full sm:w-64 md:w-72"
               >
-                <InputGroup className="h-8">
+                <InputGroup>
                   <InputGroupAddon>
-                    <Search className="size-3.5" aria-hidden="true" />
+                    <Search aria-hidden="true" />
                   </InputGroupAddon>
                   <InputGroupInput
+                    ref={searchInputRef}
                     placeholder={t("audit.searchPlaceholder")}
                     aria-label={t("audit.searchAria")}
                     value={searchInput}
                     maxLength={120}
+                    className="text-xs"
                     onChange={(e) => {
                       const next = e.target.value
                       setSearchInput(next)
                       if (!next) {
                         setSearch("")
                         setCursors([])
+                        syncUrlFilters({ search: "" })
                       }
                     }}
                   />
@@ -272,17 +293,13 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
                           setSearchInput("")
                           setSearch("")
                           setCursors([])
+                          syncUrlFilters({ search: "" })
                         }}
                       >
-                        <X className="size-3" />
+                        <X />
                       </InputGroupButton>
                     </InputGroupAddon>
                   )}
-                  <InputGroupAddon align="inline-end">
-                    <InputGroupButton type="submit" size="xs">
-                      {t("common.search")}
-                    </InputGroupButton>
-                  </InputGroupAddon>
                 </InputGroup>
               </form>
 
@@ -292,24 +309,26 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
                   onValueChange={(value) => {
                     setPlatform(value)
                     setCursors([])
+                    syncUrlFilters({ platform: value })
                   }}
                 >
                   <SelectTrigger
-                    size="sm"
-                    className="w-36 font-mono text-xs"
+                    className="w-32 font-mono text-xs"
                     aria-label={t("audit.filterPlatformAria")}
                   >
                     <SelectValue placeholder={t("audit.allPlatforms")} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">
-                      {t("audit.allPlatforms")}
-                    </SelectItem>
-                    {platforms.map((p) => (
-                      <SelectItem key={p.id} value={p.id} className="text-xs">
-                        {p.id === p.provider_id ? p.provider_name : p.id}
+                    <SelectGroup>
+                      <SelectItem value="all">
+                        {t("audit.allPlatforms")}
                       </SelectItem>
-                    ))}
+                      {platforms.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.id === p.provider_id ? p.provider_name : p.id}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
                   </SelectContent>
                 </Select>
               )}
@@ -317,22 +336,21 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
               <ToggleGroup
                 type="single"
                 variant="outline"
-                size="sm"
+                spacing={0}
                 value={decision}
                 onValueChange={(value) => {
                   if (!value) return
                   setDecision(value)
                   setCursors([])
+                  syncUrlFilters({ decision: value })
                 }}
                 aria-label={t("audit.filterDecisionAria")}
               >
-                <ToggleGroupItem value="all" className="text-xs">
-                  {t("common.all")}
-                </ToggleGroupItem>
-                <ToggleGroupItem value="allow" className="text-xs">
+                <ToggleGroupItem value="all">{t("common.all")}</ToggleGroupItem>
+                <ToggleGroupItem value="allow">
                   {t("common.allow")}
                 </ToggleGroupItem>
-                <ToggleGroupItem value="deny" className="text-xs">
+                <ToggleGroupItem value="deny">
                   {t("common.deny")}
                 </ToggleGroupItem>
               </ToggleGroup>
@@ -343,89 +361,322 @@ export function AuditPage({ initialSearch, initialPlatform }: AuditPageProps) {
                   variant="ghost"
                   size="sm"
                   onClick={resetFilters}
-                  className="h-8 px-2 text-xs text-muted-foreground"
                 >
-                  <X className="size-3.5" />
+                  <X data-icon="inline-start" />
                   {t("common.reset")}
                 </Button>
               )}
-            </>
-          }
-          footer={
-            <>
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
-                <span>
-                  {t("audit.pageSummary", {
-                    page: cursors.length + 1,
-                    count: pageStats.total,
-                  })}
-                </span>
-                {pageStats.deny > 0 && (
-                  <span className="text-destructive">
-                    {t("audit.denySummary", { count: pageStats.deny })}
-                  </span>
-                )}
-                {pageStats.avgLatency !== null && (
-                  <span>
-                    {t("audit.avgLatencySummary", {
-                      value: formatLatency(pageStats.avgLatency),
-                    })}
-                  </span>
-                )}
-                {cursors.length > 0 && (
-                  <Button
-                    type="button"
-                    variant="link"
-                    size="xs"
-                    className="h-auto p-0 text-xs"
-                    onClick={() => setCursors([])}
-                  >
-                    {t("audit.backToLatest")}
-                  </Button>
-                )}
-              </div>
+            </div>
 
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-end gap-3">
+              <Tooltip open={cursors.length > 0 ? undefined : false}>
+                <TooltipTrigger asChild>
+                  <Field
+                    orientation="horizontal"
+                    data-disabled={cursors.length > 0 || undefined}
+                    className="w-auto gap-2"
+                  >
+                    <Switch
+                      id="audit-auto-refresh"
+                      checked={autoRefresh}
+                      onCheckedChange={setAutoRefresh}
+                      disabled={cursors.length > 0}
+                    />
+                    <FieldLabel
+                      htmlFor="audit-auto-refresh"
+                      className="cursor-pointer text-xs font-normal text-muted-foreground"
+                    >
+                      {t("audit.autoRefresh")}
+                    </FieldLabel>
+                  </Field>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {t("audit.autoRefreshPageOneOnly")}
+                </TooltipContent>
+              </Tooltip>
+
+              <ButtonGroup>
+                {hideableColumns.length > 0 && (
+                  <DropdownMenu>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="icon-sm"
+                            aria-label={t("common.columns")}
+                          >
+                            <Columns3 />
+                          </Button>
+                        </DropdownMenuTrigger>
+                      </TooltipTrigger>
+                      <TooltipContent>{t("common.columns")}</TooltipContent>
+                    </Tooltip>
+                    <DropdownMenuContent align="end" className="w-40">
+                      <DropdownMenuGroup>
+                        {hideableColumns.map((column) => (
+                          <DropdownMenuCheckboxItem
+                            key={column.id}
+                            checked={column.getIsVisible()}
+                            onCheckedChange={(value) =>
+                              column.toggleVisibility(Boolean(value))
+                            }
+                          >
+                            {columnLabels[column.id] ?? column.id}
+                          </DropdownMenuCheckboxItem>
+                        ))}
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
+
+                <DropdownMenu>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="icon-sm"
+                          aria-label={t("common.export")}
+                          disabled={events.length === 0}
+                        >
+                          <Download />
+                        </Button>
+                      </DropdownMenuTrigger>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("common.export")}</TooltipContent>
+                  </Tooltip>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuGroup>
+                      <DropdownMenuItem onSelect={() => exportAuditAsCsv(events)}>
+                        {t("audit.exportCsv")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() => exportAuditAsJson(events)}
+                      >
+                        {t("audit.exportJson")}
+                      </DropdownMenuItem>
+                    </DropdownMenuGroup>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon-sm"
+                      aria-label={t("common.refresh")}
+                      onClick={() => {
+                        setCursors([])
+                        void auditQuery.refetch()
+                      }}
+                      disabled={auditQuery.isFetching}
+                    >
+                      <RefreshCw
+                        className={cn(auditQuery.isFetching && "animate-spin")}
+                      />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t("common.refresh")}</TooltipContent>
+                </Tooltip>
+              </ButtonGroup>
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-lg border">
+            <Table aria-busy={auditQuery.isLoading || undefined}>
+              <TableHeader className="bg-muted/40">
+                {table.getHeaderGroups().map((headerGroup) => (
+                  <TableRow
+                    key={headerGroup.id}
+                    className="hover:bg-transparent"
+                  >
+                    {headerGroup.headers.map((header) => (
+                      <TableHead key={header.id}>
+                        {header.isPlaceholder
+                          ? null
+                          : flexRender(
+                              header.column.columnDef.header,
+                              header.getContext()
+                            )}
+                      </TableHead>
+                    ))}
+                  </TableRow>
+                ))}
+              </TableHeader>
+              <TableBody>
+                {auditQuery.isLoading ? (
+                  Array.from({ length: SKELETON_ROW_COUNT }).map(
+                    (_, rowIndex) => (
+                      <TableRow
+                        key={`skeleton-${rowIndex}`}
+                        className="hover:bg-transparent"
+                      >
+                        {visibleColumns.map((column) => (
+                          <TableCell key={column.id}>
+                            <Skeleton
+                              className={cn(
+                                "h-5",
+                                column.id === "actions"
+                                  ? "ml-auto w-6"
+                                  : column.id === "request"
+                                    ? "w-48 max-w-full"
+                                    : column.id === "latency_ms"
+                                      ? "ml-auto w-14"
+                                      : "w-24 max-w-full"
+                              )}
+                            />
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    )
+                  )
+                ) : table.getRowModel().rows.length === 0 ? (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell
+                      colSpan={visibleColumns.length}
+                      className="p-0 text-center"
+                    >
+                      <Empty className="py-12">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <Inbox />
+                          </EmptyMedia>
+                          <EmptyTitle>{t("audit.emptyTitle")}</EmptyTitle>
+                        </EmptyHeader>
+                        {hasActiveFilters && (
+                          <EmptyContent>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={resetFilters}
+                            >
+                              <RotateCcw data-icon="inline-start" />
+                              {t("common.resetFilters")}
+                            </Button>
+                          </EmptyContent>
+                        )}
+                      </Empty>
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  table.getRowModel().rows.map((row) => {
+                    const isSelected = selected?.id === row.original.id
+                    return (
+                      <TableRow
+                        key={row.id}
+                        data-state={isSelected ? "selected" : undefined}
+                        onClick={() => setSelected(row.original)}
+                        className="cursor-pointer"
+                      >
+                        {row.getVisibleCells().map((cell) => (
+                          <TableCell key={cell.id}>
+                            {flexRender(
+                              cell.column.columnDef.cell,
+                              cell.getContext()
+                            )}
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    )
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              {cursors.length > 0 && (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="h-auto p-0 text-muted-foreground"
+                  onClick={() => setCursors([])}
+                >
+                  {t("audit.backToLatest")}
+                </Button>
+              )}
+            </div>
+
+          <ButtonGroup>
+            <Tooltip>
+              <TooltipTrigger asChild>
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
+                  size="icon-sm"
+                  aria-label={t("audit.prevPage")}
                   disabled={cursors.length === 0 || auditQuery.isFetching}
                   onClick={() => setCursors((prev) => prev.slice(0, -1))}
                 >
                   <ChevronLeft />
-                  {t("audit.prevPage")}
                 </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t("audit.prevPage")}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
+                  size="icon-sm"
+                  aria-label={t("audit.nextPage")}
                   disabled={!auditQuery.data?.next || auditQuery.isFetching}
                   onClick={() => {
                     const nextCursor = auditQuery.data?.next
                     if (nextCursor) setCursors((prev) => [...prev, nextCursor])
                   }}
                 >
-                  {t("audit.nextPage")}
                   <ChevronRight />
                 </Button>
-              </div>
-            </>
-          }
-        />
-      </Card>
+              </TooltipTrigger>
+              <TooltipContent>{t("audit.nextPage")}</TooltipContent>
+            </Tooltip>
+          </ButtonGroup>
+        </div>
+      </div>
 
       <AuditDetailSheet
         event={selected}
         onClose={() => setSelected(null)}
         onQuickFilter={(filter) => {
+          const nextSearch =
+            filter.search !== undefined ? filter.search : search
+          const nextPlatform =
+            filter.platform !== undefined ? filter.platform : platform
           if (filter.search !== undefined) {
             setSearchInput(filter.search)
             setSearch(filter.search)
           }
+          if (filter.platform !== undefined) {
+            setPlatform(filter.platform)
+          }
           setCursors([])
           setSelected(null)
+          syncUrlFilters({ search: nextSearch, platform: nextPlatform })
         }}
+        onTestInSimulator={
+          onNavigate
+            ? (ev, openAllowRule) => {
+                if (!ev.platform_id) return
+                setSelected(null)
+                const navParams: Record<string, string> = {
+                  platform: ev.platform_id,
+                  sim_host: ev.target_host,
+                }
+                if (ev.http_method) navParams.sim_method = ev.http_method
+                if (ev.http_path) navParams.sim_path = ev.http_path
+                if (openAllowRule) navParams.sim_allow = "1"
+                onNavigate("platforms", navParams)
+              }
+            : undefined
+        }
       />
     </div>
   )

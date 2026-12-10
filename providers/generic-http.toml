@@ -11,10 +11,10 @@ length = 32
 charset = "alnum"
 
 [params]
-host = { required = true }
-header = "Authorization"
-inject_scheme = "Bearer"
-env_var = "API_TOKEN"
+host = { required = true, label = "目标域名", description = "需要注入凭据的上游服务域名，例如 api.example.com" }
+header = { default = "Authorization", label = "请求头", description = "写入真实凭据的 HTTP Header 名称" }
+inject_scheme = { default = "Bearer", label = "凭据前缀", description = "Header 值前缀（如 Bearer），留空则直接写入原始值" }
+env_var = { default = "API_TOKEN", label = "环境变量名", description = "cx exec 注入虚拟密钥到子进程时使用的变量名" }
 
 [env]
 "{{env_var}}" = "{{virtual_key}}"

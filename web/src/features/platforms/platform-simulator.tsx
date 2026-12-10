@@ -1,17 +1,29 @@
-import { CheckCircle2, Play, ShieldAlert } from "lucide-react"
+import { CheckCircle2, Plus, ShieldAlert } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
+import {
+  Alert,
+  AlertAction,
+  AlertDescription,
+} from "@/components/ui/alert"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { ButtonGroup } from "@/components/ui/button-group"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
 import type { PolicyRule } from "@/lib/api"
+import { getDecisionBadgeProps } from "@/lib/format"
 import { useI18n } from "@/lib/i18n"
-import { simulatePlatformPolicy } from "@/lib/policy-matcher"
+import {
+  simulatePlatformPolicy,
+  type PolicySimulationResult,
+} from "@/lib/policy-matcher"
 import { cn } from "@/lib/utils"
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] as const
@@ -21,20 +33,52 @@ export function PlatformSimulator({
   presetRules,
   customRules,
   defaultHost,
+  initialMethod,
+  initialHost,
+  initialPath,
+  fromAudit = false,
+  onResultChange,
+  onCreateAllowRule,
 }: {
   presetName: string | null
   presetRules: PolicyRule[]
   customRules: PolicyRule[]
   defaultHost: string
+  initialMethod?: string
+  initialHost?: string
+  initialPath?: string
+  fromAudit?: boolean
+  onResultChange?: (result: PolicySimulationResult) => void
+  onCreateAllowRule?: (prefill: PolicyRule) => void
 }) {
   const { locale, t } = useI18n()
-  const [method, setMethod] = useState("GET")
-  const [host, setHost] = useState(defaultHost)
-  const [path, setPath] = useState("/")
+  const [method, setMethod] = useState(
+    initialMethod &&
+      METHODS.includes(initialMethod.toUpperCase() as (typeof METHODS)[number])
+      ? initialMethod.toUpperCase()
+      : "GET"
+  )
+  const [host, setHost] = useState(initialHost || defaultHost)
+  const [path, setPath] = useState(initialPath || "/")
 
   useEffect(() => {
-    setHost(defaultHost)
-  }, [defaultHost])
+    setHost(initialHost || defaultHost)
+  }, [defaultHost, initialHost])
+
+  useEffect(() => {
+    if (
+      initialMethod &&
+      METHODS.includes(initialMethod.toUpperCase() as (typeof METHODS)[number])
+    ) {
+      setMethod(initialMethod.toUpperCase())
+    }
+  }, [initialMethod])
+
+  useEffect(() => {
+    if (initialPath) {
+      setPath(initialPath)
+    }
+  }, [initialPath])
 
   const result = useMemo(
     () =>
@@ -52,77 +96,94 @@ export function PlatformSimulator({
     [presetName, presetRules, customRules, method, host, path, locale]
   )
 
-  return (
-    <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
-      <div className="flex items-center gap-1.5 text-xs font-medium">
-        <Play className="size-3.5 text-muted-foreground" />
-        <span>{t("sim.title")}</span>
-      </div>
+  useEffect(() => {
+    onResultChange?.(result)
+  }, [result, onResultChange])
 
-      <div className="grid gap-2.5 sm:grid-cols-[110px_minmax(0,1fr)_minmax(0,1.2fr)]">
-        <div className="space-y-1">
-          <Label className="text-[11px] text-muted-foreground">
-            {t("sim.method")}
-          </Label>
+  const decisionBadge = getDecisionBadgeProps(result.decision)
+  const canCreateAllow = result.decision === "deny" && Boolean(onCreateAllowRule)
+
+  return (
+    <div className="flex flex-col gap-3">
+      {fromAudit && (
+          <Badge variant="secondary" className="w-fit">
+            {t("platforms.fromAuditSim")}
+          </Badge>
+        )}
+
+        <ButtonGroup className="w-full">
           <Select value={method} onValueChange={setMethod}>
-            <SelectTrigger size="sm" className="font-mono text-xs">
+            <SelectTrigger
+              id="sim-method"
+              aria-label={t("sim.method")}
+              className="w-24 shrink-0 font-mono text-xs sm:w-28"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {METHODS.map((m) => (
-                <SelectItem key={m} value={m} className="font-mono text-xs">
-                  {m}
-                </SelectItem>
-              ))}
+              <SelectGroup>
+                {METHODS.map((m) => (
+                  <SelectItem key={m} value={m} className="font-mono text-xs">
+                    {m}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
             </SelectContent>
           </Select>
-        </div>
 
-        <div className="space-y-1">
-          <Label className="text-[11px] text-muted-foreground">
-            {t("sim.host")}
-          </Label>
           <Input
+            id="sim-host"
+            aria-label={t("sim.host")}
             value={host}
             onChange={(e) => setHost(e.target.value)}
             placeholder="api.github.com"
-            className="h-8 font-mono text-xs"
+            className="font-mono text-xs"
           />
-        </div>
 
-        <div className="space-y-1">
-          <Label className="text-[11px] text-muted-foreground">
-            {t("sim.path")}
-          </Label>
           <Input
+            id="sim-path"
+            aria-label={t("sim.path")}
             value={path}
             onChange={(e) => setPath(e.target.value)}
             placeholder="/repos/example/internal/secret"
-            className="h-8 font-mono text-xs"
+            className="font-mono text-xs"
           />
-        </div>
-      </div>
+        </ButtonGroup>
 
-      <div
-        className={cn(
-          "flex items-start gap-2 rounded-md border px-3 py-2 text-xs",
-          result.decision === "allow"
-            ? "border-border bg-background text-foreground"
-            : "border-destructive/30 bg-destructive/5 text-destructive"
-        )}
-      >
-        {result.decision === "allow" ? (
-          <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-success" />
-        ) : (
-          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-        )}
-        <div className="space-y-0.5">
-          <span className="font-medium">
-            {result.decision === "allow" ? t("sim.allow") : t("sim.deny")}
-          </span>
-          <span className="ml-2 text-muted-foreground">{result.reason}</span>
-        </div>
-      </div>
+        <Alert
+          variant={result.decision === "deny" ? "destructive" : "default"}
+          className={cn(canCreateAllow && "pr-2.5 sm:pr-40")}
+        >
+          {result.decision === "allow" ? <CheckCircle2 /> : <ShieldAlert />}
+          <AlertDescription className="flex flex-wrap items-center gap-2 text-xs">
+            <Badge variant={decisionBadge.variant}>
+              {decisionBadge.labelKey
+                ? t(decisionBadge.labelKey)
+                : result.decision}
+            </Badge>
+            <span>{result.reason}</span>
+          </AlertDescription>
+          {canCreateAllow && onCreateAllowRule && (
+            <AlertAction className="static col-start-2 mt-2 sm:absolute sm:top-2 sm:right-2 sm:mt-0">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() =>
+                  onCreateAllowRule({
+                    effect: "allow",
+                    methods: [method],
+                    hosts: host.trim() ? [host.trim()] : [],
+                    paths: [path.trim().split("?")[0] || "/"],
+                  })
+                }
+              >
+                <Plus data-icon="inline-start" />
+                {t("auditDetail.createAllowRule")}
+              </Button>
+            </AlertAction>
+          )}
+        </Alert>
     </div>
   )
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -17,14 +17,16 @@ use cx_protocol::{
     CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
     CreateVirtualKeyRequest, CreateVirtualKeyResponse, ProfilePlatformSummary, ProfileSummary,
-    UpsertSecretRequest, UserSummary,
+    ScopedTokenSummary, UpsertSecretRequest, UserSummary, VirtualKeySummary,
 };
 use ipnet::IpNet;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::oidc::OidcClient;
-use crate::store::{AuthPrincipal, CliLoginRecord, ServerStore, UserRecord};
+use crate::store::{
+    AuthPrincipal, CliLoginRecord, RevokeOutcome, ServerStore, UserRecord, WEB_CONSOLE_TOKEN_NAME,
+};
 
 pub struct ControlPlaneState {
     pub external_url: String,
@@ -52,8 +54,16 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         .route("/v1/profiles", get(list_profiles))
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/{id}", delete(revoke_session))
-        .route("/v1/tokens", post(create_scoped_token))
-        .route("/v1/virtual-keys", post(create_virtual_key))
+        .route(
+            "/v1/tokens",
+            get(list_scoped_tokens).post(create_scoped_token),
+        )
+        .route("/v1/tokens/{id}", delete(revoke_scoped_token))
+        .route(
+            "/v1/virtual-keys",
+            get(list_virtual_keys).post(create_virtual_key),
+        )
+        .route("/v1/virtual-keys/{id}", delete(delete_virtual_key))
         .route("/v1/secrets", post(upsert_secret))
         .merge(crate::console::router())
         .layer(axum::middleware::map_response(
@@ -196,6 +206,24 @@ pub(crate) async fn authenticate_request(
     Err((StatusCode::UNAUTHORIZED, "missing Authorization header".into()))
 }
 
+fn is_admin_principal(state: &ControlPlaneState, principal: &AuthPrincipal) -> bool {
+    principal.allowed_profiles.is_none()
+        && principal
+            .user
+            .groups
+            .iter()
+            .any(|group| state.admin_groups.contains(group))
+}
+
+fn scoped_token_within_allowed(allowed: &[String], target_profiles: Option<&[String]>) -> bool {
+    match target_profiles {
+        Some(profiles) if !profiles.is_empty() => {
+            profiles.iter().all(|profile| allowed.contains(profile))
+        }
+        _ => false,
+    }
+}
+
 fn to_user_summary(u: &UserRecord) -> UserSummary {
     UserSummary {
         id: u.id.clone(),
@@ -264,34 +292,51 @@ async fn cli_login_start(
 
 #[derive(Deserialize)]
 struct BrowserLoginQuery {
-    code: String,
+    code: Option<String>,
 }
 
 async fn cli_login_browser_start(
     State(state): State<Arc<ControlPlaneState>>,
     Query(q): Query<BrowserLoginQuery>,
-) -> Result<Redirect, (StatusCode, String)> {
-    let oidc = state
-        .oidc
-        .as_ref()
-        .ok_or((StatusCode::BAD_REQUEST, "OIDC not configured".into()))?;
-    let rec = state
-        .store
-        .get_cli_login_by_code(&q.code)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, "invalid login code".into()))?;
+) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return cli_auth_redirect("error", Some("oidc_not_configured"), None, None);
+    };
+
+    let code = q
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(code) = code else {
+        return cli_auth_redirect("error", Some("missing_code"), None, None);
+    };
+
+    let rec = match state.store.get_cli_login_by_code(code).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            return cli_auth_redirect("error", Some("invalid_code"), None, None);
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed loading CLI login by code");
+            return cli_auth_redirect("error", Some("server_error"), None, None);
+        }
+    };
 
     if rec.status != "pending" || Utc::now().timestamp() > rec.expires_at {
-        return Err((StatusCode::GONE, "login code expired or already used".into()));
+        return cli_auth_redirect("warning", Some("expired"), None, None);
     }
 
-    let auth_url = oidc
+    match oidc
         .build_authorize_url(&rec.oidc_state, &rec.oidc_nonce, &rec.pkce_verifier)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("OIDC error: {e}")))?;
-
-    Ok(Redirect::temporary(&auth_url))
+    {
+        Ok(auth_url) => Redirect::temporary(&auth_url).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "failed building OIDC authorize URL for CLI login");
+            cli_auth_redirect("error", Some("provider_unreachable"), None, None)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -302,17 +347,39 @@ struct OidcCallbackQuery {
     error_description: Option<String>,
 }
 
-fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn truncate_param(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => &value[..idx],
+        None => value,
+    }
+}
+
+fn cli_auth_redirect(
+    status: &str,
+    code: Option<&str>,
+    email: Option<&str>,
+    name: Option<&str>,
+) -> Response {
+    let mut url = reqwest::Url::parse("http://localhost/").expect("static base url");
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("status", status);
+        if let Some(code) = code.filter(|s| !s.is_empty()) {
+            qp.append_pair("code", code);
+        }
+        if let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("email", truncate_param(email, 256));
+        }
+        if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("name", truncate_param(name, 256));
+        }
+    }
+    let query = url.query().unwrap_or("");
+    Redirect::to(&format!("/#/cli-auth?{query}")).into_response()
 }
 
 fn web_oidc_error_redirect(code: &str, secure: bool) -> Response {
-    let mut response = Redirect::to(&format!("/ui/?auth_error={code}")).into_response();
+    let mut response = Redirect::to(&format!("/?auth_error={code}")).into_response();
     if let Ok(clear_tx) = HeaderValue::from_str(&build_cookie(CONSOLE_OIDC_TX_COOKIE, "", 0, secure))
     {
         response.headers_mut().append(header::SET_COOKIE, clear_tx);
@@ -324,38 +391,39 @@ async fn oidc_callback(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
     Query(q): Query<OidcCallbackQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    let oidc = state
-        .oidc
-        .as_ref()
-        .ok_or((StatusCode::BAD_REQUEST, "OIDC not configured".into()))?;
+) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        return cli_auth_redirect("error", Some("oidc_not_configured"), None, None);
+    };
 
     let secure = is_https_external_url(&state.external_url);
     let Some(state_param) = q.state.as_deref() else {
-        return Err((StatusCode::BAD_REQUEST, "missing OIDC state".into()));
+        return cli_auth_redirect("error", Some("missing_state"), None, None);
     };
 
-    let rec = state
-        .store
-        .get_cli_login_by_state(state_param)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rec = match state.store.get_cli_login_by_state(state_param).await {
+        Ok(rec) => rec,
+        Err(error) => {
+            tracing::error!(%error, "failed loading OIDC login state");
+            return cli_auth_redirect("error", Some("server_error"), None, None);
+        }
+    };
 
     let Some(rec) = rec else {
         if state_param.starts_with("cxweb_") {
-            return Ok(web_oidc_error_redirect("oidc_expired", secure));
+            return web_oidc_error_redirect("oidc_expired", secure);
         }
-        return Err((StatusCode::BAD_REQUEST, "unknown OIDC state".into()));
+        return cli_auth_redirect("warning", Some("invalid_state"), None, None);
     };
 
     if rec.status == WEB_OIDC_PENDING_STATUS || rec.oidc_state.starts_with("cxweb_") {
         if rec.status != WEB_OIDC_PENDING_STATUS {
-            return Ok(web_oidc_error_redirect("oidc_expired", secure));
+            return web_oidc_error_redirect("oidc_expired", secure);
         }
         let tx_ok = extract_cookie(&headers, CONSOLE_OIDC_TX_COOKIE)
             .is_some_and(|tx| constant_time_eq_str(&hash_secret_hex(&tx), &rec.poll_secret_hash));
         if !tx_ok {
-            return Ok(web_oidc_error_redirect("oidc_invalid_session", secure));
+            return web_oidc_error_redirect("oidc_invalid_session", secure);
         }
 
         if let Some(err_code) = q.error.as_deref() {
@@ -373,7 +441,7 @@ async fn oidc_callback(
             } else {
                 "oidc_failed"
             };
-            return Ok(web_oidc_error_redirect(mapped, secure));
+            return web_oidc_error_redirect(mapped, secure);
         }
 
         if Utc::now().timestamp() > rec.expires_at {
@@ -381,20 +449,26 @@ async fn oidc_callback(
                 .store
                 .consume_cli_login_if_status(&rec.login_id, WEB_OIDC_PENDING_STATUS)
                 .await;
-            return Ok(web_oidc_error_redirect("oidc_expired", secure));
+            return web_oidc_error_redirect("oidc_expired", secure);
         }
 
         let Some(code) = q.code.as_deref() else {
-            return Ok(web_oidc_error_redirect("oidc_failed", secure));
+            return web_oidc_error_redirect("oidc_failed", secure);
         };
 
-        let claimed = state
+        let claimed = match state
             .store
             .consume_cli_login_if_status(&rec.login_id, WEB_OIDC_PENDING_STATUS)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::error!(%error, "failed claiming web console OIDC login");
+                return web_oidc_error_redirect("oidc_failed", secure);
+            }
+        };
         if !claimed {
-            return Ok(web_oidc_error_redirect("oidc_expired", secure));
+            return web_oidc_error_redirect("oidc_expired", secure);
         }
 
         let identity = match oidc
@@ -404,11 +478,11 @@ async fn oidc_callback(
             Ok(id) => id,
             Err(err) => {
                 tracing::warn!(error = %err, "web console OIDC token verification failed");
-                return Ok(web_oidc_error_redirect("oidc_verification_failed", secure));
+                return web_oidc_error_redirect("oidc_verification_failed", secure);
             }
         };
 
-        let user = state
+        let user = match state
             .store
             .upsert_user(
                 &identity.issuer,
@@ -419,23 +493,32 @@ async fn oidc_callback(
                 &identity.groups,
             )
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        {
+            Ok(user) => user,
+            Err(error) => {
+                tracing::error!(%error, "failed upserting user during web console OIDC login");
+                return web_oidc_error_redirect("oidc_failed", secure);
+            }
+        };
 
         let raw_access_token = generate_random_token("cx_web_", 40);
         let token_exp = Utc::now().timestamp() + WEB_SESSION_TTL_SECS;
-        state
+        if let Err(error) = state
             .store
             .insert_access_token(
                 &user.id,
-                "oidc-web-console",
+                WEB_CONSOLE_TOKEN_NAME,
                 &raw_access_token,
                 None,
                 token_exp,
             )
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        {
+            tracing::error!(%error, "failed creating web console access token");
+            return web_oidc_error_redirect("oidc_failed", secure);
+        }
 
-        let mut response = Redirect::to("/ui/").into_response();
+        let mut response = Redirect::to("/").into_response();
         let session_cookie = build_cookie(
             CONSOLE_SESSION_COOKIE,
             &raw_access_token,
@@ -449,35 +532,43 @@ async fn oidc_callback(
         if let Ok(val) = HeaderValue::from_str(&clear_tx_cookie) {
             response.headers_mut().append(header::SET_COOKIE, val);
         }
-        return Ok(response);
+        return response;
     }
 
-    if let Some(err_code) = q.error {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            format!(
-                "OIDC provider returned error: {err_code}{}",
-                q.error_description
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default()
-            ),
-        ));
+    if let Some(err_code) = q.error.as_deref() {
+        tracing::warn!(
+            error = %err_code,
+            description = ?q.error_description,
+            "CLI OIDC provider returned error"
+        );
+        let code = if err_code == "access_denied" {
+            "access_denied"
+        } else {
+            "provider_error"
+        };
+        return cli_auth_redirect("error", Some(code), None, None);
     }
 
     if rec.status != "pending" || Utc::now().timestamp() > rec.expires_at {
-        return Err((StatusCode::GONE, "login session expired".into()));
+        return cli_auth_redirect("warning", Some("expired"), None, None);
     }
 
     let Some(code) = q.code else {
-        return Err((StatusCode::BAD_REQUEST, "missing OIDC authorization code".into()));
+        return cli_auth_redirect("error", Some("missing_code"), None, None);
     };
 
-    let identity = oidc
+    let identity = match oidc
         .exchange_and_verify(&code, &rec.pkce_verifier, &rec.oidc_nonce)
         .await
-        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("OIDC verification failed: {e}")))?;
+    {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%error, "CLI OIDC token verification failed");
+            return cli_auth_redirect("error", Some("verification_failed"), None, None);
+        }
+    };
 
-    let user = state
+    let user = match state
         .store
         .upsert_user(
             &identity.issuer,
@@ -488,27 +579,35 @@ async fn oidc_callback(
             &identity.groups,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    {
+        Ok(user) => user,
+        Err(error) => {
+            tracing::error!(%error, "failed upserting user during CLI OIDC callback");
+            return cli_auth_redirect("error", Some("server_error"), None, None);
+        }
+    };
 
     let raw_access_token = generate_random_token("cx_at_", 40);
     let token_exp = Utc::now().timestamp() + 7 * 24 * 3600;
-    state
+    if let Err(error) = state
         .store
         .insert_access_token(&user.id, "oidc-cli-login", &raw_access_token, None, token_exp)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    {
+        tracing::error!(%error, "failed storing CLI access token");
+        return cli_auth_redirect("error", Some("server_error"), None, None);
+    }
 
-    state
+    if let Err(error) = state
         .store
         .approve_cli_login(&rec.login_id, &user.id, &raw_access_token)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    {
+        tracing::error!(%error, "failed approving CLI login");
+        return cli_auth_redirect("error", Some("server_error"), None, None);
+    }
 
-    Ok(Html(format!(
-        "<html><body><h2>cx login succeeded</h2><p>Signed in as <b>{}</b>. You may close this tab and return to your terminal.</p></body></html>",
-        escape_html(&user.email)
-    ))
-    .into_response())
+    cli_auth_redirect("ok", None, Some(&user.email), Some(&user.display_name))
 }
 
 async fn cli_login_poll(
@@ -707,12 +806,40 @@ async fn revoke_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_scoped_tokens(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ScopedTokenSummary>>, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    let mut tokens = state
+        .store
+        .list_access_tokens_for_user(&principal.user.id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(allowed) = &principal.allowed_profiles {
+        tokens.retain(|tok| scoped_token_within_allowed(allowed, tok.allowed_profiles.as_deref()));
+    }
+
+    Ok(Json(tokens))
+}
+
 async fn create_scoped_token(
     State(state): State<Arc<ControlPlaneState>>,
     headers: HeaderMap,
     Json(req): Json<CreateScopedTokenRequest>,
 ) -> Result<Json<CreateScopedTokenResponse>, (StatusCode, String)> {
     let principal = authenticate_request(&state, &headers).await?;
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "token name must be between 1 and 128 characters".into(),
+        ));
+    }
+    if name == WEB_CONSOLE_TOKEN_NAME {
+        return Err((StatusCode::BAD_REQUEST, "token name is reserved".into()));
+    }
     if principal.allowed_profiles.as_ref().is_some_and(|allowed| {
         req.profiles.is_empty()
             || req
@@ -744,7 +871,14 @@ async fn create_scoped_token(
 
     let raw_token = generate_random_token("cx_pat_", 40);
     let ttl = req.ttl_secs.unwrap_or(30 * 24 * 3600);
-    let expires_at = Utc::now().timestamp() + ttl as i64;
+    let ttl_i64 = i64::try_from(ttl)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or((StatusCode::BAD_REQUEST, "invalid token lifetime".into()))?;
+    let expires_at = Utc::now()
+        .timestamp()
+        .checked_add(ttl_i64)
+        .ok_or((StatusCode::BAD_REQUEST, "invalid token lifetime".into()))?;
     let profiles_opt = if req.profiles.is_empty() {
         None
     } else {
@@ -754,7 +888,7 @@ async fn create_scoped_token(
         .store
         .insert_access_token(
             &principal.user.id,
-            &req.name,
+            name,
             &raw_token,
             profiles_opt,
             expires_at,
@@ -767,6 +901,122 @@ async fn create_scoped_token(
         token: raw_token,
         expires_at,
     }))
+}
+
+async fn revoke_scoped_token(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    if let Some(allowed) = &principal.allowed_profiles {
+        let own_tokens = state
+            .store
+            .list_access_tokens_for_user(&principal.user.id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(target) = own_tokens.iter().find(|tok| tok.id == id) {
+            if !scoped_token_within_allowed(allowed, target.allowed_profiles.as_deref()) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "scoped token cannot revoke a token with broader profile access".into(),
+                ));
+            }
+        }
+    }
+
+    let is_admin = is_admin_principal(&state, &principal);
+    match state
+        .store
+        .revoke_access_token_by_id(&id, &principal.user.id, is_admin)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        RevokeOutcome::Revoked => Ok(StatusCode::NO_CONTENT),
+        RevokeOutcome::NotFound => Err((StatusCode::NOT_FOUND, "token not found".into())),
+        RevokeOutcome::Forbidden => {
+            Err((StatusCode::FORBIDDEN, "forbidden to revoke this token".into()))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListVirtualKeysQuery {
+    profile: Option<String>,
+}
+
+async fn list_virtual_keys(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListVirtualKeysQuery>,
+) -> Result<Json<Vec<VirtualKeySummary>>, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    let profile_filter = query
+        .profile
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let (Some(profile), Some(allowed)) = (&profile_filter, &principal.allowed_profiles) {
+        if !allowed.contains(profile) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("token cannot access profile '{profile}'"),
+            ));
+        }
+    }
+
+    let mut keys = state
+        .store
+        .list_virtual_keys_for_user(&principal.user.id, profile_filter.as_deref())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(allowed) = &principal.allowed_profiles {
+        keys.retain(|vk| allowed.contains(&vk.profile_name));
+    }
+
+    Ok(Json(keys))
+}
+
+async fn delete_virtual_key(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    if let Some(allowed) = &principal.allowed_profiles {
+        let own_keys = state
+            .store
+            .list_virtual_keys_for_user(&principal.user.id, None)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(target) = own_keys.iter().find(|vk| vk.id == id) {
+            if !allowed.contains(&target.profile_name) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "scoped token cannot revoke virtual key for profile '{}'",
+                        target.profile_name
+                    ),
+                ));
+            }
+        }
+    }
+
+    let is_admin = is_admin_principal(&state, &principal);
+    match state
+        .store
+        .delete_virtual_key_by_id(&id, &principal.user.id, is_admin)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        RevokeOutcome::Revoked => Ok(StatusCode::NO_CONTENT),
+        RevokeOutcome::NotFound => Err((StatusCode::NOT_FOUND, "virtual key not found".into())),
+        RevokeOutcome::Forbidden => Err((
+            StatusCode::FORBIDDEN,
+            "forbidden to revoke this virtual key".into(),
+        )),
+    }
 }
 
 async fn create_virtual_key(
@@ -898,4 +1148,943 @@ async fn upsert_secret(
             other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
         })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use arc_swap::ArcSwap;
+    use axum::extract::State as AxumState;
+    use axum::routing::{get as axum_get, post as axum_post};
+    use axum::{Form, Json as AxumJson, Router as AxumRouter};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use cx_crypto::{EnvelopeCipher, SessionSigner};
+    use cx_plugin::{
+        HostPatternValidator, PlatformRoutingOverride, PlatformSpec, ProfileSpec, ProviderRegistry,
+        ResolvedProfile,
+    };
+    use cx_protocol::{
+        CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse,
+        CreateScopedTokenRequest, CreateScopedTokenResponse, CreateVirtualKeyRequest,
+        CreateVirtualKeyResponse, DefaultRouteAction, ScopedTokenSummary, UserSummary,
+        VirtualKeySummary,
+    };
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use sha2::{Digest, Sha256};
+    use tokio::net::TcpListener;
+
+    use crate::config::OidcConfig;
+    use crate::controlplane::{CONSOLE_SESSION_COOKIE, ControlPlaneState, build_router};
+    use crate::oidc::OidcClient;
+    use crate::store::{MemoryStore, ServerStore, WEB_CONSOLE_TOKEN_NAME};
+
+    const TEST_EC_PRIVATE_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgl4P92xktvaTF0Ay9
+8/3nP2u24NHwzwLVDDvjgDy92kihRANCAASQES5RikN/eB2ytkdYfWsbTWiqQtGc
+r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
+-----END PRIVATE KEY-----";
+    const TEST_EC_X: &str = "kBEuUYpDf3gdsrZHWH1rG01oqkLRnK-PWvLPBZ2jW3o";
+    const TEST_EC_Y: &str = "409908gFdItE6MjsFYZUKEmYROV1EiRbku7dObwLogY";
+
+    fn build_test_registry() -> ProviderRegistry {
+        ProviderRegistry::new(
+            None,
+            true,
+            HostPatternValidator {
+                allow_private_targets: true,
+                allow_apex_wildcard: false,
+            },
+        )
+        .unwrap()
+    }
+
+    fn resolve_test_profiles(registry: &ProviderRegistry) -> BTreeMap<String, Arc<ResolvedProfile>> {
+        let mut map = BTreeMap::new();
+        for (name, groups) in [
+            ("dev", vec!["eng".to_string(), "cx-admins".to_string()]),
+            ("prod", vec!["eng".to_string(), "cx-admins".to_string()]),
+        ] {
+            let spec = ProfileSpec {
+                name: name.into(),
+                description: format!("{name} profile"),
+                allowed_groups: groups,
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![
+                    PlatformSpec {
+                        id: "github".into(),
+                        provider_id: "github".into(),
+                        params: BTreeMap::new(),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                    PlatformSpec {
+                        id: "openai".into(),
+                        provider_id: "openai".into(),
+                        params: BTreeMap::new(),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("full".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                ],
+            };
+            let resolved = registry.resolve_profile(&spec).unwrap();
+            map.insert(name.into(), Arc::new(resolved));
+        }
+        map
+    }
+
+    async fn spawn_test_server(
+        oidc_cfg: Option<OidcConfig>,
+    ) -> (String, Arc<dyn ServerStore>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let external_url = format!("http://{addr}");
+
+        let cipher = EnvelopeCipher::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+        )
+        .unwrap();
+        let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(Some(cipher)));
+        let registry = build_test_registry();
+        let profiles = resolve_test_profiles(&registry);
+        let oidc = oidc_cfg.map(|cfg| OidcClient::new(cfg, &external_url));
+
+        let state = Arc::new(ControlPlaneState {
+            external_url: external_url.clone(),
+            quic_public_addr: "127.0.0.1:8443".into(),
+            quic_server_name: "localhost".into(),
+            session_ttl_secs: 600,
+            trusted_proxies: vec![],
+            admin_groups: vec!["cx-admins".into()],
+            signer: SessionSigner::generate(),
+            store: Arc::clone(&store),
+            oidc,
+            profiles: Arc::new(ArcSwap::from_pointee(profiles)),
+            registry,
+            profile_write: tokio::sync::Mutex::new(()),
+        });
+
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        (external_url, store)
+    }
+
+    #[tokio::test]
+    async fn token_list_and_revoke_lifecycle_cookie_bearer_scoped_and_admin() {
+        let (base_url, store) = spawn_test_server(None).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let alice = store
+            .upsert_user(
+                "https://idp.example.com",
+                "alice",
+                "alice@example.com",
+                "Alice",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+        let admin = store
+            .upsert_user(
+                "https://idp.example.com",
+                "admin",
+                "admin@example.com",
+                "Admin",
+                None,
+                &["cx-admins".into(), "eng".into()],
+            )
+            .await
+            .unwrap();
+
+        let alice_web_cookie_tok = "cx_web_alice_session_secret";
+        store
+            .insert_access_token(
+                &alice.id,
+                WEB_CONSOLE_TOKEN_NAME,
+                alice_web_cookie_tok,
+                None,
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        let alice_bearer = "cx_at_alice_unscoped";
+        let alice_cli_id = store
+            .insert_access_token(&alice.id, "oidc-cli-login", alice_bearer, None, now + 3600)
+            .await
+            .unwrap();
+
+        let admin_bearer = "cx_at_admin_unscoped";
+        store
+            .insert_access_token(&admin.id, "oidc-cli-login", admin_bearer, None, now + 3600)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let alice_cookie = format!("{CONSOLE_SESSION_COOKIE}={alice_web_cookie_tok}");
+
+        // Validation: empty name, reserved name, zero TTL
+        let bad_name = client
+            .post(format!("{base_url}/v1/tokens"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .json(&CreateScopedTokenRequest {
+                name: "   ".into(),
+                profiles: vec!["dev".into()],
+                ttl_secs: Some(3600),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let reserved_name = client
+            .post(format!("{base_url}/v1/tokens"))
+            .bearer_auth(alice_bearer)
+            .json(&CreateScopedTokenRequest {
+                name: WEB_CONSOLE_TOKEN_NAME.into(),
+                profiles: vec!["dev".into()],
+                ttl_secs: Some(3600),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reserved_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let zero_ttl = client
+            .post(format!("{base_url}/v1/tokens"))
+            .bearer_auth(alice_bearer)
+            .json(&CreateScopedTokenRequest {
+                name: "bad-ttl".into(),
+                profiles: vec!["dev".into()],
+                ttl_secs: Some(0),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_ttl.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Create two PATs: dev-pat via cookie auth, prod-pat via bearer auth
+        let pat_dev: CreateScopedTokenResponse = client
+            .post(format!("{base_url}/v1/tokens"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .json(&CreateScopedTokenRequest {
+                name: "dev-pat".into(),
+                profiles: vec!["dev".into()],
+                ttl_secs: Some(3600),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let pat_prod: CreateScopedTokenResponse = client
+            .post(format!("{base_url}/v1/tokens"))
+            .bearer_auth(alice_bearer)
+            .json(&CreateScopedTokenRequest {
+                name: "prod-pat".into(),
+                profiles: vec!["prod".into()],
+                ttl_secs: Some(7200),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Cookie auth without CSRF header fails (403)
+        let missing_csrf = client
+            .get(format!("{base_url}/v1/tokens"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // List via cookie auth -> newest first, excludes oidc-web-console, never leaks secrets
+        let raw_list_resp = client
+            .get(format!("{base_url}/v1/tokens"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!raw_list_resp.contains(&pat_dev.token));
+        assert!(!raw_list_resp.contains(&pat_prod.token));
+        assert!(!raw_list_resp.contains(alice_bearer));
+        assert!(!raw_list_resp.contains(alice_web_cookie_tok));
+        assert!(!raw_list_resp.contains("token_hash"));
+
+        let listed: Vec<ScopedTokenSummary> = serde_json::from_str(&raw_list_resp).unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["prod-pat", "dev-pat", "oidc-cli-login"]);
+        assert_eq!(listed[0].allowed_profiles, Some(vec!["prod".into()]));
+        assert_eq!(listed[1].allowed_profiles, Some(vec!["dev".into()]));
+        assert_eq!(listed[2].allowed_profiles, None);
+        assert!(listed.iter().all(|t| t.revoked_at.is_none()));
+
+        // Scoped dev PAT only sees dev-scoped tokens and cannot revoke prod or unscoped tokens
+        let scoped_list: Vec<ScopedTokenSummary> = client
+            .get(format!("{base_url}/v1/tokens"))
+            .bearer_auth(&pat_dev.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scoped_list.len(), 1);
+        assert_eq!(scoped_list[0].id, pat_dev.id);
+
+        let scoped_revoke_prod = client
+            .delete(format!("{base_url}/v1/tokens/{}", pat_prod.id))
+            .bearer_auth(&pat_dev.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped_revoke_prod.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let scoped_revoke_unscoped = client
+            .delete(format!("{base_url}/v1/tokens/{alice_cli_id}"))
+            .bearer_auth(&pat_dev.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped_revoke_unscoped.status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        // Owner revokes dev-pat via cookie -> 204, idempotent second revoke -> 204, token now 401
+        let revoke_dev = client
+            .delete(format!("{base_url}/v1/tokens/{}", pat_dev.id))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_dev.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let revoke_dev_again = client
+            .delete(format!("{base_url}/v1/tokens/{}", pat_dev.id))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_dev_again.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let revoked_auth = client
+            .get(format!("{base_url}/v1/whoami"))
+            .bearer_auth(&pat_dev.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let listed_after: Vec<ScopedTokenSummary> = client
+            .get(format!("{base_url}/v1/tokens"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dev_entry = listed_after.iter().find(|t| t.id == pat_dev.id).unwrap();
+        assert!(dev_entry.revoked_at.is_some());
+
+        // Non-admin (alice) cannot revoke admin's token; admin CAN revoke alice's prod-pat
+        let admin_tokens: Vec<ScopedTokenSummary> = client
+            .get(format!("{base_url}/v1/tokens"))
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_revoke_admin = client
+            .delete(format!("{base_url}/v1/tokens/{}", admin_tokens[0].id))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_revoke_admin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let admin_revoke_alice = client
+            .delete(format!("{base_url}/v1/tokens/{}", pat_prod.id))
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_revoke_alice.status(),
+            reqwest::StatusCode::NO_CONTENT
+        );
+
+        let missing_id = client
+            .delete(format!("{base_url}/v1/tokens/nonexistent-id"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_id.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn virtual_key_list_filter_and_delete_lifecycle() {
+        let (base_url, store) = spawn_test_server(None).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let alice = store
+            .upsert_user(
+                "https://idp.example.com",
+                "alice",
+                "alice@example.com",
+                "Alice",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+        let bob = store
+            .upsert_user(
+                "https://idp.example.com",
+                "bob",
+                "bob@example.com",
+                "Bob",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+        let admin = store
+            .upsert_user(
+                "https://idp.example.com",
+                "admin",
+                "admin@example.com",
+                "Admin",
+                None,
+                &["cx-admins".into(), "eng".into()],
+            )
+            .await
+            .unwrap();
+
+        let alice_cookie_tok = "cx_web_alice_vk";
+        store
+            .insert_access_token(
+                &alice.id,
+                WEB_CONSOLE_TOKEN_NAME,
+                alice_cookie_tok,
+                None,
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        let alice_bearer = "cx_at_alice_vk";
+        store
+            .insert_access_token(&alice.id, "alice-cli", alice_bearer, None, now + 3600)
+            .await
+            .unwrap();
+        let alice_dev_pat = "cx_pat_alice_dev_only";
+        store
+            .insert_access_token(
+                &alice.id,
+                "dev-only",
+                alice_dev_pat,
+                Some(&["dev".into()]),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+        let bob_bearer = "cx_at_bob_vk";
+        store
+            .insert_access_token(&bob.id, "bob-cli", bob_bearer, None, now + 3600)
+            .await
+            .unwrap();
+        let admin_bearer = "cx_at_admin_vk";
+        store
+            .insert_access_token(&admin.id, "admin-cli", admin_bearer, None, now + 3600)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let alice_cookie = format!("{CONSOLE_SESSION_COOKIE}={alice_cookie_tok}");
+
+        // Create two virtual keys for alice across dev & prod
+        let vk_dev: CreateVirtualKeyResponse = client
+            .post(format!("{base_url}/v1/virtual-keys"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .json(&CreateVirtualKeyRequest {
+                profile: "dev".into(),
+                platform: Some("github".into()),
+                ttl_secs: Some(3600),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let vk_prod: CreateVirtualKeyResponse = client
+            .post(format!("{base_url}/v1/virtual-keys"))
+            .bearer_auth(alice_bearer)
+            .json(&CreateVirtualKeyRequest {
+                profile: "prod".into(),
+                platform: Some("openai".into()),
+                ttl_secs: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // List all via cookie auth: newest first, never leaks virtual_key/hash
+        let raw_list = client
+            .get(format!("{base_url}/v1/virtual-keys"))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!raw_list.contains(&vk_dev.virtual_key));
+        assert!(!raw_list.contains(&vk_prod.virtual_key));
+        assert!(!raw_list.contains("key_hash"));
+
+        let all_keys: Vec<VirtualKeySummary> = serde_json::from_str(&raw_list).unwrap();
+        assert_eq!(all_keys.len(), 2);
+        assert_eq!(all_keys[0].id, vk_prod.id);
+        assert_eq!(all_keys[0].profile_name, "prod");
+        assert_eq!(all_keys[0].platform_id, "openai");
+        assert_eq!(all_keys[0].expires_at, None);
+        assert_eq!(all_keys[1].id, vk_dev.id);
+        assert_eq!(all_keys[1].profile_name, "dev");
+        assert_eq!(all_keys[1].platform_id, "github");
+        assert!(all_keys[1].expires_at.is_some());
+
+        // Filter by profile
+        let dev_only: Vec<VirtualKeySummary> = client
+            .get(format!("{base_url}/v1/virtual-keys?profile=dev"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dev_only.len(), 1);
+        assert_eq!(dev_only[0].id, vk_dev.id);
+
+        // Scoped dev PAT: sees only dev keys, 403 on ?profile=prod, 403 on deleting prod key
+        let scoped_list: Vec<VirtualKeySummary> = client
+            .get(format!("{base_url}/v1/virtual-keys"))
+            .bearer_auth(alice_dev_pat)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scoped_list.len(), 1);
+        assert_eq!(scoped_list[0].id, vk_dev.id);
+
+        let scoped_filter_prod = client
+            .get(format!("{base_url}/v1/virtual-keys?profile=prod"))
+            .bearer_auth(alice_dev_pat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped_filter_prod.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let scoped_delete_prod = client
+            .delete(format!("{base_url}/v1/virtual-keys/{}", vk_prod.id))
+            .bearer_auth(alice_dev_pat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped_delete_prod.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Active hash map currently contains alice's dev/github key
+        let hashes_before = store
+            .list_active_virtual_key_hashes(&alice.id, "dev")
+            .await
+            .unwrap();
+        assert_eq!(hashes_before.get("github").map(Vec::len), Some(1));
+
+        // Bob (non-admin) cannot delete alice's key (403)
+        let bob_delete = client
+            .delete(format!("{base_url}/v1/virtual-keys/{}", vk_dev.id))
+            .bearer_auth(bob_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_delete.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Alice deletes own dev key via cookie -> 204, removed from list & active hashes, 2nd delete -> 404
+        let alice_delete = client
+            .delete(format!("{base_url}/v1/virtual-keys/{}", vk_dev.id))
+            .header(reqwest::header::COOKIE, &alice_cookie)
+            .header("X-CX-Console", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_delete.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let hashes_after = store
+            .list_active_virtual_key_hashes(&alice.id, "dev")
+            .await
+            .unwrap();
+        assert!(hashes_after.is_empty());
+
+        let alice_delete_again = client
+            .delete(format!("{base_url}/v1/virtual-keys/{}", vk_dev.id))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_delete_again.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Admin deletes alice's remaining prod key -> 204
+        let admin_delete = client
+            .delete(format!("{base_url}/v1/virtual-keys/{}", vk_prod.id))
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_delete.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let remaining: Vec<VirtualKeySummary> = client
+            .get(format!("{base_url}/v1/virtual-keys"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+    }
+
+    #[derive(Clone)]
+    struct MockCliIdpState {
+        issuer: String,
+        expected_nonce: Arc<Mutex<String>>,
+        expected_challenge: Arc<Mutex<String>>,
+    }
+
+    async fn start_mock_cli_oidc_idp() -> (String, Arc<Mutex<String>>, Arc<Mutex<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let expected_nonce = Arc::new(Mutex::new(String::new()));
+        let expected_challenge = Arc::new(Mutex::new(String::new()));
+        let state = MockCliIdpState {
+            issuer: issuer.clone(),
+            expected_nonce: Arc::clone(&expected_nonce),
+            expected_challenge: Arc::clone(&expected_challenge),
+        };
+
+        let app = AxumRouter::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum_get(|AxumState(s): AxumState<MockCliIdpState>| async move {
+                    AxumJson(serde_json::json!({
+                        "issuer": s.issuer,
+                        "authorization_endpoint": format!("{}/authorize", s.issuer),
+                        "token_endpoint": format!("{}/token", s.issuer),
+                        "jwks_uri": format!("{}/jwks.json", s.issuer),
+                    }))
+                }),
+            )
+            .route(
+                "/jwks.json",
+                axum_get(|| async {
+                    AxumJson(serde_json::json!({
+                        "keys": [{
+                            "kty": "EC",
+                            "crv": "P-256",
+                            "kid": "cli-test-es256",
+                            "use": "sig",
+                            "alg": "ES256",
+                            "x": TEST_EC_X,
+                            "y": TEST_EC_Y
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                axum_post(
+                    |AxumState(s): AxumState<MockCliIdpState>,
+                     Form(form): Form<BTreeMap<String, String>>| async move {
+                        let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                        let computed_challenge =
+                            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                        assert_eq!(computed_challenge, *s.expected_challenge.lock().unwrap());
+                        let nonce = s.expected_nonce.lock().unwrap().clone();
+                        let now = chrono::Utc::now().timestamp();
+                        let claims = serde_json::json!({
+                            "iss": s.issuer,
+                            "sub": "cli-user-1",
+                            "aud": "cx-cli-test",
+                            "exp": now + 600,
+                            "iat": now,
+                            "nonce": nonce,
+                            "email": "alice+<script>alert(1)</script>@example.com",
+                            "name": "Alice <Admin>",
+                            "groups": ["eng"]
+                        });
+                        let mut header = Header::new(Algorithm::ES256);
+                        header.kid = Some("cli-test-es256".into());
+                        let key = EncodingKey::from_ec_pem(TEST_EC_PRIVATE_PEM.as_bytes()).unwrap();
+                        let id_token = encode(&header, &claims, &key).unwrap();
+                        AxumJson(serde_json::json!({ "id_token": id_token }))
+                    },
+                ),
+            )
+            .with_state(state);
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (issuer, expected_nonce, expected_challenge)
+    }
+
+    fn parse_cli_auth_redirect(resp: &reqwest::Response) -> (String, BTreeMap<String, String>) {
+        assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            location.starts_with("/#/cli-auth?"),
+            "unexpected redirect location: {location}"
+        );
+        let query = location.trim_start_matches("/#/cli-auth?");
+        let parsed = reqwest::Url::parse(&format!("http://localhost/?{query}")).unwrap();
+        let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+        (location, params)
+    }
+
+    #[tokio::test]
+    async fn cli_oidc_callback_redirects_to_frontend_route() {
+        let (issuer, expected_nonce, expected_challenge) = start_mock_cli_oidc_idp().await;
+        let oidc_cfg = OidcConfig {
+            issuer,
+            client_id: "cx-cli-test".into(),
+            client_secret_env: None,
+            client_secret_inline: Some("secret".into()),
+            scopes: vec!["openid".into(), "profile".into(), "email".into()],
+            groups_claim: "groups".into(),
+            admin_groups: vec!["cx-admins".into()],
+        };
+        let (base_url, _store) = spawn_test_server(Some(oidc_cfg)).await;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // Missing code & unknown code redirect cleanly to frontend CLI auth route
+        let missing_code = client
+            .get(format!("{base_url}/auth/cli"))
+            .send()
+            .await
+            .unwrap();
+        let (_, missing_params) = parse_cli_auth_redirect(&missing_code);
+        assert_eq!(missing_params.get("status").map(String::as_str), Some("error"));
+        assert_eq!(missing_params.get("code").map(String::as_str), Some("missing_code"));
+
+        let unknown_code = client
+            .get(format!("{base_url}/auth/cli?code=NOPE-1234"))
+            .send()
+            .await
+            .unwrap();
+        let (_, unknown_params) = parse_cli_auth_redirect(&unknown_code);
+        assert_eq!(unknown_params.get("status").map(String::as_str), Some("error"));
+        assert_eq!(unknown_params.get("code").map(String::as_str), Some("invalid_code"));
+
+        // Start a real CLI login flow
+        let start: CliLoginStartResponse = client
+            .post(format!("{base_url}/v1/auth/cli/start"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let redirect_resp = client.get(&start.verification_url).send().await.unwrap();
+        assert_eq!(
+            redirect_resp.status(),
+            reqwest::StatusCode::TEMPORARY_REDIRECT
+        );
+        let auth_url = reqwest::Url::parse(
+            redirect_resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let params: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
+        let oidc_state = params.get("state").unwrap().clone();
+        *expected_nonce.lock().unwrap() = params.get("nonce").unwrap().clone();
+        *expected_challenge.lock().unwrap() = params.get("code_challenge").unwrap().clone();
+
+        // Error callback maps error code without reflecting untrusted error_description
+        let err_cb = client
+            .get(format!(
+                "{base_url}/v1/auth/oidc/callback?state={oidc_state}&error=access_denied&error_description=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let (err_location, err_params) = parse_cli_auth_redirect(&err_cb);
+        assert!(!err_location.contains("script"));
+        assert_eq!(err_params.get("status").map(String::as_str), Some("error"));
+        assert_eq!(err_params.get("code").map(String::as_str), Some("access_denied"));
+
+        // Success callback redirects with URL-encoded email & name in the hash fragment
+        let ok_cb = client
+            .get(format!(
+                "{base_url}/v1/auth/oidc/callback?state={oidc_state}&code=cli-auth-code"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let (ok_location, ok_params) = parse_cli_auth_redirect(&ok_cb);
+        assert!(!ok_location.contains("<script>"));
+        assert_eq!(ok_params.get("status").map(String::as_str), Some("ok"));
+        assert_eq!(
+            ok_params.get("email").map(String::as_str),
+            Some("alice+<script>alert(1)</script>@example.com")
+        );
+        assert_eq!(
+            ok_params.get("name").map(String::as_str),
+            Some("Alice <Admin>")
+        );
+
+        // Replay of already-approved callback redirects with warning expired status
+        let replay_cb = client
+            .get(format!(
+                "{base_url}/v1/auth/oidc/callback?state={oidc_state}&code=cli-auth-code"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let (_, replay_params) = parse_cli_auth_redirect(&replay_cb);
+        assert_eq!(replay_params.get("status").map(String::as_str), Some("warning"));
+        assert_eq!(replay_params.get("code").map(String::as_str), Some("expired"));
+
+        // Poll delivers token and token works on /v1/whoami & /v1/tokens
+        let poll: CliLoginPollResponse = client
+            .post(format!("{base_url}/v1/auth/cli/poll"))
+            .json(&CliLoginPollRequest {
+                login_id: start.login_id,
+                poll_secret: start.poll_secret,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll.status, "approved");
+        let token = poll.access_token.unwrap();
+        let whoami: UserSummary = client
+            .get(format!("{base_url}/v1/whoami"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(whoami.email, "alice+<script>alert(1)</script>@example.com");
+
+        let tokens: Vec<ScopedTokenSummary> = client
+            .get(format!("{base_url}/v1/tokens"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].name, "oidc-cli-login");
+    }
 }

@@ -2,20 +2,31 @@ import {
   ArrowDown,
   ArrowUp,
   Blocks,
-  ChevronDown,
+  Check,
   ChevronRight,
+  ChevronsUpDown,
   CircleAlert,
   Copy,
   Eye,
   EyeOff,
+  KeyRound,
+  MoreHorizontal,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Save,
+  Shield,
   Trash2,
 } from "lucide-react"
-import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { toast } from "sonner"
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   AlertDialog,
@@ -27,14 +38,42 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { Button } from "@/components/ui/button"
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Badge } from "@/components/ui/badge"
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbLink,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "@/components/ui/breadcrumb"
+import { Button } from "@/components/ui/button"
+import { ButtonGroup } from "@/components/ui/button-group"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import {
   Empty,
   EmptyContent,
@@ -43,17 +82,47 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from "@/components/ui/empty"
+import {
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldTitle,
+} from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group"
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Spinner } from "@/components/ui/spinner"
 import {
   Table,
   TableBody,
@@ -63,9 +132,11 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { DecisionBadge } from "@/components/shared/decision-badge"
-import { PageHeader } from "@/components/shared/page-header"
-import { ProviderIcon } from "@/components/shared/provider-icon"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { PlatformSimulator } from "@/features/platforms/platform-simulator"
 import { RuleEditorDialog } from "@/features/policies/rule-editor-dialog"
 import {
@@ -85,13 +156,22 @@ import {
   type SecretScope,
 } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
-import { formatDateTime } from "@/lib/format"
+import {
+  formatDateTime,
+  formatRelativeTime,
+  getDecisionBadgeProps,
+} from "@/lib/format"
 import { useI18n, type Locale } from "@/lib/i18n"
+import type { PolicySimulationResult } from "@/lib/policy-matcher"
 import { useActiveProfile } from "@/lib/profile-context"
+import { isCustomImageIcon, ProviderGlyph } from "@/lib/provider-glyphs"
+import {
+  useUnsavedChanges,
+  useUnsavedChangesGuard,
+} from "@/lib/unsaved-changes"
 import { cn } from "@/lib/utils"
 
 const IDENTIFIER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
-const NEW_GENERIC_KEY = "__new_generic__"
 
 function displayProviderName(
   providerId: string,
@@ -112,213 +192,710 @@ function suggestEnvVar(id: string): string {
   return clean ? `${clean}_TOKEN` : "API_TOKEN"
 }
 
-interface PlatformsPageProps {
-  initialPlatform?: string
-  openAdd?: boolean
+function getDefaultPreset(provider: ProviderCatalogEntry): string {
+  const presetNames = Object.keys(provider.presets)
+  if (provider.presets.readonly) return "readonly"
+  if (provider.presets.full) return "full"
+  return presetNames[0] ?? "none"
 }
 
-type Selection =
-  | { kind: "provider"; providerId: string }
-  | { kind: "custom"; platformId: string }
-  | { kind: "new_generic" }
+function getInitialParams(
+  provider: ProviderCatalogEntry
+): Record<string, string> {
+  const initial: Record<string, string> = {}
+  for (const p of provider.params) {
+    if (p.default) initial[p.name] = p.default
+  }
+  return initial
+}
 
-function PresetRulesTable({ rules }: { rules: PolicyRule[] }) {
+export interface InitialSimParams {
+  method?: string
+  host?: string
+  path?: string
+  openAllowRule?: boolean
+}
+
+interface PlatformsPageProps {
+  initialPlatform?: string
+  initialTab?: "rules" | "secrets" | "params"
+  openAdd?: boolean
+  initialSim?: InitialSimParams
+  onPlatformChange?: (platformId: string | undefined) => void
+}
+
+function ProviderAvatar({
+  icon,
+  providerId,
+  name,
+  size = "default",
+}: {
+  icon?: string | null
+  providerId: string
+  name: string
+  size?: "sm" | "default" | "lg"
+}) {
+  return (
+    <Avatar size={size}>
+      {isCustomImageIcon(icon) && <AvatarImage src={icon} alt={name} />}
+      <AvatarFallback className="text-foreground">
+        <ProviderGlyph
+          icon={icon}
+          providerId={providerId}
+          className={cn(
+            size === "sm" && "size-3.5",
+            size === "default" && "size-4",
+            size === "lg" && "size-5"
+          )}
+        />
+      </AvatarFallback>
+    </Avatar>
+  )
+}
+
+function RuleDecisionBadge({ decision }: { decision: string }) {
+  const { t } = useI18n()
+  const { variant, labelKey } = getDecisionBadgeProps(decision)
+  return <Badge variant={variant}>{labelKey ? t(labelKey) : decision}</Badge>
+}
+
+function MethodBadges({ methods }: { methods: string[] }) {
+  const normalized = methods.filter((m) => m.trim() !== "")
+  if (normalized.length === 0 || normalized.includes("*")) {
+    return <span className="font-mono text-xs text-muted-foreground">*</span>
+  }
+  return (
+    <span className="font-mono text-xs">
+      {normalized.map((method, idx) => {
+        const upper = method.toUpperCase()
+        return (
+          <span key={method}>
+            {idx > 0 && <span className="text-muted-foreground">, </span>}
+            <span
+              className={cn(
+                upper === "DELETE" ? "text-destructive" : "text-foreground"
+              )}
+            >
+              {upper}
+            </span>
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
+function PresetRulesTable({
+  rules,
+  matchedIndex,
+  matchedDecision,
+}: {
+  rules: PolicyRule[]
+  matchedIndex?: number | null
+  matchedDecision?: "allow" | "deny"
+}) {
   const { t } = useI18n()
   return (
-    <div className="mt-3 overflow-x-auto rounded-md border bg-background">
+    <div className="overflow-hidden rounded-lg border">
       <Table>
-        <TableHeader>
-          <TableRow className="bg-muted/30 hover:bg-muted/30">
-            <TableHead className="w-[84px] text-xs">
-              {t("platforms.colAction")}
-            </TableHead>
-            <TableHead className="w-[120px] text-xs">
-              {t("platforms.colMethod")}
-            </TableHead>
-            <TableHead className="text-xs">{t("platforms.colHost")}</TableHead>
-            <TableHead className="text-xs">{t("platforms.colPath")}</TableHead>
+        <TableHeader className="bg-muted/40 [&_th]:first:pl-4 [&_th]:last:pr-4">
+          <TableRow className="hover:bg-transparent">
+            <TableHead className="w-28">{t("platforms.colAction")}</TableHead>
+            <TableHead className="w-36">{t("platforms.colMethod")}</TableHead>
+            <TableHead>{t("platforms.colHost")}</TableHead>
+            <TableHead>{t("platforms.colPath")}</TableHead>
           </TableRow>
         </TableHeader>
-        <TableBody>
-          {rules.map((rule, idx) => (
-            <TableRow key={idx}>
-              <TableCell>
-                <DecisionBadge decision={rule.effect} />
-              </TableCell>
-              <TableCell className="font-mono text-xs">
-                {rule.methods.join(", ") || "*"}
-              </TableCell>
-              <TableCell className="font-mono text-xs">
-                {rule.hosts.join(", ") || "*"}
-              </TableCell>
-              <TableCell className="font-mono text-xs text-muted-foreground">
-                {rule.paths.join(", ") || "/**"}
-              </TableCell>
-            </TableRow>
-          ))}
+        <TableBody className="[&_td]:first:pl-4 [&_td]:last:pr-4">
+          {rules.map((rule, idx) => {
+            const isMatched = matchedIndex === idx
+            return (
+              <TableRow
+                key={idx}
+                className={cn(
+                  isMatched &&
+                    (matchedDecision === "deny"
+                      ? "bg-destructive/10 hover:bg-destructive/15"
+                      : "bg-accent hover:bg-accent")
+                )}
+              >
+                <TableCell>
+                  <div className="flex items-center gap-1.5">
+                    <RuleDecisionBadge decision={rule.effect} />
+                    {isMatched && (
+                      <Badge variant="outline">
+                        {t("platforms.matchedRule")}
+                      </Badge>
+                    )}
+                  </div>
+                </TableCell>
+                <TableCell>
+                  <MethodBadges methods={rule.methods} />
+                </TableCell>
+                <TableCell className="font-mono text-xs">
+                  {rule.hosts.join(", ") || "*"}
+                </TableCell>
+                <TableCell className="font-mono text-xs text-muted-foreground">
+                  {rule.paths.join(", ") || "/**"}
+                </TableCell>
+              </TableRow>
+            )
+          })}
         </TableBody>
       </Table>
     </div>
   )
 }
 
-function SecretValueForm({
-  secretName,
+function SecretNameInput({
+  id,
+  value,
+  onChange,
+  placeholder,
   scope,
-  field,
-  configured,
-  updatedAt,
-  encryptionReady,
+  sharedSecrets,
+  disabled = false,
 }: {
+  id: string
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  scope: SecretScope
+  sharedSecrets: SecretMeta[]
+  disabled?: boolean
+}) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const canPick = scope === "shared" && sharedSecrets.length > 0
+
+  return (
+    <InputGroup data-disabled={disabled || undefined}>
+      <InputGroupInput
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        disabled={disabled}
+        autoComplete="off"
+        className="font-mono text-xs"
+      />
+      {canPick && (
+        <InputGroupAddon align="inline-end">
+          <Popover modal open={open} onOpenChange={setOpen}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <PopoverTrigger asChild>
+                  <InputGroupButton
+                    type="button"
+                    size="icon-xs"
+                    disabled={disabled}
+                    aria-label={t("platforms.pickSharedSecret")}
+                  >
+                    <ChevronsUpDown />
+                  </InputGroupButton>
+                </PopoverTrigger>
+              </TooltipTrigger>
+              <TooltipContent>{t("platforms.pickSharedSecret")}</TooltipContent>
+            </Tooltip>
+            <PopoverContent align="end" className="w-72 p-0">
+              <Command>
+                <CommandInput placeholder={t("platforms.searchSecrets")} />
+                <CommandList>
+                  <CommandEmpty>
+                    {t("platforms.noMatchingSecrets")}
+                  </CommandEmpty>
+                  <CommandGroup>
+                    {sharedSecrets.map((secret) => (
+                      <CommandItem
+                        key={secret.name}
+                        value={secret.name}
+                        data-checked={value === secret.name || undefined}
+                        onSelect={() => {
+                          onChange(secret.name)
+                          setOpen(false)
+                        }}
+                      >
+                        <KeyRound className="text-muted-foreground" />
+                        <span className="min-w-0 flex-1 truncate font-mono text-xs">
+                          {secret.name}
+                        </span>
+                      </CommandItem>
+                    ))}
+                  </CommandGroup>
+                </CommandList>
+              </Command>
+            </PopoverContent>
+          </Popover>
+        </InputGroupAddon>
+      )}
+    </InputGroup>
+  )
+}
+
+interface SecretValueTarget {
+  slot: string
+  field: string
   secretName: string
   scope: SecretScope
-  field: string
   configured: boolean
-  updatedAt: number | null
+}
+
+function SecretValueDialog({
+  target,
+  encryptionReady,
+  onOpenChange,
+}: {
+  target: SecretValueTarget | null
   encryptionReady: boolean
+  onOpenChange: (open: boolean) => void
 }) {
-  const { locale, t } = useI18n()
+  const { t } = useI18n()
   const upsertSecret = useUpsertSecretMutation()
   const [value, setValue] = useState("")
   const [revealed, setRevealed] = useState(false)
+  const [error, setError] = useState("")
 
-  async function handleSave(e: FormEvent) {
-    e.preventDefault()
-    if (!value.trim()) {
-      toast.error(t("platforms.errEmptySecret", { field }))
-      return
-    }
-    try {
-      await upsertSecret.mutateAsync({
-        name: secretName,
-        scope,
-        fields: { [field]: value },
-      })
+  useEffect(() => {
+    if (target) {
       setValue("")
       setRevealed(false)
-      toast.success(t("platforms.toastSecretSaved", { name: secretName }))
+      setError("")
+    }
+  }, [target])
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault()
+    if (!target || !encryptionReady || upsertSecret.isPending) return
+    if (!value.trim()) {
+      setError(t("platforms.errEmptySecret", { field: target.field }))
+      return
+    }
+    setError("")
+    try {
+      await upsertSecret.mutateAsync({
+        name: target.secretName,
+        scope: target.scope,
+        fields: { [target.field]: value },
+      })
+      toast.success(t("platforms.toastSecretSaved", { name: target.secretName }))
+      setValue("")
+      setRevealed(false)
+      onOpenChange(false)
     } catch (err) {
-      toast.error(getErrorMessage(err))
+      const msg = getErrorMessage(err)
+      setError(msg)
+      toast.error(msg)
     }
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-2.5 pt-2">
-      <div className="flex items-center justify-between gap-2 text-xs">
-        <Label
-          htmlFor={`secret-val-${secretName}-${field}`}
-          className="font-mono text-xs"
-        >
-          {field}
-        </Label>
-        <span
-          className={cn(
-            "text-[11px]",
-            configured ? "text-muted-foreground" : "text-warning"
-          )}
-        >
-          {configured && updatedAt
-            ? t("platforms.secretConfiguredAt", {
-                time: formatDateTime(updatedAt, locale),
-              })
-            : configured
-              ? t("platforms.secretConfiguredShort")
-              : t("platforms.secretNotEntered")}
-        </span>
-      </div>
+    <Dialog open={Boolean(target)} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {target && (
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <DialogHeader>
+              <DialogTitle className="flex flex-wrap items-center gap-2">
+                <span>
+                  {target.configured
+                    ? t("platforms.rotateSecret")
+                    : t("platforms.setSecret")}
+                </span>
+                <Badge variant="secondary" className="font-mono">
+                  {target.slot}
+                </Badge>
+              </DialogTitle>
+              <DialogDescription className="sr-only">
+                {t("platforms.secretDialogDesc")}
+              </DialogDescription>
+            </DialogHeader>
 
-      <div className="flex gap-2">
-        <div className="relative flex-1">
-          <Input
-            id={`secret-val-${secretName}-${field}`}
-            type={revealed ? "text" : "password"}
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder={
-              configured
-                ? t("platforms.secretPlaceholderOverwrite", { field })
-                : t("platforms.secretPlaceholderNew", { field })
-            }
-            disabled={!encryptionReady || upsertSecret.isPending}
-            autoComplete="off"
-            className="pr-9 font-mono text-xs"
-          />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={revealed ? t("common.hide") : t("common.show")}
-            onClick={() => setRevealed((r) => !r)}
-            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground"
-          >
-            {revealed ? (
-              <EyeOff className="size-3.5" />
-            ) : (
-              <Eye className="size-3.5" />
-            )}
-          </Button>
-        </div>
+            <FieldGroup className="gap-4">
+              <Field>
+                <FieldTitle className="text-xs text-muted-foreground">
+                  {t("platforms.bindingName")}
+                </FieldTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="secondary">
+                    {target.scope === "shared"
+                      ? t("platforms.secretSharedTag")
+                      : t("platforms.secretPersonalTag")}
+                  </Badge>
+                  <code className="font-mono text-xs text-foreground">
+                    {target.secretName}
+                  </code>
+                </div>
+              </Field>
 
-        <Button
-          type="submit"
-          size="sm"
-          disabled={!encryptionReady || upsertSecret.isPending || !value.trim()}
-        >
-          <Save className="size-3.5" />
-          {upsertSecret.isPending
-            ? t("common.saving")
-            : t("platforms.saveSecret")}
-        </Button>
-      </div>
-    </form>
+              <Field data-invalid={Boolean(error) || undefined}>
+                <FieldLabel
+                  htmlFor="dialog-secret-value"
+                  className="font-mono text-xs"
+                >
+                  {target.field}
+                </FieldLabel>
+                <InputGroup>
+                  <InputGroupInput
+                    id="dialog-secret-value"
+                    type={revealed ? "text" : "password"}
+                    value={value}
+                    onChange={(e) => {
+                      setValue(e.target.value)
+                      if (error) setError("")
+                    }}
+                    placeholder={
+                      target.configured
+                        ? t("platforms.secretPlaceholderOverwrite", {
+                            field: target.field,
+                          })
+                        : t("platforms.secretPlaceholderNew", {
+                            field: target.field,
+                          })
+                    }
+                    disabled={!encryptionReady || upsertSecret.isPending}
+                    aria-invalid={Boolean(error) || undefined}
+                    autoComplete="off"
+                    autoFocus
+                    className="font-mono text-xs"
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton
+                      type="button"
+                      size="icon-xs"
+                      disabled={!encryptionReady || upsertSecret.isPending}
+                      aria-label={revealed ? t("common.hide") : t("common.show")}
+                      onClick={() => setRevealed((r) => !r)}
+                    >
+                      {revealed ? <EyeOff /> : <Eye />}
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                </InputGroup>
+                {error && <FieldError>{error}</FieldError>}
+              </Field>
+            </FieldGroup>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={upsertSecret.isPending}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button
+                type="submit"
+                disabled={
+                  !encryptionReady || upsertSecret.isPending || !value.trim()
+                }
+              >
+                {upsertSecret.isPending ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <Save data-icon="inline-start" />
+                )}
+                {upsertSecret.isPending
+                  ? t("common.saving")
+                  : t("platforms.saveSecret")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
   )
 }
 
-function EnableProviderPanel({
-  profileName,
-  provider,
-  isAdmin,
-  existingPlatformIds,
-  sharedSecrets,
-  submitting,
-  onEnable,
-}: {
-  profileName: string
-  provider: ProviderCatalogEntry
-  isAdmin: boolean
-  existingPlatformIds: string[]
-  sharedSecrets: SecretMeta[]
-  submitting: boolean
-  onEnable: (platform: PlatformSpec) => Promise<void>
-}) {
-  const { locale, t } = useI18n()
-  const isCustomHttp = provider.allow_multiple
-  const localizedName = displayProviderName(provider.id, provider.name, locale)
-  const presetNames = Object.keys(provider.presets)
-  const defaultPreset = provider.presets.readonly
-    ? "readonly"
-    : provider.presets.full
-      ? "full"
-      : (presetNames[0] ?? "none")
+interface BindingTarget {
+  slot: string
+  scope: SecretScope
+  name: string
+}
 
-  const [customId, setCustomId] = useState("")
-  const [params, setParams] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {}
-    for (const p of provider.params) {
-      if (p.default) initial[p.name] = p.default
-    }
-    return initial
-  })
-  const [preset, setPreset] = useState(defaultPreset)
-  const [showPresetPreview, setShowPresetPreview] = useState(false)
-  const [secretScope, setSecretScope] = useState<SecretScope>("shared")
-  const [secretName, setSecretName] = useState(
-    isCustomHttp ? "" : `${profileName}/${provider.id}`
-  )
+function EditBindingDialog({
+  target,
+  profileName,
+  platformId,
+  sharedSecrets,
+  saving,
+  onOpenChange,
+  onSaveBinding,
+}: {
+  target: BindingTarget | null
+  profileName: string
+  platformId: string
+  sharedSecrets: SecretMeta[]
+  saving: boolean
+  onOpenChange: (open: boolean) => void
+  onSaveBinding: (
+    slot: string,
+    scope: SecretScope,
+    name: string
+  ) => Promise<void>
+}) {
+  const { t } = useI18n()
+  const [scope, setScope] = useState<SecretScope>("shared")
+  const [name, setName] = useState("")
   const [error, setError] = useState("")
 
+  useEffect(() => {
+    if (target) {
+      setScope(target.scope)
+      setName(target.name)
+      setError("")
+    }
+  }, [target])
+
+  function handleScopeChange(nextScope: SecretScope) {
+    setScope(nextScope)
+    setName(nextScope === "shared" ? `${profileName}/${platformId}` : platformId)
+    setError("")
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault()
+    if (!target || saving) return
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setError(t("platforms.errRequiredParam", { name: t("platforms.bindingName") }))
+      return
+    }
+    setError("")
+    try {
+      await onSaveBinding(target.slot, scope, trimmed)
+      onOpenChange(false)
+    } catch (err) {
+      setError(getErrorMessage(err))
+    }
+  }
+
+  return (
+    <Dialog open={Boolean(target)} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        {target && (
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <DialogHeader>
+              <DialogTitle className="flex flex-wrap items-center gap-2">
+                <span>{t("platforms.editBinding")}</span>
+                <Badge variant="secondary" className="font-mono">
+                  {target.slot}
+                </Badge>
+              </DialogTitle>
+              <DialogDescription className="sr-only">
+                {t("platforms.editBindingDesc")}
+              </DialogDescription>
+            </DialogHeader>
+
+            <FieldGroup className="gap-4">
+              <Field>
+                <FieldLabel htmlFor="dialog-binding-scope">
+                  {t("platforms.secretScope")}
+                </FieldLabel>
+                <Select
+                  value={scope}
+                  onValueChange={(v) => handleScopeChange(v as SecretScope)}
+                  disabled={saving}
+                >
+                  <SelectTrigger id="dialog-binding-scope" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="shared">
+                        {t("platforms.secretSharedAdmin")}
+                      </SelectItem>
+                      <SelectItem value="personal">
+                        {t("platforms.secretPersonal")}
+                      </SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+
+              <Field data-invalid={Boolean(error) || undefined}>
+                <FieldLabel htmlFor="dialog-binding-name">
+                  {t("platforms.bindingName")}
+                </FieldLabel>
+                <SecretNameInput
+                  id="dialog-binding-name"
+                  value={name}
+                  onChange={(v) => {
+                    setName(v)
+                    if (error) setError("")
+                  }}
+                  placeholder={
+                    scope === "shared"
+                      ? `${profileName}/${platformId}`
+                      : platformId
+                  }
+                  scope={scope}
+                  sharedSecrets={sharedSecrets}
+                  disabled={saving}
+                />
+                {error && <FieldError>{error}</FieldError>}
+              </Field>
+            </FieldGroup>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={saving}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button type="submit" disabled={saving || !name.trim()}>
+                {saving ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <Save data-icon="inline-start" />
+                )}
+                {saving ? t("common.saving") : t("common.save")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function AddPlatformDialog({
+  open,
+  onOpenChange,
+  profileName,
+  unmountedNamedProviders,
+  genericProvider,
+  existingPlatformIds,
+  sharedSecrets,
+  initialProviderId,
+  submitting,
+  onAddPlatform,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  profileName: string
+  unmountedNamedProviders: ProviderCatalogEntry[]
+  genericProvider: ProviderCatalogEntry | null
+  existingPlatformIds: string[]
+  sharedSecrets: SecretMeta[]
+  initialProviderId?: string
+  submitting: boolean
+  onAddPlatform: (spec: PlatformSpec) => Promise<void>
+}) {
+  const { locale, t } = useI18n()
+  const hasCatalog = unmountedNamedProviders.length > 0
+  const hasCustomHttp = Boolean(genericProvider)
+
+  const [mode, setMode] = useState<"catalog" | "custom">(() =>
+    hasCatalog ? "catalog" : "custom"
+  )
+  const [selectedCatalogId, setSelectedCatalogId] = useState<string>(
+    () => unmountedNamedProviders[0]?.id ?? ""
+  )
+  const [customId, setCustomId] = useState("")
+  const [params, setParams] = useState<Record<string, string>>({})
+  const [preset, setPreset] = useState("none")
+  const [secretScope, setSecretScope] = useState<SecretScope>("shared")
+  const [secretName, setSecretName] = useState("")
+  const [error, setError] = useState("")
+
+  function initializeForProvider(
+    provider: ProviderCatalogEntry | null,
+    nextCustomId = ""
+  ) {
+    setError("")
+    if (!provider) {
+      setParams({})
+      setPreset("none")
+      setSecretScope("shared")
+      setSecretName("")
+      return
+    }
+    const nextParams = getInitialParams(provider)
+    if (provider.allow_multiple && nextCustomId) {
+      nextParams.env_var = suggestEnvVar(nextCustomId)
+    }
+    setParams(nextParams)
+    setPreset(getDefaultPreset(provider))
+    setSecretScope("shared")
+    setSecretName(
+      provider.allow_multiple
+        ? nextCustomId
+          ? `${profileName}/${nextCustomId}`
+          : ""
+        : `${profileName}/${provider.id}`
+    )
+  }
+
+  useEffect(() => {
+    if (!open) return
+    setCustomId("")
+    if (hasCatalog) {
+      const preferred =
+        initialProviderId &&
+        unmountedNamedProviders.some((p) => p.id === initialProviderId)
+          ? initialProviderId
+          : unmountedNamedProviders[0].id
+      setMode("catalog")
+      setSelectedCatalogId(preferred)
+      const prov =
+        unmountedNamedProviders.find((p) => p.id === preferred) ?? null
+      initializeForProvider(prov)
+    } else if (genericProvider) {
+      setMode("custom")
+      setSelectedCatalogId("")
+      initializeForProvider(genericProvider, "")
+    } else {
+      initializeForProvider(null)
+    }
+  }, [open, initialProviderId, hasCatalog, profileName])
+
+  const effectiveMode: "catalog" | "custom" =
+    hasCatalog && hasCustomHttp
+      ? mode
+      : hasCatalog
+        ? "catalog"
+        : "custom"
+
+  const activeProvider = useMemo(() => {
+    if (effectiveMode === "custom") return genericProvider
+    return (
+      unmountedNamedProviders.find((p) => p.id === selectedCatalogId) ??
+      unmountedNamedProviders[0] ??
+      null
+    )
+  }, [effectiveMode, genericProvider, unmountedNamedProviders, selectedCatalogId])
+
+  const isCustomHttp = Boolean(activeProvider?.allow_multiple)
+  const localizedName = activeProvider
+    ? displayProviderName(activeProvider.id, activeProvider.name, locale)
+    : ""
+  const presetNames = activeProvider ? Object.keys(activeProvider.presets) : []
   const presetRules =
-    preset !== "none" ? (provider.presets[preset] ?? []) : []
+    activeProvider && preset !== "none"
+      ? (activeProvider.presets[preset] ?? [])
+      : []
+
+  function handleModeChange(nextMode: "catalog" | "custom") {
+    setMode(nextMode)
+    setCustomId("")
+    if (nextMode === "custom") {
+      initializeForProvider(genericProvider, "")
+    } else {
+      const nextProv =
+        unmountedNamedProviders.find((p) => p.id === selectedCatalogId) ??
+        unmountedNamedProviders[0] ??
+        null
+      if (nextProv) setSelectedCatalogId(nextProv.id)
+      initializeForProvider(nextProv)
+    }
+  }
+
+  function handleSelectCatalogProvider(provider: ProviderCatalogEntry) {
+    setSelectedCatalogId(provider.id)
+    initializeForProvider(provider)
+  }
 
   function handleCustomIdChange(val: string) {
     const clean = val.toLowerCase()
@@ -337,8 +914,12 @@ function EnableProviderPanel({
 
   function handleScopeChange(nextScope: SecretScope) {
     setSecretScope(nextScope)
-    const effectiveId = isCustomHttp ? customId.trim() : provider.id
-    if (!effectiveId) return
+    if (!activeProvider) return
+    const effectiveId = isCustomHttp ? customId.trim() : activeProvider.id
+    if (!effectiveId) {
+      setSecretName("")
+      return
+    }
     setSecretName(
       nextScope === "shared" ? `${profileName}/${effectiveId}` : effectiveId
     )
@@ -346,7 +927,11 @@ function EnableProviderPanel({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
-    const id = isCustomHttp ? customId.trim().toLowerCase() : provider.id
+    if (!activeProvider || submitting) return
+
+    const id = isCustomHttp
+      ? customId.trim().toLowerCase()
+      : activeProvider.id
     if (!IDENTIFIER_RE.test(id)) {
       setError(t("platforms.errId"))
       return
@@ -357,7 +942,7 @@ function EnableProviderPanel({
     }
 
     const cleanedParams: Record<string, string> = {}
-    for (const paramDef of provider.params) {
+    for (const paramDef of activeProvider.params) {
       const val = (params[paramDef.name] ?? "").trim()
       if (paramDef.required && !val) {
         setError(t("platforms.errRequiredParam", { name: paramDef.name }))
@@ -369,11 +954,11 @@ function EnableProviderPanel({
     }
 
     const secrets: PlatformSpec["secrets"] = {}
-    if (provider.secret_fields.length > 0) {
+    if (activeProvider.secret_fields.length > 0) {
       const targetName =
         secretName.trim() ||
         (secretScope === "shared" ? `${profileName}/${id}` : id)
-      for (const field of provider.secret_fields) {
+      for (const field of activeProvider.secret_fields) {
         secrets[field] = {
           source: "db",
           scope: secretScope,
@@ -384,9 +969,9 @@ function EnableProviderPanel({
 
     setError("")
     try {
-      await onEnable({
+      await onAddPlatform({
         id,
-        provider_id: provider.id,
+        provider_id: activeProvider.id,
         params: cleanedParams,
         secrets,
         preset: preset === "none" ? null : preset,
@@ -394,251 +979,318 @@ function EnableProviderPanel({
         routing: {},
         allow_insecure_http: false,
       })
+      onOpenChange(false)
     } catch (err) {
       setError(getErrorMessage(err))
     }
   }
 
   return (
-    <Card className="min-w-0 shadow-xs">
-      <CardHeader className="border-b pb-4">
-        <div className="flex items-start gap-3">
-          <ProviderIcon
-            icon={provider.icon}
-            providerId={provider.id}
-            name={localizedName}
-            size="lg"
-          />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle className="text-base font-semibold">
-                {isCustomHttp
-                  ? t("platforms.addCustomHttpTitle", { name: localizedName })
-                  : localizedName}
-              </CardTitle>
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {provider.id}
-              </code>
-              {!isCustomHttp && (
-                <span className="rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                  {t("common.disabled")}
-                </span>
-              )}
-            </div>
-            <CardDescription className="text-xs">
-              {provider.description}
-            </CardDescription>
-          </div>
-        </div>
-      </CardHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-xl">
+        <DialogHeader className="shrink-0">
+          <DialogTitle>{t("platforms.addPlatform")}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("platforms.addPlatformDesc")}
+          </DialogDescription>
+        </DialogHeader>
 
-      <CardContent className="space-y-5 pt-5">
-        {provider.default_inject_hosts.length > 0 && !isCustomHttp && (
-          <div className="space-y-1.5 text-xs">
-            <span className="text-muted-foreground">
-              {t("platforms.defaultHosts")}
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {provider.default_inject_hosts.map((host) => (
-                <code
-                  key={host}
-                  className="rounded bg-muted px-2 py-0.5 font-mono text-[11px]"
-                >
-                  {host}
-                </code>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {!isAdmin ? (
-          <div className="rounded-lg border border-dashed p-5 text-xs text-muted-foreground">
-            {t("platforms.notEnabledMember", { name: localizedName })}
-          </div>
+        {!hasCatalog && !hasCustomHttp ? (
+          <Empty className="border py-10">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <Blocks />
+              </EmptyMedia>
+              <EmptyDescription>{t("platforms.catalogEmpty")}</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {isCustomHttp && (
-              <div className="space-y-1.5">
-                <Label htmlFor="inline-custom-id" className="text-xs">
-                  {t("platforms.customIdLabel")}
-                </Label>
-                <Input
-                  id="inline-custom-id"
-                  placeholder={t("platforms.customIdPlaceholder")}
-                  value={customId}
-                  onChange={(e) => handleCustomIdChange(e.target.value)}
-                  className="max-w-sm font-mono text-xs"
-                  autoFocus
-                />
-              </div>
-            )}
-
-            {provider.params.length > 0 && (
-              <div className="grid gap-3 sm:grid-cols-2">
-                {provider.params.map((p) => (
-                  <div key={p.name} className="space-y-1.5">
-                    <Label
-                      htmlFor={`enable-param-${p.name}`}
-                      className="font-mono text-xs"
-                    >
-                      {p.name}
-                      {p.required && (
-                        <span className="ml-1 text-destructive">*</span>
-                      )}
-                    </Label>
-                    <Input
-                      id={`enable-param-${p.name}`}
-                      value={params[p.name] ?? ""}
-                      placeholder={p.default ?? t("common.required")}
-                      onChange={(e) =>
-                        setParams((prev) => ({
-                          ...prev,
-                          [p.name]: e.target.value,
-                        }))
-                      }
-                      className="h-8 font-mono text-xs"
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="rounded-lg border bg-muted/20 p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <Label
-                    htmlFor="enable-platform-preset"
-                    className="text-xs font-medium"
+          <form
+            onSubmit={handleSubmit}
+            className="flex min-h-0 flex-1 flex-col gap-4"
+          >
+            <ScrollArea className="-mx-4 [&>[data-slot=scroll-area-viewport]]:max-h-[calc(90dvh-11rem)]">
+              <div className="flex flex-col gap-5 px-4 py-1">
+                {hasCatalog && hasCustomHttp && (
+                  <Tabs
+                    value={effectiveMode}
+                    onValueChange={(v) =>
+                      handleModeChange(v as "catalog" | "custom")
+                    }
                   >
-                    {t("platforms.preset")}
-                  </Label>
-                  <Select value={preset} onValueChange={setPreset}>
-                    <SelectTrigger
-                      id="enable-platform-preset"
-                      size="sm"
-                      className="w-44 font-mono text-xs"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {presetNames.map((name) => (
-                        <SelectItem
-                          key={name}
-                          value={name}
-                          className="font-mono text-xs"
+                    <TabsList className="w-full">
+                      <TabsTrigger value="catalog">
+                        {t("platforms.catalogTab")}
+                      </TabsTrigger>
+                      <TabsTrigger value="custom">
+                        {t("platforms.customHttpTab")}
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                )}
+
+                {effectiveMode === "catalog" && (
+                  <ItemGroup className="grid gap-2 sm:grid-cols-2">
+                    {unmountedNamedProviders.map((prov) => {
+                      const provName = displayProviderName(
+                        prov.id,
+                        prov.name,
+                        locale
+                      )
+                      const selected = activeProvider?.id === prov.id
+                      return (
+                        <Item
+                          key={prov.id}
+                          variant={selected ? "muted" : "outline"}
+                          size="sm"
+                          asChild
+                          className={cn(
+                            "cursor-pointer flex-nowrap text-left hover:bg-muted/60",
+                            selected && "border-primary/50"
+                          )}
                         >
-                          {name}
-                        </SelectItem>
-                      ))}
-                      <SelectItem value="none">
-                        {t("platforms.presetNone")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectCatalogProvider(prov)}
+                          >
+                            <ItemMedia>
+                              <ProviderAvatar
+                                icon={prov.icon}
+                                providerId={prov.id}
+                                name={provName}
+                                size="sm"
+                              />
+                            </ItemMedia>
+                            <ItemContent className="min-w-0">
+                              <ItemTitle className="truncate">
+                                {provName}
+                              </ItemTitle>
+                              <ItemDescription className="line-clamp-1 text-xs">
+                                {prov.description}
+                              </ItemDescription>
+                            </ItemContent>
+                            {selected && (
+                              <ItemActions className="shrink-0">
+                                <Check className="size-4 text-primary" />
+                              </ItemActions>
+                            )}
+                          </button>
+                        </Item>
+                      )
+                    })}
+                  </ItemGroup>
+                )}
 
-                {presetRules.length > 0 && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="text-xs text-muted-foreground"
-                    onClick={() => setShowPresetPreview((v) => !v)}
-                  >
-                    {showPresetPreview ? (
-                      <ChevronDown className="size-3.5" />
-                    ) : (
-                      <ChevronRight className="size-3.5" />
-                    )}
-                    {t("platforms.presetRules", { count: presetRules.length })}
-                  </Button>
+                {activeProvider && (
+                  <>
+                    {effectiveMode === "catalog" && <Separator />}
+
+                    <FieldGroup className="gap-4">
+                      {activeProvider.default_inject_hosts.length > 0 &&
+                        !isCustomHttp &&
+                        activeProvider.params.length === 0 && (
+                          <Field>
+                            <FieldTitle>{t("platforms.defaultHosts")}</FieldTitle>
+                            <div className="flex flex-wrap gap-1.5">
+                              {activeProvider.default_inject_hosts.map(
+                                (host) => (
+                                  <Badge
+                                    key={host}
+                                    variant="secondary"
+                                    className="font-mono"
+                                  >
+                                    {host}
+                                  </Badge>
+                                )
+                              )}
+                            </div>
+                          </Field>
+                        )}
+
+                      {isCustomHttp && (
+                        <Field>
+                          <FieldLabel htmlFor="add-custom-id">
+                            {t("platforms.customIdLabel")}
+                          </FieldLabel>
+                          <Input
+                            id="add-custom-id"
+                            placeholder={t("platforms.customIdPlaceholder")}
+                            value={customId}
+                            onChange={(e) =>
+                              handleCustomIdChange(e.target.value)
+                            }
+                            className="font-mono text-xs"
+                            autoFocus
+                          />
+                        </Field>
+                      )}
+
+                      {activeProvider.params.length > 0 && (
+                        <FieldGroup className="gap-4">
+                          {activeProvider.params.map((p) => (
+                            <Field key={p.name}>
+                              <FieldLabel htmlFor={`add-param-${p.name}`}>
+                                <span className={cn(!p.label && "font-mono text-xs")}>
+                                  {p.label ?? p.name}
+                                </span>
+                                {p.required && (
+                                  <span className="text-destructive">*</span>
+                                )}
+                              </FieldLabel>
+                              <Input
+                                id={`add-param-${p.name}`}
+                                value={params[p.name] ?? ""}
+                                placeholder={p.default ?? t("common.required")}
+                                onChange={(e) =>
+                                  setParams((prev) => ({
+                                    ...prev,
+                                    [p.name]: e.target.value,
+                                  }))
+                                }
+                                className="font-mono text-xs"
+                              />
+                              {p.description && (
+                                <FieldDescription className="text-xs">
+                                  {p.description}
+                                </FieldDescription>
+                              )}
+                            </Field>
+                          ))}
+                        </FieldGroup>
+                      )}
+
+                      <Field>
+                        <FieldLabel htmlFor="add-platform-preset">
+                          {t("platforms.preset")}
+                        </FieldLabel>
+                        <Select value={preset} onValueChange={setPreset}>
+                          <SelectTrigger
+                            id="add-platform-preset"
+                            className="w-full font-mono text-xs sm:w-56"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              {presetNames.map((name) => (
+                                <SelectItem
+                                  key={name}
+                                  value={name}
+                                  className="font-mono text-xs"
+                                >
+                                  {name}
+                                </SelectItem>
+                              ))}
+                              <SelectItem value="none">
+                                {t("platforms.presetNone")}
+                              </SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      {presetRules.length > 0 && (
+                        <Accordion type="single" collapsible>
+                          <AccordionItem value="preset-preview">
+                            <AccordionTrigger className="py-2 text-xs">
+                              {t("platforms.presetRules", {
+                                count: presetRules.length,
+                              })}
+                            </AccordionTrigger>
+                            <AccordionContent>
+                              <PresetRulesTable rules={presetRules} />
+                            </AccordionContent>
+                          </AccordionItem>
+                        </Accordion>
+                      )}
+
+                      {activeProvider.secret_fields.length > 0 && (
+                        <div className="grid gap-4 sm:grid-cols-2">
+                          <Field>
+                            <FieldLabel htmlFor="add-secret-scope">
+                              {t("platforms.secretMode")}
+                            </FieldLabel>
+                            <Select
+                              value={secretScope}
+                              onValueChange={(v) =>
+                                handleScopeChange(v as SecretScope)
+                              }
+                            >
+                              <SelectTrigger
+                                id="add-secret-scope"
+                                className="w-full"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectGroup>
+                                  <SelectItem value="shared">
+                                    {t("platforms.secretShared")}
+                                  </SelectItem>
+                                  <SelectItem value="personal">
+                                    {t("platforms.secretPersonal")}
+                                  </SelectItem>
+                                </SelectGroup>
+                              </SelectContent>
+                            </Select>
+                          </Field>
+
+                          <Field>
+                            <FieldLabel htmlFor="add-secret-name">
+                              {t("platforms.secretName")}
+                            </FieldLabel>
+                            <SecretNameInput
+                              id="add-secret-name"
+                              value={secretName}
+                              onChange={setSecretName}
+                              placeholder={
+                                secretScope === "shared"
+                                  ? `${profileName}/${isCustomHttp ? customId || "api" : activeProvider.id}`
+                                  : isCustomHttp
+                                    ? customId || "api"
+                                    : activeProvider.id
+                              }
+                              scope={secretScope}
+                              sharedSecrets={sharedSecrets}
+                              disabled={submitting}
+                            />
+                          </Field>
+                        </div>
+                      )}
+
+                      {error && <FieldError>{error}</FieldError>}
+                    </FieldGroup>
+                  </>
                 )}
               </div>
-              {showPresetPreview && presetRules.length > 0 && (
-                <PresetRulesTable rules={presetRules} />
-              )}
-            </div>
+            </ScrollArea>
 
-            {provider.secret_fields.length > 0 && (
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="enable-secret-scope" className="text-xs">
-                    {t("platforms.secretMode")}
-                  </Label>
-                  <Select
-                    value={secretScope}
-                    onValueChange={(v) => handleScopeChange(v as SecretScope)}
-                  >
-                    <SelectTrigger id="enable-secret-scope" size="sm">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="shared">
-                        {t("platforms.secretShared")}
-                      </SelectItem>
-                      <SelectItem value="personal">
-                        {t("platforms.secretPersonal")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="enable-secret-name" className="text-xs">
-                    {t("platforms.secretName")}
-                  </Label>
-                  <Input
-                    id="enable-secret-name"
-                    value={secretName}
-                    onChange={(e) => setSecretName(e.target.value)}
-                    placeholder={
-                      secretScope === "shared"
-                        ? `${profileName}/${provider.id}`
-                        : provider.id
-                    }
-                    className="h-8 font-mono text-xs"
-                  />
-                  {secretScope === "shared" && sharedSecrets.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                      <span className="text-[11px] text-muted-foreground">
-                        {t("platforms.reuse")}
-                      </span>
-                      {sharedSecrets.slice(0, 5).map((s) => (
-                        <button
-                          key={s.name}
-                          type="button"
-                          onClick={() => setSecretName(s.name)}
-                          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
-                        >
-                          {s.name}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {error && (
-              <p className="text-xs text-destructive" role="alert">
-                {error}
-              </p>
-            )}
-
-            <div className="pt-1">
-              <Button type="submit" size="sm" disabled={submitting}>
-                <Plus />
+            <DialogFooter className="shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={submitting}
+              >
+                {t("common.cancel")}
+              </Button>
+              <Button type="submit" disabled={submitting || !activeProvider}>
+                {submitting ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <Plus data-icon="inline-start" />
+                )}
                 {submitting
                   ? t("common.saving")
                   : isCustomHttp
                     ? t("platforms.addCustomTo", { profile: profileName })
                     : t("platforms.enableNamed", { name: localizedName })}
               </Button>
-            </div>
+            </DialogFooter>
           </form>
         )}
-      </CardContent>
-    </Card>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -650,6 +1302,8 @@ function MountedPlatformWorkspace({
   encryptionReady,
   sharedSecrets,
   savingProfile,
+  initialTab,
+  initialSim,
   onSavePlatformSpec,
   onRemovePlatform,
 }: {
@@ -660,43 +1314,221 @@ function MountedPlatformWorkspace({
   encryptionReady: boolean
   sharedSecrets: SecretMeta[]
   savingProfile: boolean
-  onSavePlatformSpec: (nextSpec: PlatformSpec) => Promise<void>
+  initialTab?: "rules" | "secrets" | "params"
+  initialSim?: InitialSimParams
+  onSavePlatformSpec: (
+    nextSpec: PlatformSpec,
+    toastMsg?: string
+  ) => Promise<void>
   onRemovePlatform: () => void
 }) {
   const { locale, t } = useI18n()
-  const [tab, setTab] = useState<"rules" | "secrets" | "params">("rules")
-  const [draft, setDraft] = useState<PlatformSpec>(platform.spec)
-  const [showPresetRules, setShowPresetRules] = useState(false)
-  const [ruleDialogOpen, setRuleDialogOpen] = useState(false)
-  const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null)
-  const [narrowHostsInput, setNarrowHostsInput] = useState(
-    (platform.spec.routing.inject_hosts ?? []).join("\n")
+  const [tab, setTab] = useState<"rules" | "secrets" | "params">(
+    initialTab ?? "rules"
   )
 
   useEffect(() => {
-    setDraft(platform.spec)
-    setNarrowHostsInput((platform.spec.routing.inject_hosts ?? []).join("\n"))
+    if (initialTab) setTab(initialTab)
+  }, [initialTab])
+
+  const [draftPreset, setDraftPreset] = useState<string | null>(
+    platform.spec.preset
+  )
+  const [draftRules, setDraftRules] = useState<PolicyRule[]>(
+    platform.spec.rules
+  )
+  const [draftParams, setDraftParams] = useState<Record<string, string>>(
+    platform.spec.params
+  )
+  const candidateInjectHosts = useMemo(() => {
+    const base =
+      platform.available_inject_hosts &&
+      platform.available_inject_hosts.length > 0
+        ? platform.available_inject_hosts
+        : platform.inject_hosts
+    const extras = (platform.spec.routing.inject_hosts ?? []).filter(
+      (h) => !base.includes(h)
+    )
+    return [...base, ...extras]
   }, [platform])
 
+  const [selectedInjectHosts, setSelectedInjectHosts] = useState<string[]>(() =>
+    platform.spec.routing.inject_hosts ?? candidateInjectHosts
+  )
+
+  const [showSimulator, setShowSimulator] = useState(Boolean(initialSim))
+  const [presetRulesOpen, setPresetRulesOpen] = useState(false)
+  const [ruleDialogOpen, setRuleDialogOpen] = useState(false)
+  const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null)
+  const [prefillRule, setPrefillRule] = useState<PolicyRule | undefined>(
+    undefined
+  )
+  const [simResult, setSimResult] = useState<PolicySimulationResult | null>(
+    null
+  )
+  const [secretValueTarget, setSecretValueTarget] =
+    useState<SecretValueTarget | null>(null)
+  const [bindingTarget, setBindingTarget] = useState<BindingTarget | null>(null)
+
+  const normalizedInjectHosts = useMemo(() => {
+    const allSelected =
+      candidateInjectHosts.length > 0 &&
+      candidateInjectHosts.every((h) => selectedInjectHosts.includes(h)) &&
+      selectedInjectHosts.length === candidateInjectHosts.length
+    if (allSelected) return null
+    return candidateInjectHosts.filter((h) => selectedInjectHosts.includes(h))
+  }, [candidateInjectHosts, selectedInjectHosts])
+
+  const serverEditableKey = useMemo(
+    () =>
+      JSON.stringify({
+        preset: platform.spec.preset,
+        rules: platform.spec.rules,
+        params: platform.spec.params,
+        inject_hosts: platform.spec.routing.inject_hosts ?? null,
+      }),
+    [platform.spec]
+  )
+
+  const prevServerEditableKeyRef = useRef(serverEditableKey)
+  useEffect(() => {
+    if (prevServerEditableKeyRef.current !== serverEditableKey) {
+      prevServerEditableKeyRef.current = serverEditableKey
+      setDraftPreset(platform.spec.preset)
+      setDraftRules(platform.spec.rules)
+      setDraftParams(platform.spec.params)
+      setSelectedInjectHosts(
+        platform.spec.routing.inject_hosts ?? candidateInjectHosts
+      )
+    }
+  }, [serverEditableKey, platform.spec, candidateInjectHosts])
+
+  useEffect(() => {
+    if (initialSim) setShowSimulator(true)
+  }, [initialSim])
+
+  useEffect(() => {
+    if (!showSimulator) setSimResult(null)
+  }, [showSimulator])
+
+  useEffect(() => {
+    if (initialSim?.openAllowRule && isAdmin) {
+      setTab("rules")
+      setEditingRuleIndex(null)
+      setPrefillRule({
+        effect: "allow",
+        methods: initialSim.method ? [initialSim.method.toUpperCase()] : [],
+        hosts: initialSim.host ? [initialSim.host] : [],
+        paths: initialSim.path ? [initialSim.path.split("?")[0] || "/"] : [],
+      })
+      setRuleDialogOpen(true)
+    } else if (initialSim) {
+      setTab("rules")
+    }
+  }, [initialSim, isAdmin])
+
   const isDirty = useMemo(() => {
-    const nextNarrow = narrowHostsInput
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const origNarrow = platform.spec.routing.inject_hosts ?? []
-    const narrowChanged =
-      JSON.stringify(nextNarrow) !== JSON.stringify(origNarrow)
-    return (
-      narrowChanged || JSON.stringify(draft) !== JSON.stringify(platform.spec)
+    const draftKey = JSON.stringify({
+      preset: draftPreset,
+      rules: draftRules,
+      params: draftParams,
+      inject_hosts: normalizedInjectHosts,
+    })
+    return draftKey !== serverEditableKey
+  }, [
+    draftPreset,
+    draftRules,
+    draftParams,
+    normalizedInjectHosts,
+    serverEditableKey,
+  ])
+
+  function toggleInjectHost(host: string, checked: boolean) {
+    setSelectedInjectHosts((prev) => {
+      if (checked) {
+        return prev.includes(host) ? prev : [...prev, host]
+      }
+      if (prev.length <= 1) return prev
+      return prev.filter((h) => h !== host)
+    })
+  }
+
+  function handleDiscard() {
+    setDraftPreset(platform.spec.preset)
+    setDraftRules(platform.spec.rules)
+    setDraftParams(platform.spec.params)
+    setSelectedInjectHosts(
+      platform.spec.routing.inject_hosts ?? candidateInjectHosts
     )
-  }, [draft, narrowHostsInput, platform.spec])
+  }
+
+  useUnsavedChangesGuard("platform-workspace", isAdmin && isDirty, handleDiscard)
+
+  async function handleSaveAll() {
+    await onSavePlatformSpec({
+      ...platform.spec,
+      preset: draftPreset,
+      rules: draftRules,
+      params: draftParams,
+      routing: {
+        ...platform.spec.routing,
+        inject_hosts: normalizedInjectHosts,
+      },
+    })
+  }
+
+  async function handleSaveSecretBinding(
+    slot: string,
+    scope: SecretScope,
+    name: string
+  ) {
+    await onSavePlatformSpec(
+      {
+        ...platform.spec,
+        secrets: {
+          ...platform.spec.secrets,
+          [slot]: {
+            source: "db",
+            scope,
+            name: name.trim(),
+          },
+        },
+      },
+      t("platforms.toastBindingSaved")
+    )
+  }
+
+  useEffect(() => {
+    if (!isAdmin || !isDirty) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault()
+        if (!savingProfile) {
+          void handleSaveAll()
+        }
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+    }
+  }, [
+    isAdmin,
+    isDirty,
+    savingProfile,
+    draftPreset,
+    draftRules,
+    draftParams,
+    normalizedInjectHosts,
+    platform.spec,
+  ])
 
   const presetNames = providerMeta ? Object.keys(providerMeta.presets) : []
   const previewPresetRules = useMemo(() => {
-    if (!draft.preset) return []
-    if (draft.preset === platform.spec.preset) return platform.preset_rules
-    return providerMeta?.presets[draft.preset] ?? []
-  }, [draft.preset, platform.spec.preset, platform.preset_rules, providerMeta])
+    if (!draftPreset) return []
+    if (draftPreset === platform.spec.preset) return platform.preset_rules
+    return providerMeta?.presets[draftPreset] ?? []
+  }, [draftPreset, platform.spec.preset, platform.preset_rules, providerMeta])
 
   const localizedProviderName = displayProviderName(
     platform.spec.provider_id,
@@ -709,200 +1541,121 @@ function MountedPlatformWorkspace({
     ? platform.spec.id
     : `${localizedProviderName} · ${platform.spec.provider_id}`
 
-  function buildSpecForSave(): PlatformSpec {
-    const narrowed = narrowHostsInput
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean)
-    return {
-      ...draft,
-      routing: {
-        ...draft.routing,
-        inject_hosts: narrowed.length > 0 ? narrowed : null,
-      },
-    }
-  }
-
-  async function handleSaveAll() {
-    await onSavePlatformSpec(buildSpecForSave())
-  }
 
   function handleRuleSubmit(rule: PolicyRule) {
-    setDraft((prev) => {
-      const nextRules = [...prev.rules]
+    setDraftRules((prev) => {
+      const nextRules = [...prev]
       if (editingRuleIndex !== null) {
         nextRules[editingRuleIndex] = rule
       } else {
         nextRules.push(rule)
       }
-      return { ...prev, rules: nextRules }
+      return nextRules
     })
   }
 
   function moveRule(index: number, delta: -1 | 1) {
-    setDraft((prev) => {
+    setDraftRules((prev) => {
       const target = index + delta
-      if (target < 0 || target >= prev.rules.length) return prev
-      const next = [...prev.rules]
+      if (target < 0 || target >= prev.length) return prev
+      const next = [...prev]
       const [item] = next.splice(index, 1)
       next.splice(target, 0, item)
-      return { ...prev, rules: next }
+      return next
     })
   }
 
   function duplicateRule(index: number) {
-    setDraft((prev) => {
-      const copy = structuredClone(prev.rules[index])
-      const next = [...prev.rules]
+    setDraftRules((prev) => {
+      const copy = structuredClone(prev[index])
+      const next = [...prev]
       next.splice(index + 1, 0, copy)
-      return { ...prev, rules: next }
+      return next
     })
   }
 
   function deleteRule(index: number) {
-    setDraft((prev) => ({
-      ...prev,
-      rules: prev.rules.filter((_, i) => i !== index),
-    }))
+    setDraftRules((prev) => prev.filter((_, i) => i !== index))
   }
 
-  function updateSecretBinding(slot: string, scope: SecretScope, name: string) {
-    setDraft((prev) => ({
-      ...prev,
-      secrets: {
-        ...prev.secrets,
-        [slot]: {
-          source: "db",
-          scope,
-          name,
-        },
-      },
-    }))
+  function handleCreateAllowRuleFromSim(rule: PolicyRule) {
+    setEditingRuleIndex(null)
+    setPrefillRule(rule)
+    setRuleDialogOpen(true)
   }
+
+  const headerSubtitle = isNamed
+    ? (providerMeta?.description || null)
+    : (platform.inject_hosts[0] ?? null)
 
   return (
-    <Card className="min-w-0 shadow-xs">
-      <CardHeader className="flex flex-col gap-3 border-b pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 items-start gap-3">
-          <ProviderIcon
-            icon={platform.provider_icon}
-            providerId={platform.spec.provider_id}
-            name={localizedProviderName}
-            size="lg"
-          />
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle className="text-base font-semibold">
+    <div className="flex min-w-0 flex-col gap-5">
+      <div className="flex items-center justify-between gap-3 border-b pb-4">
+        <Item className="min-w-0 flex-nowrap p-0">
+          <ItemMedia>
+            <ProviderAvatar
+              icon={platform.provider_icon}
+              providerId={platform.spec.provider_id}
+              name={localizedProviderName}
+              size="lg"
+            />
+          </ItemMedia>
+          <ItemContent className="min-w-0">
+            <ItemTitle className="line-clamp-none w-full flex-wrap font-heading text-base font-medium">
+              <span className={cn("truncate", !isNamed && "font-mono")}>
                 {primaryTitle}
-              </CardTitle>
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {secondaryCode}
-              </code>
-            </div>
-            <CardDescription className="flex flex-wrap items-center gap-1.5 text-xs">
-              {platform.inject_hosts.map((host) => (
-                <code
-                  key={host}
-                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground"
-                >
-                  {host}
-                </code>
-              ))}
-            </CardDescription>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2">
-          {isAdmin && isDirty && (
-            <>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setDraft(platform.spec)
-                  setNarrowHostsInput(
-                    (platform.spec.routing.inject_hosts ?? []).join("\n")
-                  )
-                }}
-                disabled={savingProfile}
-              >
-                {t("common.discard")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => void handleSaveAll()}
-                disabled={savingProfile}
-              >
-                <Save />
-                {savingProfile ? t("common.saving") : t("common.saveChanges")}
-              </Button>
-            </>
-          )}
-          {isAdmin && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("platforms.removeAria", { name: primaryTitle })}
-              className="text-muted-foreground hover:text-destructive"
-              onClick={onRemovePlatform}
-              disabled={savingProfile}
-            >
-              <Trash2 className="size-4" />
-            </Button>
-          )}
-        </div>
-      </CardHeader>
-
-      <CardContent className="space-y-5 pt-4">
-        <Tabs
-          value={tab}
-          onValueChange={(v) => setTab(v as "rules" | "secrets" | "params")}
-        >
-          <TabsList>
-            <TabsTrigger value="rules">
-              {t("platforms.tabRules", { count: draft.rules.length })}
-            </TabsTrigger>
-            <TabsTrigger value="secrets">
-              {t("platforms.tabSecrets")}
-              {platform.secrets.some((s) => !s.configured) && (
-                <span className="ml-1.5 size-1.5 rounded-full bg-warning" />
+              </span>
+              {!isNamed && (
+                <Badge variant="secondary" className="font-mono">
+                  {secondaryCode}
+                </Badge>
               )}
-            </TabsTrigger>
+            </ItemTitle>
+            {headerSubtitle && (
+              <ItemDescription
+                className={cn("line-clamp-1 text-xs", !isNamed && "font-mono")}
+              >
+                {headerSubtitle}
+              </ItemDescription>
+            )}
+          </ItemContent>
+        </Item>
+      </div>
+
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setTab(v as "rules" | "secrets" | "params")}
+        className="gap-5"
+      >
+          <TabsList>
+            <TabsTrigger value="rules">{t("platforms.tabRulesPlain")}</TabsTrigger>
+            <TabsTrigger value="secrets">{t("platforms.tabSecrets")}</TabsTrigger>
             <TabsTrigger value="params">{t("platforms.tabParams")}</TabsTrigger>
           </TabsList>
 
           {/* TAB 1: ACCESS RULES */}
-          <TabsContent value="rules" className="mt-4 space-y-4">
-            <div className="rounded-lg border bg-muted/20 p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <Label
-                    htmlFor="platform-preset"
-                    className="text-xs font-medium"
+          <TabsContent value="rules" className="flex flex-col gap-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Field orientation="horizontal" className="w-auto gap-3">
+                <FieldLabel htmlFor="platform-preset" className="shrink-0">
+                  {t("platforms.preset")}
+                </FieldLabel>
+                {isAdmin ? (
+                  <Select
+                    value={draftPreset ?? "none"}
+                    onValueChange={(v) =>
+                      setDraftPreset(v === "none" ? null : v)
+                    }
                   >
-                    {t("platforms.preset")}
-                  </Label>
-                  {isAdmin ? (
-                    <Select
-                      value={draft.preset ?? "none"}
-                      onValueChange={(v) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          preset: v === "none" ? null : v,
-                        }))
-                      }
+                    <SelectTrigger
+                      id="platform-preset"
+                      size="sm"
+                      className="w-40 font-mono text-xs"
                     >
-                      <SelectTrigger
-                        id="platform-preset"
-                        size="sm"
-                        className="w-44 font-mono text-xs"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
                         {presetNames.map((p) => (
                           <SelectItem
                             key={p}
@@ -915,50 +1668,37 @@ function MountedPlatformWorkspace({
                         <SelectItem value="none">
                           {t("platforms.presetNone")}
                         </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  ) : (
-                    <code className="rounded bg-muted px-2 py-0.5 font-mono text-xs">
-                      {draft.preset ?? t("overview.noPreset")}
-                    </code>
-                  )}
-                </div>
-
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <span className="font-mono text-xs text-muted-foreground">
+                    {draftPreset ?? t("overview.noPreset")}
+                  </span>
+                )}
                 {previewPresetRules.length > 0 && (
                   <Button
                     type="button"
                     variant="ghost"
-                    size="xs"
-                    className="text-xs text-muted-foreground"
-                    onClick={() => setShowPresetRules((v) => !v)}
+                    size="sm"
+                    className="text-muted-foreground"
+                    onClick={() => setPresetRulesOpen(true)}
                   >
-                    {showPresetRules ? (
-                      <ChevronDown className="size-3.5" />
-                    ) : (
-                      <ChevronRight className="size-3.5" />
-                    )}
-                    {t("platforms.presetRules", {
-                      count: previewPresetRules.length,
-                    })}
+                    {t("platforms.viewPresetRules")}
                   </Button>
                 )}
-              </div>
+              </Field>
 
-              {showPresetRules && previewPresetRules.length > 0 && (
-                <PresetRulesTable rules={previewPresetRules} />
-              )}
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-xs font-medium">
-                    {t("platforms.customRules")}
-                  </h3>
-                  <p className="text-[11px] text-muted-foreground">
-                    {t("platforms.customRulesDesc")}
-                  </p>
-                </div>
+              <ButtonGroup>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowSimulator(true)}
+                >
+                  <Play data-icon="inline-start" />
+                  {t("platforms.simulatorToggle")}
+                </Button>
                 {isAdmin && (
                   <Button
                     type="button"
@@ -966,55 +1706,79 @@ function MountedPlatformWorkspace({
                     variant="outline"
                     onClick={() => {
                       setEditingRuleIndex(null)
+                      setPrefillRule(undefined)
                       setRuleDialogOpen(true)
                     }}
                   >
-                    <Plus />
+                    <Plus data-icon="inline-start" />
                     {t("platforms.addRule")}
                   </Button>
                 )}
-              </div>
+              </ButtonGroup>
+            </div>
 
-              {draft.rules.length === 0 ? (
-                <div className="rounded-lg border border-dashed py-8 text-center text-xs text-muted-foreground">
-                  {t("platforms.noCustomRules")}
-                </div>
-              ) : (
-                <div className="overflow-x-auto rounded-lg border">
-                  <Table>
-                    <TableHeader>
-                      <TableRow className="bg-muted/30 hover:bg-muted/30">
-                        <TableHead className="w-[44px] text-xs">#</TableHead>
-                        <TableHead className="w-[84px] text-xs">
-                          {t("platforms.colAction")}
+            {draftRules.length === 0 ? (
+              <Empty className="border py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <Shield />
+                  </EmptyMedia>
+                  <EmptyDescription>
+                    {t("platforms.noCustomRules")}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div className="overflow-hidden rounded-lg border">
+                <Table>
+                  <TableHeader className="bg-muted/40 [&_th]:first:pl-4 [&_th]:last:pr-4">
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="w-11">#</TableHead>
+                      <TableHead className="w-24">
+                        {t("platforms.colAction")}
+                      </TableHead>
+                      <TableHead className="w-28">
+                        {t("platforms.colMethod")}
+                      </TableHead>
+                      <TableHead>{t("platforms.colHost")}</TableHead>
+                      <TableHead>{t("platforms.colPath")}</TableHead>
+                      {isAdmin && (
+                        <TableHead className="w-28 text-right">
+                          {t("platforms.colActions")}
                         </TableHead>
-                        <TableHead className="w-[120px] text-xs">
-                          {t("platforms.colMethod")}
-                        </TableHead>
-                        <TableHead className="text-xs">
-                          {t("platforms.colHost")}
-                        </TableHead>
-                        <TableHead className="text-xs">
-                          {t("platforms.colPath")}
-                        </TableHead>
-                        {isAdmin && (
-                          <TableHead className="w-[136px] text-right text-xs">
-                            {t("platforms.colActions")}
-                          </TableHead>
-                        )}
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {draft.rules.map((rule, idx) => (
-                        <TableRow key={idx}>
+                      )}
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody className="[&_td]:first:pl-4 [&_td]:last:pr-4">
+                    {draftRules.map((rule, idx) => {
+                      const isMatched =
+                        simResult?.source === "custom" &&
+                        simResult.matchedIndex === idx
+                      return (
+                        <TableRow
+                          key={idx}
+                          className={cn(
+                            isMatched &&
+                              (simResult?.decision === "deny"
+                                ? "bg-destructive/10 hover:bg-destructive/15"
+                                : "bg-accent hover:bg-accent")
+                          )}
+                        >
                           <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
                             {idx + 1}
                           </TableCell>
                           <TableCell>
-                            <DecisionBadge decision={rule.effect} />
+                            <div className="flex items-center gap-1.5">
+                              <RuleDecisionBadge decision={rule.effect} />
+                              {isMatched && (
+                                <Badge variant="outline">
+                                  {t("platforms.matchedRule")}
+                                </Badge>
+                              )}
+                            </div>
                           </TableCell>
-                          <TableCell className="font-mono text-xs">
-                            {rule.methods.join(", ") || "*"}
+                          <TableCell>
+                            <MethodBadges methods={rule.methods} />
                           </TableCell>
                           <TableCell className="font-mono text-xs">
                             {rule.hosts.join(", ") || "*"}
@@ -1024,79 +1788,99 @@ function MountedPlatformWorkspace({
                           </TableCell>
                           {isAdmin && (
                             <TableCell className="text-right">
-                              <div className="flex justify-end gap-0.5">
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={t("platforms.moveUp")}
-                                  disabled={idx === 0}
-                                  onClick={() => moveRule(idx, -1)}
-                                >
-                                  <ArrowUp className="size-3.5" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={t("platforms.moveDown")}
-                                  disabled={idx === draft.rules.length - 1}
-                                  onClick={() => moveRule(idx, 1)}
-                                >
-                                  <ArrowDown className="size-3.5" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={t("platforms.duplicateRule")}
-                                  onClick={() => duplicateRule(idx)}
-                                >
-                                  <Copy className="size-3.5" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={t("platforms.editRule")}
-                                  onClick={() => {
-                                    setEditingRuleIndex(idx)
-                                    setRuleDialogOpen(true)
-                                  }}
-                                >
-                                  <Pencil className="size-3.5" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={t("platforms.deleteRule")}
-                                  className="hover:text-destructive"
-                                  onClick={() => deleteRule(idx)}
-                                >
-                                  <Trash2 className="size-3.5" />
-                                </Button>
+                              <div className="flex items-center justify-end gap-1">
+                                <ButtonGroup>
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="icon-xs"
+                                        aria-label={t("platforms.moveUp")}
+                                        disabled={idx === 0}
+                                        onClick={() => moveRule(idx, -1)}
+                                      >
+                                        <ArrowUp />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>
+                                      {t("platforms.moveUp")}
+                                    </TooltipContent>
+                                  </Tooltip>
+
+                                  <Tooltip>
+                                    <TooltipTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="outline"
+                                        size="icon-xs"
+                                        aria-label={t("platforms.moveDown")}
+                                        disabled={
+                                          idx === draftRules.length - 1
+                                        }
+                                        onClick={() => moveRule(idx, 1)}
+                                      >
+                                        <ArrowDown />
+                                      </Button>
+                                    </TooltipTrigger>
+                                    <TooltipContent>
+                                      {t("platforms.moveDown")}
+                                    </TooltipContent>
+                                  </Tooltip>
+                                </ButtonGroup>
+
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      aria-label={t("platforms.actions")}
+                                    >
+                                      <MoreHorizontal />
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end">
+                                    <DropdownMenuItem
+                                      onSelect={() => {
+                                        setEditingRuleIndex(idx)
+                                        setPrefillRule(undefined)
+                                        setRuleDialogOpen(true)
+                                      }}
+                                    >
+                                      <Pencil />
+                                      {t("platforms.editRule")}
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                      onSelect={() => duplicateRule(idx)}
+                                    >
+                                      <Copy />
+                                      {t("platforms.duplicateRule")}
+                                    </DropdownMenuItem>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      variant="destructive"
+                                      onSelect={() => deleteRule(idx)}
+                                    >
+                                      <Trash2 />
+                                      {t("platforms.deleteRule")}
+                                    </DropdownMenuItem>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
                               </div>
                             </TableCell>
                           )}
                         </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
-              )}
-            </div>
-
-            <PlatformSimulator
-              presetName={draft.preset}
-              presetRules={previewPresetRules}
-              customRules={draft.rules}
-              defaultHost={platform.inject_hosts[0] ?? ""}
-            />
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
           </TabsContent>
 
           {/* TAB 2: UPSTREAM SECRETS */}
-          <TabsContent value="secrets" className="mt-4 space-y-4">
+          <TabsContent value="secrets" className="flex flex-col gap-4">
             {!encryptionReady && (
               <Alert variant="destructive">
                 <CircleAlert />
@@ -1109,265 +1893,435 @@ function MountedPlatformWorkspace({
             )}
 
             {platform.secrets.length === 0 ? (
-              <div className="rounded-lg border border-dashed py-8 text-center text-xs text-muted-foreground">
-                {t("platforms.noSecretsNeeded")}
-              </div>
+              <Empty className="border py-10">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <KeyRound />
+                  </EmptyMedia>
+                  <EmptyDescription>
+                    {t("platforms.noSecretsNeeded")}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             ) : (
-              platform.secrets.map((slotStatus) => {
-                const draftBinding: SecretBinding | undefined =
-                  draft.secrets[slotStatus.slot]
-                const bindingScope: SecretScope =
-                  draftBinding?.source === "db"
-                    ? draftBinding.scope
-                    : (slotStatus.scope ?? "shared")
-                const bindingName =
-                  draftBinding?.source === "db"
-                    ? draftBinding.name
-                    : (slotStatus.name ??
-                      (bindingScope === "shared"
-                        ? `${profile.name}/${platform.spec.id}`
-                        : platform.spec.id))
+              <ItemGroup className="gap-3">
+                {platform.secrets.map((slotStatus) => {
+                  const savedBinding: SecretBinding | undefined =
+                    platform.spec.secrets[slotStatus.slot]
+                  const bindingScope: SecretScope =
+                    savedBinding?.source === "db"
+                      ? savedBinding.scope
+                      : (slotStatus.scope ?? "shared")
+                  const bindingName =
+                    savedBinding?.source === "db"
+                      ? savedBinding.name
+                      : (slotStatus.name ??
+                        (bindingScope === "shared"
+                          ? `${profile.name}/${platform.spec.id}`
+                          : platform.spec.id))
 
-                const savedDbName =
-                  platform.spec.secrets[slotStatus.slot]?.source === "db"
-                    ? (
-                        platform.spec.secrets[slotStatus.slot] as Extract<
-                          SecretBinding,
-                          { source: "db" }
-                        >
-                      ).name
-                    : null
-                const savedDbScope =
-                  platform.spec.secrets[slotStatus.slot]?.source === "db"
-                    ? (
-                        platform.spec.secrets[slotStatus.slot] as Extract<
-                          SecretBinding,
-                          { source: "db" }
-                        >
-                      ).scope
-                    : null
-                const bindingUnsaved =
-                  savedDbName !== bindingName || savedDbScope !== bindingScope
+                  const effectiveDbName =
+                    savedBinding?.source === "db"
+                      ? savedBinding.name
+                      : slotStatus.source === "db"
+                        ? slotStatus.name
+                        : null
+                  const effectiveDbScope =
+                    savedBinding?.source === "db"
+                      ? savedBinding.scope
+                      : slotStatus.source === "db"
+                        ? slotStatus.scope
+                        : null
+                  const canEditSecretValue = Boolean(
+                    slotStatus.can_edit && effectiveDbName && effectiveDbScope
+                  )
 
-                return (
-                  <div
-                    key={slotStatus.slot}
-                    className="space-y-3 rounded-lg border p-4"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-medium">
-                          {slotStatus.slot}
-                        </span>
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                          {bindingScope === "shared"
-                            ? t("platforms.secretSharedTag")
-                            : t("platforms.secretPersonalTag")}
-                        </span>
-                      </div>
-                      {slotStatus.name && (
-                        <code className="font-mono text-xs text-muted-foreground">
-                          {slotStatus.name}
-                        </code>
-                      )}
-                    </div>
+                  const boundKey = effectiveDbName ?? slotStatus.name
+                  const updatedAt =
+                    slotStatus.configured && slotStatus.updated_at
+                      ? slotStatus.updated_at
+                      : null
 
-                    {isAdmin && (
-                      <div className="grid gap-3 border-b pb-3 sm:grid-cols-2">
-                        <div className="space-y-1">
-                          <Label className="text-[11px] text-muted-foreground">
-                            {t("platforms.secretScope")}
-                          </Label>
-                          <Select
-                            value={bindingScope}
-                            onValueChange={(v) => {
-                              const nextScope = v as SecretScope
-                              const nextName =
-                                nextScope === "shared"
-                                  ? `${profile.name}/${platform.spec.id}`
-                                  : platform.spec.id
-                              updateSecretBinding(
-                                slotStatus.slot,
-                                nextScope,
-                                nextName
-                              )
-                            }}
-                          >
-                            <SelectTrigger size="sm">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="shared">
-                                {t("platforms.secretSharedAdmin")}
-                              </SelectItem>
-                              <SelectItem value="personal">
-                                {t("platforms.secretPersonal")}
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-
-                        <div className="space-y-1">
-                          <Label className="text-[11px] text-muted-foreground">
-                            {t("platforms.bindingName")}
-                          </Label>
-                          <Input
-                            value={bindingName}
-                            onChange={(e) =>
-                              updateSecretBinding(
-                                slotStatus.slot,
-                                bindingScope,
-                                e.target.value
-                              )
+                  return (
+                    <Item key={slotStatus.slot} variant="outline">
+                      <ItemMedia variant="icon">
+                        <KeyRound className="text-muted-foreground" />
+                      </ItemMedia>
+                      <ItemContent className="min-w-0">
+                        <ItemTitle className="line-clamp-none w-full flex-wrap">
+                          <span className="font-mono">{slotStatus.slot}</span>
+                          <Badge variant="secondary">
+                            {bindingScope === "shared"
+                              ? t("platforms.secretSharedTag")
+                              : t("platforms.secretPersonalTag")}
+                          </Badge>
+                          <Badge
+                            variant={
+                              slotStatus.configured ? "secondary" : "outline"
                             }
-                            className="h-8 font-mono text-xs"
-                          />
-                          {bindingScope === "shared" &&
-                            sharedSecrets.length > 0 && (
-                              <div className="flex flex-wrap gap-1 pt-0.5">
-                                {sharedSecrets.slice(0, 5).map((s) => (
-                                  <button
-                                    key={s.name}
-                                    type="button"
-                                    onClick={() =>
-                                      updateSecretBinding(
-                                        slotStatus.slot,
-                                        "shared",
-                                        s.name
-                                      )
-                                    }
-                                    className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
-                                  >
-                                    {s.name}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                        </div>
-                      </div>
-                    )}
+                          >
+                            {slotStatus.configured
+                              ? t("platforms.secretConfiguredShort")
+                              : t("platforms.secretNotEntered")}
+                          </Badge>
+                        </ItemTitle>
 
-                    {bindingUnsaved ? (
-                      <p className="text-xs text-muted-foreground">
-                        {t("platforms.bindingUnsaved")}
-                      </p>
-                    ) : slotStatus.can_edit && savedDbName && savedDbScope ? (
-                      <SecretValueForm
-                        secretName={savedDbName}
-                        scope={savedDbScope}
-                        field={slotStatus.field}
-                        configured={slotStatus.configured}
-                        updatedAt={slotStatus.updated_at}
-                        encryptionReady={encryptionReady}
-                      />
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        {slotStatus.source === "db" &&
-                        slotStatus.scope === "shared"
-                          ? slotStatus.configured
-                            ? t("platforms.sharedReady")
-                            : t("platforms.sharedMissing")
-                          : slotStatus.configured
-                            ? t("platforms.secretConfigured")
-                            : t("platforms.secretUnconfigured")}
-                      </p>
-                    )}
-                  </div>
-                )
-              })
+                        {(boundKey || updatedAt !== null) && (
+                          <ItemDescription className="line-clamp-none flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+                            {boundKey && (
+                              <code className="font-mono text-foreground/80">
+                                {boundKey}
+                              </code>
+                            )}
+                            {boundKey && updatedAt !== null && (
+                              <span aria-hidden="true">·</span>
+                            )}
+                            {updatedAt !== null && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span className="cursor-default tabular-nums">
+                                    {formatRelativeTime(updatedAt, locale)}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent className="font-mono tabular-nums">
+                                  {formatDateTime(updatedAt, locale)}
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
+                          </ItemDescription>
+                        )}
+                      </ItemContent>
+
+                      {(canEditSecretValue || isAdmin) && (
+                        <ItemActions>
+                          {canEditSecretValue &&
+                            effectiveDbName &&
+                            effectiveDbScope && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant={
+                                  slotStatus.configured
+                                    ? "outline"
+                                    : "default"
+                                }
+                                disabled={!encryptionReady}
+                                onClick={() =>
+                                  setSecretValueTarget({
+                                    slot: slotStatus.slot,
+                                    field: slotStatus.field,
+                                    secretName: effectiveDbName,
+                                    scope: effectiveDbScope,
+                                    configured: slotStatus.configured,
+                                  })
+                                }
+                              >
+                                {slotStatus.configured
+                                  ? t("platforms.rotateSecret")
+                                  : t("platforms.setSecret")}
+                              </Button>
+                            )}
+                          {isAdmin && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={savingProfile}
+                              onClick={() =>
+                                setBindingTarget({
+                                  slot: slotStatus.slot,
+                                  scope: bindingScope,
+                                  name: bindingName,
+                                })
+                              }
+                            >
+                              {t("platforms.editBinding")}
+                            </Button>
+                          )}
+                        </ItemActions>
+                      )}
+                    </Item>
+                  )
+                })}
+              </ItemGroup>
             )}
           </TabsContent>
 
-          {/* TAB 3: PARAMS & ROUTING */}
-          <TabsContent value="params" className="mt-4 space-y-4">
+          {/* TAB 3: PARAMS & SETTINGS */}
+          <TabsContent value="params" className="flex flex-col">
             {providerMeta && providerMeta.params.length > 0 && (
-              <div className="space-y-3 rounded-lg border p-4">
-                <h3 className="text-xs font-medium">
-                  {t("platforms.paramsTitle")}
-                </h3>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {providerMeta.params.map((p) => (
-                    <div key={p.name} className="space-y-1">
-                      <Label className="font-mono text-xs">
-                        {p.name}
-                        {p.required && (
-                          <span className="ml-1 text-destructive">*</span>
-                        )}
-                      </Label>
-                      <Input
-                        value={draft.params[p.name] ?? p.default ?? ""}
-                        disabled={!isAdmin}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            params: { ...prev.params, [p.name]: e.target.value },
-                          }))
-                        }
-                        className="h-8 font-mono text-xs"
-                      />
-                    </div>
-                  ))}
+              <section className="grid grid-cols-1 gap-x-12 gap-y-4 py-6 first:pt-2 md:grid-cols-3">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-medium">
+                    {t("platforms.paramsTitle")}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t("platforms.paramsDesc")}
+                  </p>
                 </div>
-              </div>
+                <FieldGroup className="gap-5 md:col-span-2">
+                  {providerMeta.params.map((p) => (
+                    <Field key={p.name} data-disabled={!isAdmin || undefined}>
+                      <FieldLabel htmlFor={`param-${p.name}`}>
+                        <span className={cn(!p.label && "font-mono text-xs")}>
+                          {p.label ?? p.name}
+                        </span>
+                        {p.required && (
+                          <span className="text-destructive">*</span>
+                        )}
+                      </FieldLabel>
+                      <Input
+                        id={`param-${p.name}`}
+                        value={draftParams[p.name] ?? p.default ?? ""}
+                        disabled={!isAdmin}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          setDraftParams((prev) => {
+                            if (
+                              !p.required &&
+                              nextVal === (p.default ?? "") &&
+                              !(p.name in platform.spec.params)
+                            ) {
+                              const { [p.name]: _, ...rest } = prev
+                              return rest
+                            }
+                            return { ...prev, [p.name]: nextVal }
+                          })
+                        }}
+                        className="font-mono text-xs"
+                      />
+                      {p.description && (
+                        <FieldDescription className="text-xs">
+                          {p.description}
+                        </FieldDescription>
+                      )}
+                    </Field>
+                  ))}
+                </FieldGroup>
+              </section>
             )}
 
-            <div className="space-y-3 rounded-lg border p-4">
-              <div className="space-y-0.5">
-                <h3 className="text-xs font-medium">
-                  {t("platforms.narrowHostsTitle")}
-                </h3>
-                <p className="text-[11px] text-muted-foreground">
-                  {t("platforms.narrowHostsDesc")}
-                </p>
-              </div>
-              <textarea
-                rows={3}
-                disabled={!isAdmin}
-                value={narrowHostsInput}
-                onChange={(e) => setNarrowHostsInput(e.target.value)}
-                placeholder={platform.inject_hosts.join("\n")}
-                className="w-full rounded-md border bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-              />
-              {platform.server_tunnel_hosts.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs">
-                  <span className="text-muted-foreground">
-                    {t("platforms.l4TunnelHosts")}
-                  </span>
-                  {platform.server_tunnel_hosts.map((h) => (
-                    <code
-                      key={h}
-                      className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]"
+            {candidateInjectHosts.length > 1 && (
+              <>
+                {providerMeta && providerMeta.params.length > 0 && <Separator />}
+                <section className="grid grid-cols-1 gap-x-12 gap-y-4 py-6 first:pt-2 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-medium">
+                      {t("platforms.injectHostsTitle")}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("platforms.injectHostsDesc")}
+                    </p>
+                  </div>
+                  <FieldGroup className="gap-3 md:col-span-2">
+                    {candidateInjectHosts.map((host) => {
+                      const checked = selectedInjectHosts.includes(host)
+                      const isLastChecked =
+                        checked && selectedInjectHosts.length <= 1
+                      return (
+                        <Field
+                          key={host}
+                          orientation="horizontal"
+                          data-disabled={!isAdmin || isLastChecked || undefined}
+                        >
+                          <Checkbox
+                            id={`inject-host-${host}`}
+                            checked={checked}
+                            disabled={!isAdmin || isLastChecked}
+                            onCheckedChange={(next) =>
+                              toggleInjectHost(host, Boolean(next))
+                            }
+                          />
+                          <FieldLabel
+                            htmlFor={`inject-host-${host}`}
+                            className="cursor-pointer font-mono text-xs font-normal"
+                          >
+                            {host}
+                          </FieldLabel>
+                        </Field>
+                      )
+                    })}
+                  </FieldGroup>
+                </section>
+              </>
+            )}
+
+            {platform.server_tunnel_hosts.length > 0 && (
+              <>
+                <Separator />
+                <section className="grid grid-cols-1 gap-x-12 gap-y-4 py-6 first:pt-2 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-medium">
+                      {t("platforms.l4TunnelHosts")}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("platforms.passthroughHostsDesc")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-start gap-2 md:col-span-2">
+                    {platform.server_tunnel_hosts.map((host) => (
+                      <Badge
+                        key={host}
+                        variant="secondary"
+                        className="font-mono"
+                      >
+                        {host}
+                      </Badge>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+
+            {isAdmin && (
+              <>
+                <Separator />
+                <section className="grid grid-cols-1 gap-x-12 gap-y-4 py-6 first:pt-2 md:grid-cols-3 md:items-center">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-medium">
+                      {t("platforms.removeTitle")}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("platforms.removeDesc")}
+                    </p>
+                  </div>
+                  <div className="flex items-center md:col-span-2 md:justify-end">
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      onClick={onRemovePlatform}
+                      disabled={savingProfile}
                     >
-                      {h}
-                    </code>
-                  ))}
-                </div>
-              )}
-            </div>
+                      <Trash2 data-icon="inline-start" />
+                      {t("platforms.removeButton")}
+                    </Button>
+                  </div>
+                </section>
+              </>
+            )}
           </TabsContent>
         </Tabs>
-      </CardContent>
+
+      {isAdmin && isDirty && (
+        <div className="flex items-center justify-end gap-2 border-t pt-4">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleDiscard}
+            disabled={savingProfile}
+          >
+            {t("common.discard")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => void handleSaveAll()}
+            disabled={savingProfile}
+          >
+            {savingProfile ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <Save data-icon="inline-start" />
+            )}
+            {savingProfile ? t("common.saving") : t("common.saveChanges")}
+          </Button>
+        </div>
+      )}
+
+      <Dialog open={presetRulesOpen} onOpenChange={setPresetRulesOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="font-mono text-sm">
+              {draftPreset ?? t("platforms.preset")}
+            </DialogTitle>
+            <DialogDescription className="sr-only">
+              {t("platforms.viewPresetRules")}
+            </DialogDescription>
+          </DialogHeader>
+          <PresetRulesTable rules={previewPresetRules} />
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={showSimulator} onOpenChange={setShowSimulator}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>{t("platforms.simulatorToggle")}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {t("platforms.simulatorToggle")}
+            </DialogDescription>
+          </DialogHeader>
+          <PlatformSimulator
+            presetName={draftPreset}
+            presetRules={previewPresetRules}
+            customRules={draftRules}
+            defaultHost={platform.inject_hosts[0] ?? ""}
+            initialMethod={initialSim?.method}
+            initialHost={initialSim?.host}
+            initialPath={initialSim?.path}
+            fromAudit={Boolean(initialSim)}
+            onResultChange={setSimResult}
+            onCreateAllowRule={
+              isAdmin
+                ? (rule) => {
+                    setShowSimulator(false)
+                    handleCreateAllowRuleFromSim(rule)
+                  }
+                : undefined
+            }
+          />
+        </DialogContent>
+      </Dialog>
 
       <RuleEditorDialog
         open={ruleDialogOpen}
+        isEditing={editingRuleIndex !== null}
         rule={
-          editingRuleIndex !== null ? draft.rules[editingRuleIndex] : undefined
+          editingRuleIndex !== null
+            ? draftRules[editingRuleIndex]
+            : prefillRule
         }
         suggestedHosts={platform.inject_hosts}
-        onOpenChange={setRuleDialogOpen}
+        onOpenChange={(open) => {
+          setRuleDialogOpen(open)
+          if (!open) setPrefillRule(undefined)
+        }}
         onSubmitRule={handleRuleSubmit}
       />
-    </Card>
+
+      <SecretValueDialog
+        target={secretValueTarget}
+        encryptionReady={encryptionReady}
+        onOpenChange={(open) => !open && setSecretValueTarget(null)}
+      />
+
+      {isAdmin && (
+        <EditBindingDialog
+          target={bindingTarget}
+          profileName={profile.name}
+          platformId={platform.spec.id}
+          sharedSecrets={sharedSecrets}
+          saving={savingProfile}
+          onOpenChange={(open) => !open && setBindingTarget(null)}
+          onSaveBinding={handleSaveSecretBinding}
+        />
+      )}
+    </div>
   )
 }
 
 export function PlatformsPage({
   initialPlatform,
+  initialTab,
   openAdd,
+  initialSim,
+  onPlatformChange,
 }: PlatformsPageProps) {
   const { session } = useAuth()
   const { activeProfile, providers, sharedSecrets, setCreateDialogOpen } =
     useActiveProfile()
+  const { confirmIfDirty } = useUnsavedChanges()
   const { locale, t } = useI18n()
   const detailQuery = useProfileDetailQuery(activeProfile)
   const updateProfile = useUpdateProfileMutation(activeProfile)
@@ -1387,111 +2341,116 @@ export function PlatformsPage({
     () => new Map(mountedPlatforms.map((p) => [p.spec.id, p])),
     [mountedPlatforms]
   )
-  const customHttpInstances = useMemo(
-    () =>
-      mountedPlatforms.filter(
-        (p) => genericProvider && p.spec.provider_id === genericProvider.id
-      ),
-    [mountedPlatforms, genericProvider]
+  const unmountedNamedProviders = useMemo(
+    () => namedProviders.filter((p) => !mountedById.has(p.id)),
+    [namedProviders, mountedById]
   )
 
-  const [selection, setSelection] = useState<Selection | null>(null)
+  const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(
+    initialPlatform ?? null
+  )
+  const [addDialogOpen, setAddDialogOpen] = useState(false)
+  const [addInitialProviderId, setAddInitialProviderId] = useState<
+    string | undefined
+  >(undefined)
   const [removeTarget, setRemoveTarget] = useState<PlatformDetail | null>(null)
+  const [autoSecretsFor, setAutoSecretsFor] = useState<string | null>(null)
+  const handledUnmountedRef = useRef<string | null>(null)
+
+  const isAdmin = Boolean(session?.context.admin)
 
   useEffect(() => {
-    if (openAdd && genericProvider && session?.context.admin) {
-      setSelection({ kind: "new_generic" })
+    setSelectedPlatformId(initialPlatform ?? null)
+    if (!initialPlatform) {
+      handledUnmountedRef.current = null
+    }
+  }, [initialPlatform])
+
+  useEffect(() => {
+    if (!detail || !isAdmin) return
+    if (openAdd) {
+      setAddInitialProviderId(undefined)
+      setAddDialogOpen(true)
       return
     }
-    if (initialPlatform) {
-      if (namedProviders.some((p) => p.id === initialPlatform)) {
-        setSelection({ kind: "provider", providerId: initialPlatform })
-        return
-      }
-      if (mountedById.has(initialPlatform)) {
-        setSelection({ kind: "custom", platformId: initialPlatform })
-        return
-      }
+    if (
+      initialPlatform &&
+      !mountedById.has(initialPlatform) &&
+      handledUnmountedRef.current !== initialPlatform &&
+      unmountedNamedProviders.some((p) => p.id === initialPlatform)
+    ) {
+      handledUnmountedRef.current = initialPlatform
+      setAddInitialProviderId(initialPlatform)
+      setAddDialogOpen(true)
     }
-  }, [
-    initialPlatform,
-    openAdd,
-    namedProviders,
-    mountedById,
-    genericProvider,
-    session?.context.admin,
-  ])
-
-  const effectiveSelection = useMemo<Selection | null>(() => {
-    if (selection) {
-      if (
-        selection.kind === "provider" &&
-        namedProviders.some((p) => p.id === selection.providerId)
-      ) {
-        return selection
-      }
-      if (
-        selection.kind === "custom" &&
-        customHttpInstances.some((p) => p.spec.id === selection.platformId)
-      ) {
-        return selection
-      }
-      if (selection.kind === "new_generic" && genericProvider) {
-        return selection
-      }
-    }
-    const firstMountedNamed = namedProviders.find((p) => mountedById.has(p.id))
-    if (firstMountedNamed) {
-      return { kind: "provider", providerId: firstMountedNamed.id }
-    }
-    if (customHttpInstances[0]) {
-      return { kind: "custom", platformId: customHttpInstances[0].spec.id }
-    }
-    if (namedProviders[0]) {
-      return { kind: "provider", providerId: namedProviders[0].id }
-    }
-    if (genericProvider) {
-      return { kind: "new_generic" }
-    }
-    return null
-  }, [
-    selection,
-    namedProviders,
-    customHttpInstances,
-    mountedById,
-    genericProvider,
-  ])
+  }, [openAdd, initialPlatform, detail, isAdmin, mountedById, unmountedNamedProviders])
 
   if (!session) return null
-  const isAdmin = session.context.admin
 
   if (!activeProfile) {
     return (
-      <div className="flex flex-col gap-5">
-        <PageHeader title={t("nav.platforms")} />
-        <Card className="shadow-xs">
-          <Empty className="border-0 py-14">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <Blocks />
-              </EmptyMedia>
-              <EmptyTitle className="text-base">
-                {t("platforms.emptyTitle")}
-              </EmptyTitle>
-              <EmptyDescription>{t("platforms.emptyDesc")}</EmptyDescription>
-            </EmptyHeader>
-            {isAdmin && (
-              <EmptyContent>
-                <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
-                  <Plus />
-                  {t("sidebar.newProfile")}
-                </Button>
-              </EmptyContent>
-            )}
-          </Empty>
-        </Card>
+      <div className="flex flex-col gap-6">
+        <Item className="px-0 py-0">
+          <ItemContent>
+            <ItemTitle className="font-heading text-lg font-semibold">
+              {t("nav.platforms")}
+            </ItemTitle>
+          </ItemContent>
+        </Item>
+
+        <Empty className="border py-14">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Blocks />
+            </EmptyMedia>
+            <EmptyTitle>{t("platforms.emptyTitle")}</EmptyTitle>
+          </EmptyHeader>
+          {isAdmin && (
+            <EmptyContent>
+              <Button size="sm" onClick={() => setCreateDialogOpen(true)}>
+                <Plus data-icon="inline-start" />
+                {t("sidebar.newProfile")}
+              </Button>
+            </EmptyContent>
+          )}
+        </Empty>
       </div>
     )
+  }
+
+  const selectedMounted = selectedPlatformId
+    ? (mountedById.get(selectedPlatformId) ?? null)
+    : null
+  const selectedProviderMeta = selectedMounted
+    ? (providers.find((p) => p.id === selectedMounted.spec.provider_id) ?? null)
+    : null
+  const canAddPlatform =
+    isAdmin && (unmountedNamedProviders.length > 0 || Boolean(genericProvider))
+
+  function handleSelectPlatform(platformId: string) {
+    confirmIfDirty(() => {
+      setAutoSecretsFor(null)
+      setSelectedPlatformId(platformId)
+      onPlatformChange?.(platformId)
+    })
+  }
+
+  function handleBackToList() {
+    confirmIfDirty(() => {
+      setAutoSecretsFor(null)
+      setSelectedPlatformId(null)
+      onPlatformChange?.(undefined)
+    })
+  }
+
+  function handleAddDialogOpenChange(open: boolean) {
+    setAddDialogOpen(open)
+    if (!open) {
+      setAddInitialProviderId(undefined)
+      if (openAdd) {
+        onPlatformChange?.(selectedMounted?.spec.id)
+      }
+    }
   }
 
   async function savePlatforms(nextPlatforms: PlatformSpec[], toastMsg: string) {
@@ -1522,14 +2481,19 @@ export function PlatformsPage({
         ? displayProviderName(prov.id, prov.name, locale)
         : newSpec.id
     await savePlatforms(next, t("platforms.toastEnabled", { label }))
-    if (genericProvider && newSpec.provider_id === genericProvider.id) {
-      setSelection({ kind: "custom", platformId: newSpec.id })
+    if (Object.keys(newSpec.secrets).length > 0) {
+      setAutoSecretsFor(newSpec.id)
     } else {
-      setSelection({ kind: "provider", providerId: newSpec.provider_id })
+      setAutoSecretsFor(null)
     }
+    setSelectedPlatformId(newSpec.id)
+    onPlatformChange?.(newSpec.id)
   }
 
-  async function handleSaveSinglePlatform(updatedSpec: PlatformSpec) {
+  async function handleSaveSinglePlatform(
+    updatedSpec: PlatformSpec,
+    toastMsg?: string
+  ) {
     if (!detail) return
     const next = detail.platforms.map((p) =>
       p.spec.id === updatedSpec.id ? updatedSpec : p.spec
@@ -1539,7 +2503,10 @@ export function PlatformsPage({
       updatedSpec.id === updatedSpec.provider_id && prov
         ? displayProviderName(prov.id, prov.name, locale)
         : updatedSpec.id
-    await savePlatforms(next, t("platforms.toastSaved", { label }))
+    await savePlatforms(
+      next,
+      toastMsg ?? t("platforms.toastSaved", { label })
+    )
   }
 
   async function handleConfirmRemove() {
@@ -1559,37 +2526,13 @@ export function PlatformsPage({
           : target.spec.id
       await savePlatforms(next, t("platforms.toastDisabled", { label }))
       setRemoveTarget(null)
-      if (target.spec.id !== target.spec.provider_id) {
-        setSelection(null)
-      }
+      setAutoSecretsFor(null)
+      setSelectedPlatformId(null)
+      onPlatformChange?.(undefined)
     } catch {
       // toast already displayed
     }
   }
-
-  let selectedMounted: PlatformDetail | null = null
-  let selectedUnmountedProvider: ProviderCatalogEntry | null = null
-  let isNewGenericView = false
-
-  if (effectiveSelection?.kind === "provider") {
-    const mounted = mountedById.get(effectiveSelection.providerId)
-    if (mounted) {
-      selectedMounted = mounted
-    } else {
-      selectedUnmountedProvider =
-        namedProviders.find((p) => p.id === effectiveSelection.providerId) ??
-        null
-    }
-  } else if (effectiveSelection?.kind === "custom") {
-    selectedMounted = mountedById.get(effectiveSelection.platformId) ?? null
-  } else if (effectiveSelection?.kind === "new_generic" && genericProvider) {
-    isNewGenericView = true
-  }
-
-  const selectedProviderMeta = selectedMounted
-    ? (providers.find((p) => p.id === selectedMounted!.spec.provider_id) ??
-      null)
-    : null
 
   const removeTargetLabel = removeTarget
     ? removeTarget.spec.id === removeTarget.spec.provider_id
@@ -1601,24 +2544,77 @@ export function PlatformsPage({
       : removeTarget.spec.id
     : ""
 
+  const selectedIsNamed = selectedMounted
+    ? selectedMounted.spec.id === selectedMounted.spec.provider_id
+    : true
+  const selectedPrimaryTitle = selectedMounted
+    ? selectedIsNamed
+      ? displayProviderName(
+          selectedMounted.spec.provider_id,
+          selectedMounted.provider_name,
+          locale
+        )
+      : selectedMounted.spec.id
+    : ""
+
   return (
-    <div className="flex flex-col gap-5">
-      <PageHeader
-        title={t("nav.platforms")}
-        actions={
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void detailQuery.refetch()}
-            disabled={detailQuery.isFetching}
-          >
-            <RefreshCw
-              className={detailQuery.isFetching ? "animate-spin" : undefined}
-            />
-            {t("common.refresh")}
-          </Button>
-        }
-      />
+    <div className="flex flex-col gap-6">
+      {selectedMounted ? (
+        <Breadcrumb>
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <button
+                  type="button"
+                  onClick={handleBackToList}
+                  className="cursor-pointer"
+                >
+                  {t("nav.platforms")}
+                </button>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage className={cn(!selectedIsNamed && "font-mono")}>
+                {selectedPrimaryTitle}
+              </BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+      ) : (
+        <div className="flex items-center justify-end gap-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                aria-label={t("common.refresh")}
+                onClick={() => void detailQuery.refetch()}
+                disabled={detailQuery.isFetching}
+              >
+                <RefreshCw
+                  className={cn(detailQuery.isFetching && "animate-spin")}
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t("common.refresh")}</TooltipContent>
+          </Tooltip>
+          {canAddPlatform && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                setAddInitialProviderId(undefined)
+                setAddDialogOpen(true)
+              }}
+            >
+              <Plus data-icon="inline-start" />
+              {t("platforms.addPlatform")}
+            </Button>
+          )}
+        </div>
+      )}
 
       {detailQuery.isError && (
         <Alert variant="destructive" role="alert">
@@ -1628,221 +2624,141 @@ export function PlatformsPage({
       )}
 
       {detailQuery.isLoading || !detail ? (
-        <div className="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
-          <Skeleton className="h-64 rounded-xl" />
+        selectedPlatformId ? (
           <Skeleton className="h-96 rounded-xl" />
-        </div>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <Skeleton key={i} className="h-24 rounded-lg" />
+            ))}
+          </div>
+        )
+      ) : selectedMounted ? (
+        <MountedPlatformWorkspace
+          key={`${detail.name}:mounted:${selectedMounted.spec.id}`}
+          profile={detail}
+          platform={selectedMounted}
+          providerMeta={selectedProviderMeta}
+          isAdmin={isAdmin}
+          encryptionReady={session.context.encryption_ready}
+          sharedSecrets={sharedSecrets}
+          savingProfile={updateProfile.isPending}
+          initialTab={
+            autoSecretsFor === selectedMounted.spec.id
+              ? "secrets"
+              : initialPlatform === selectedMounted.spec.id
+                ? initialTab
+                : undefined
+          }
+          initialSim={
+            initialPlatform === selectedMounted.spec.id ? initialSim : undefined
+          }
+          onSavePlatformSpec={handleSaveSinglePlatform}
+          onRemovePlatform={() => setRemoveTarget(selectedMounted)}
+        />
+      ) : mountedPlatforms.length === 0 ? (
+        <Empty className="border py-14">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Blocks />
+            </EmptyMedia>
+            <EmptyTitle>{t("platforms.mountedEmpty")}</EmptyTitle>
+          </EmptyHeader>
+          {canAddPlatform && (
+            <EmptyContent>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setAddInitialProviderId(undefined)
+                  setAddDialogOpen(true)
+                }}
+              >
+                <Plus data-icon="inline-start" />
+                {t("platforms.addPlatform")}
+              </Button>
+            </EmptyContent>
+          )}
+        </Empty>
       ) : (
-        <div className="grid items-start gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
-          {/* Unified All-Providers Rail */}
-          <Card className="gap-0 p-2 shadow-xs">
-            <div className="flex items-center justify-between px-2 py-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground">
-                {t("platforms.available", { count: namedProviders.length })}
-              </span>
-            </div>
+        <ItemGroup className="grid gap-3 md:grid-cols-2">
+          {mountedPlatforms.map((plat) => {
+            const localizedName = displayProviderName(
+              plat.spec.provider_id,
+              plat.provider_name,
+              locale
+            )
+            const isNamed = plat.spec.id === plat.spec.provider_id
+            const isCustomHttp = Boolean(
+              genericProvider && plat.spec.provider_id === genericProvider.id
+            )
+            const primaryTitle = isNamed ? localizedName : plat.spec.id
+            const missingSecret = plat.secrets.some((s) => !s.configured)
+            const primaryHost = plat.inject_hosts[0] ?? plat.spec.provider_id
 
-            <div className="space-y-0.5">
-              {namedProviders.map((prov) => {
-                const mounted = mountedById.get(prov.id)
-                const selected =
-                  effectiveSelection?.kind === "provider" &&
-                  effectiveSelection.providerId === prov.id
-                const missingSecret = Boolean(
-                  mounted?.secrets.some((s) => !s.configured)
-                )
-                return (
-                  <button
-                    key={prov.id}
-                    type="button"
-                    data-provider-id={prov.id}
-                    onClick={() =>
-                      setSelection({ kind: "provider", providerId: prov.id })
-                    }
-                    className={cn(
-                      "flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left transition-colors",
-                      selected
-                        ? "bg-muted text-foreground"
-                        : "hover:bg-muted/50",
-                      !mounted && !selected && "text-muted-foreground"
-                    )}
-                  >
-                    <ProviderIcon
-                      icon={prov.icon}
-                      providerId={prov.id}
-                      name={prov.name}
-                      size="sm"
-                      className={!mounted ? "opacity-60" : undefined}
+            return (
+              <Item
+                key={plat.spec.id}
+                variant="outline"
+                asChild
+                className="cursor-pointer flex-nowrap text-left hover:bg-muted/50"
+              >
+                <button
+                  type="button"
+                  data-platform-id={plat.spec.id}
+                  onClick={() => handleSelectPlatform(plat.spec.id)}
+                >
+                  <ItemMedia>
+                    <ProviderAvatar
+                      icon={plat.provider_icon}
+                      providerId={plat.spec.provider_id}
+                      name={localizedName}
+                      size="default"
                     />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-xs font-medium leading-tight">
-                        {prov.name}
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-muted-foreground">
-                        {prov.id}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {missingSecret && (
-                        <span
-                          title={t("platforms.secretMissingTitle")}
-                          className="size-1.5 rounded-full bg-warning"
-                        />
-                      )}
-                      <span
-                        className={cn(
-                          "text-[10px]",
-                          mounted
-                            ? "text-foreground/70"
-                            : "text-muted-foreground/70"
-                        )}
-                      >
-                        {mounted ? t("common.enabled") : t("common.disabled")}
+                  </ItemMedia>
+                  <ItemContent className="min-w-0">
+                    <ItemTitle className="line-clamp-none w-full flex-wrap">
+                      <span className={cn("truncate", !isNamed && "font-mono")}>
+                        {primaryTitle}
                       </span>
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Generic HTTP multi-instance section */}
-            {genericProvider && (
-              <>
-                <Separator className="my-2" />
-                <div className="flex items-center justify-between px-2 py-1">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {displayProviderName(
-                      genericProvider.id,
-                      genericProvider.name,
-                      locale
-                    )}
-                    {customHttpInstances.length > 0
-                      ? ` (${customHttpInstances.length})`
-                      : ""}
-                  </span>
-                  {isAdmin && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-                      onClick={() => setSelection({ kind: "new_generic" })}
-                    >
-                      <Plus className="size-3" />
-                      {t("common.add")}
-                    </Button>
-                  )}
-                </div>
-
-                <div className="space-y-0.5">
-                  {customHttpInstances.map((plat) => {
-                    const selected =
-                      effectiveSelection?.kind === "custom" &&
-                      effectiveSelection.platformId === plat.spec.id
-                    const missingSecret = plat.secrets.some(
-                      (s) => !s.configured
-                    )
-                    return (
-                      <button
-                        key={plat.spec.id}
-                        type="button"
-                        data-platform-id={plat.spec.id}
-                        onClick={() =>
-                          setSelection({
-                            kind: "custom",
-                            platformId: plat.spec.id,
-                          })
-                        }
-                        className={cn(
-                          "flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left transition-colors",
-                          selected
-                            ? "bg-muted text-foreground"
-                            : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-                        )}
-                      >
-                        <ProviderIcon
-                          icon={plat.provider_icon}
-                          providerId={plat.spec.provider_id}
-                          name={plat.provider_name}
-                          size="sm"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate font-mono text-xs font-medium leading-tight text-foreground">
-                            {plat.spec.id}
-                          </div>
-                          <div className="truncate font-mono text-[11px] text-muted-foreground">
-                            {plat.inject_hosts[0] ?? plat.spec.provider_id}
-                          </div>
-                        </div>
-                        {missingSecret && (
-                          <span
-                            title={t("platforms.secretMissingTitle")}
-                            className="size-1.5 shrink-0 rounded-full bg-warning"
-                          />
-                        )}
-                      </button>
-                    )
-                  })}
-
-                  {isAdmin && customHttpInstances.length === 0 && (
-                    <button
-                      type="button"
-                      data-action={NEW_GENERIC_KEY}
-                      onClick={() => setSelection({ kind: "new_generic" })}
-                      className={cn(
-                        "flex w-full items-center gap-2 rounded-md border border-dashed px-2.5 py-2 text-left text-xs transition-colors",
-                        effectiveSelection?.kind === "new_generic"
-                          ? "border-foreground/30 bg-muted text-foreground"
-                          : "text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+                      {isCustomHttp && (
+                        <Badge variant="secondary">
+                          {t("platforms.customHttpTab")}
+                        </Badge>
                       )}
-                    >
-                      <Plus className="size-3.5 shrink-0" />
-                      <span>{t("platforms.addCustomHttp")}</span>
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-          </Card>
+                      {missingSecret && (
+                        <Badge variant="outline" className="ml-auto shrink-0">
+                          {t("overview.secretPending")}
+                        </Badge>
+                      )}
+                    </ItemTitle>
+                    <ItemDescription className="line-clamp-1 font-mono text-xs">
+                      {primaryHost}
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions className="shrink-0">
+                    <ChevronRight className="size-4 text-muted-foreground" />
+                  </ItemActions>
+                </button>
+              </Item>
+            )
+          })}
+        </ItemGroup>
+      )}
 
-          {/* Right Workspace */}
-          {selectedMounted ? (
-            <MountedPlatformWorkspace
-              key={`${detail.name}:mounted:${selectedMounted.spec.id}`}
-              profile={detail}
-              platform={selectedMounted}
-              providerMeta={selectedProviderMeta}
-              isAdmin={isAdmin}
-              encryptionReady={session.context.encryption_ready}
-              sharedSecrets={sharedSecrets}
-              savingProfile={updateProfile.isPending}
-              onSavePlatformSpec={handleSaveSinglePlatform}
-              onRemovePlatform={() => setRemoveTarget(selectedMounted)}
-            />
-          ) : selectedUnmountedProvider ? (
-            <EnableProviderPanel
-              key={`${detail.name}:enable:${selectedUnmountedProvider.id}`}
-              profileName={detail.name}
-              provider={selectedUnmountedProvider}
-              isAdmin={isAdmin}
-              existingPlatformIds={detail.platforms.map((p) => p.spec.id)}
-              sharedSecrets={sharedSecrets}
-              submitting={updateProfile.isPending}
-              onEnable={handleAddOrEnablePlatform}
-            />
-          ) : isNewGenericView && genericProvider ? (
-            <EnableProviderPanel
-              key={`${detail.name}:new_generic:${customHttpInstances.length}`}
-              profileName={detail.name}
-              provider={genericProvider}
-              isAdmin={isAdmin}
-              existingPlatformIds={detail.platforms.map((p) => p.spec.id)}
-              sharedSecrets={sharedSecrets}
-              submitting={updateProfile.isPending}
-              onEnable={handleAddOrEnablePlatform}
-            />
-          ) : null}
-        </div>
+      {detail && isAdmin && (
+        <AddPlatformDialog
+          open={addDialogOpen}
+          onOpenChange={handleAddDialogOpenChange}
+          profileName={detail.name}
+          unmountedNamedProviders={unmountedNamedProviders}
+          genericProvider={genericProvider}
+          existingPlatformIds={detail.platforms.map((p) => p.spec.id)}
+          sharedSecrets={sharedSecrets}
+          initialProviderId={addInitialProviderId}
+          submitting={updateProfile.isPending}
+          onAddPlatform={handleAddOrEnablePlatform}
+        />
       )}
 
       <AlertDialog
@@ -1863,13 +2779,14 @@ export function PlatformsPage({
               {t("common.cancel")}
             </AlertDialogCancel>
             <AlertDialogAction
+              variant="destructive"
               onClick={(e) => {
                 e.preventDefault()
                 void handleConfirmRemove()
               }}
               disabled={updateProfile.isPending}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
+              {updateProfile.isPending && <Spinner data-icon="inline-start" />}
               {updateProfile.isPending
                 ? t("platforms.disabling")
                 : t("platforms.confirmDisable")}

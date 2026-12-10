@@ -140,7 +140,7 @@ token = "{dev_token}"
                 "  CX_POSTGRES_PASSWORD=cxpass CX_MASTER_KEY=$(openssl rand -base64 32) cx-server serve -c {}",
                 server_cfg_path.display()
             );
-            println!("  Open http://127.0.0.1:8080/ui/ to create your first multi-platform Profile.");
+            println!("  Open http://127.0.0.1:8080/ to create your first multi-platform Profile.");
         }
         Commands::Provider { action } => match action {
             ProviderAction::List { dir } => {

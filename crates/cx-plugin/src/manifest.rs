@@ -78,6 +78,10 @@ pub enum ParamSpec {
         required: bool,
         #[serde(default)]
         default: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
     },
 }
 
@@ -92,7 +96,29 @@ impl ParamSpec {
     pub fn is_required(&self) -> bool {
         match self {
             Self::Default(_) => false,
-            Self::Detailed { required, default } => *required && default.is_none(),
+            Self::Detailed {
+                required, default, ..
+            } => *required && default.is_none(),
+        }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Default(_) => None,
+            Self::Detailed { label, .. } => label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Default(_) => None,
+            Self::Detailed { description, .. } => description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
         }
     }
 }

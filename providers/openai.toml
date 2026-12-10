@@ -11,7 +11,7 @@ length = 48
 charset = "alnum"
 
 [params]
-host = "api.openai.com"
+host = { default = "api.openai.com", label = "API 域名", description = "OpenAI API 地址，可改为兼容中转或自建网关域名" }
 
 [env]
 OPENAI_API_KEY = "{{virtual_key}}"

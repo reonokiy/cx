@@ -140,6 +140,13 @@ pub fn run_netns_init(
         .collect::<Result<_, _>>()?;
     match nix::unistd::execvp(&c_prog, &c_args) {
         Ok(infallible) => match infallible {},
+        Err(nix::errno::Errno::ENOENT) => {
+            bail!(
+                "command `{}` not found in PATH\n  hint: check that `{}` is installed and available in your PATH",
+                cmd[0],
+                cmd[0]
+            )
+        }
         Err(e) => Err(e).with_context(|| format!("execvp('{}') failed", cmd[0])),
     }
 }

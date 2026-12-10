@@ -1,14 +1,9 @@
-import { ArrowRight, CircleAlert, LogIn } from "lucide-react"
+import { CircleAlert, LogIn } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
-import { BrandMark } from "@/components/layout/brand-mark"
+import { ButtonGroup } from "@/components/ui/button-group"
+import { Field, FieldDescription, FieldGroup } from "@/components/ui/field"
+import { BrandLogo } from "@/components/brand-logo"
 import { LocaleToggle } from "@/components/layout/locale-toggle"
 import { ThemeToggle } from "@/components/layout/theme-toggle"
 import { useGatewayHealth } from "@/hooks/use-console-queries"
@@ -39,73 +34,59 @@ export function LoginPage() {
         : ""
 
   return (
-    <div className="flex min-h-svh flex-col bg-muted/30">
-      <header className="flex items-center justify-end gap-1.5 p-5">
-        <LocaleToggle />
-        <ThemeToggle />
+    <div className="flex min-h-svh flex-col bg-background">
+      <header className="flex h-14 items-center justify-end px-4 sm:px-6">
+        <ButtonGroup>
+          <LocaleToggle />
+          <ThemeToggle />
+        </ButtonGroup>
       </header>
 
-      <main className="flex flex-1 items-center justify-center px-5 pb-16">
-        <div className="w-full max-w-[380px] space-y-6">
-          <div className="flex justify-center">
-            <BrandMark showSubtitle={false} />
-          </div>
+      <main className="flex flex-1 items-center justify-center px-6 pb-20">
+        <div className="w-full max-w-xs">
+          <FieldGroup>
+            <div className="flex flex-col items-center gap-2 text-center">
+              <BrandLogo className="mb-1 size-10" />
+              <h1 className="font-heading text-xl font-semibold tracking-tight">
+                {t("login.heading")}
+              </h1>
+              <FieldDescription className="text-center">
+                {t("login.description")}
+              </FieldDescription>
+            </div>
 
-          <Card className="shadow-xs">
-            <CardHeader className="space-y-1 text-center">
-              <CardTitle
-                role="heading"
-                aria-level={1}
-                className="text-xl tracking-tight"
-              >
-                {t("login.title")}
-              </CardTitle>
-              <CardDescription>{t("login.description")}</CardDescription>
-            </CardHeader>
+            {bannerError && (
+              <Alert variant="destructive" role="alert">
+                <CircleAlert />
+                <AlertDescription className="break-all">
+                  {bannerError}
+                </AlertDescription>
+              </Alert>
+            )}
 
-            <CardContent className="space-y-4">
-              {bannerError && (
-                <Alert variant="destructive" role="alert">
-                  <CircleAlert />
-                  <AlertDescription className="break-all">
-                    {bannerError}
-                  </AlertDescription>
-                </Alert>
-              )}
-
+            <Field>
               {authConfig.oidc_enabled ? (
                 <Button size="lg" className="w-full" asChild>
                   <a href="/v1/console/auth/oidc/start">
-                    <LogIn />
-                    <span>{t("login.oidcButton")}</span>
-                    <ArrowRight className="ml-auto" />
+                    <LogIn data-icon="inline-start" />
+                    {t("login.oidcButton")}
                   </a>
                 </Button>
               ) : (
-                <>
-                  <Alert variant="destructive">
-                    <CircleAlert />
-                    <AlertTitle>{t("login.oidcDisabledTitle")}</AlertTitle>
-                    <AlertDescription>
-                      {t("login.oidcDisabledDescBefore")}{" "}
-                      <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                        [oidc]
-                      </code>{" "}
-                      {t("login.oidcDisabledDescMid")}{" "}
-                      <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                        deploy/dev/
-                      </code>{" "}
-                      {t("login.oidcDisabledDescAfter")}
-                    </AlertDescription>
-                  </Alert>
-                  <Button size="lg" className="w-full" disabled>
-                    <LogIn />
-                    <span>{t("login.oidcButton")}</span>
-                  </Button>
-                </>
+                <Alert variant="destructive">
+                  <CircleAlert />
+                  <AlertTitle>{t("login.oidcDisabledTitle")}</AlertTitle>
+                  <AlertDescription>
+                    {t("login.oidcDisabledDescBefore")}{" "}
+                    <code className="font-mono text-xs">[oidc]</code>{" "}
+                    {t("login.oidcDisabledDescMid")}{" "}
+                    <code className="font-mono text-xs">deploy/dev/</code>{" "}
+                    {t("login.oidcDisabledDescAfter")}
+                  </AlertDescription>
+                </Alert>
               )}
-            </CardContent>
-          </Card>
+            </Field>
+          </FieldGroup>
         </div>
       </main>
     </div>

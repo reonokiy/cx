@@ -101,7 +101,7 @@ async fn seed_dev_profile_if_empty(store: &Arc<dyn ServerStore>) -> anyhow::Resu
 
     let sample = ProfileSpec {
         name: "dev".into(),
-        description: "本地开发示例工作区（GitHub 只读 + OpenAI）".into(),
+        description: String::new(),
         allowed_groups: vec!["eng".into(), "cx-admins".into()],
         allowed_users: vec![],
         deny_hosts: vec![],

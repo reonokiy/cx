@@ -4,13 +4,29 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { AppShell } from "@/components/layout/app-shell"
+import { CliAuthPage } from "@/features/auth/cli-auth-page"
 import { LoginPage } from "@/features/auth/login-page"
-import { useHashRoute } from "@/hooks/use-hash-route"
+import {
+  isAccountRoute,
+  useCliAuthRoute,
+  useHashRoute,
+} from "@/hooks/use-hash-route"
 import { AuthProvider, useAuth } from "@/lib/auth"
 import { I18nProvider, useI18n } from "@/lib/i18n"
 import { ProfileProvider } from "@/lib/profile-context"
 import { ThemeProvider } from "@/lib/theme"
+import { UnsavedChangesProvider } from "@/lib/unsaved-changes"
 
+const ProfilesPage = lazy(() =>
+  import("@/features/account/profiles-page").then((m) => ({
+    default: m.ProfilesPage,
+  }))
+)
+const ScopedTokensPage = lazy(() =>
+  import("@/features/keys/scoped-tokens-tab").then((m) => ({
+    default: m.ScopedTokensTab,
+  }))
+)
 const OverviewPage = lazy(() =>
   import("@/features/overview/overview-page").then((m) => ({
     default: m.OverviewPage,
@@ -19,6 +35,11 @@ const OverviewPage = lazy(() =>
 const PlatformsPage = lazy(() =>
   import("@/features/platforms/platforms-page").then((m) => ({
     default: m.PlatformsPage,
+  }))
+)
+const VirtualKeysPage = lazy(() =>
+  import("@/features/keys/virtual-keys-tab").then((m) => ({
+    default: m.VirtualKeysTab,
   }))
 )
 const AuditPage = lazy(() =>
@@ -43,8 +64,8 @@ const queryClient = new QueryClient({
 
 function PageFallback() {
   return (
-    <div className="space-y-6">
-      <div className="space-y-2">
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-2">
         <Skeleton className="h-7 w-40" />
         <Skeleton className="h-4 w-72" />
       </div>
@@ -60,7 +81,7 @@ function PageFallback() {
 
 function AuthenticatedApp() {
   const { session, isRestoring } = useAuth()
-  const { route, params, navigate } = useHashRoute()
+  const { route, params, navigate, replaceParams } = useHashRoute()
   const { t } = useI18n()
 
   if (isRestoring) {
@@ -81,31 +102,92 @@ function AuthenticatedApp() {
   }
 
   return (
-    <ProfileProvider requestedProfile={params.profile}>
-      <AppShell route={route} onNavigate={navigate}>
+    <UnsavedChangesProvider>
+      <ProfileProvider
+        requestedProfile={params.profile}
+        syncUrl={!isAccountRoute(route)}
+        onProfileChange={(profile) => replaceParams({ profile })}
+      >
+        <AppShell route={route} params={params} onNavigate={navigate}>
         <Suspense fallback={<PageFallback />}>
+          {route === "profiles" && (
+            <ProfilesPage
+              onSelectProfile={(name) =>
+                navigate("overview", { profile: name })
+              }
+            />
+          )}
+          {route === "tokens" && <ScopedTokensPage />}
           {route === "overview" && <OverviewPage onNavigate={navigate} />}
           {route === "platforms" && (
             <PlatformsPage
               initialPlatform={params.platform}
+              initialTab={
+                params.tab === "rules" ||
+                params.tab === "secrets" ||
+                params.tab === "params"
+                  ? params.tab
+                  : undefined
+              }
               openAdd={params.add === "1"}
+              initialSim={
+                params.sim_method || params.sim_host || params.sim_path
+                  ? {
+                      method: params.sim_method,
+                      host: params.sim_host,
+                      path: params.sim_path,
+                      openAllowRule: params.sim_allow === "1",
+                    }
+                  : undefined
+              }
+              onPlatformChange={(platform) =>
+                replaceParams({
+                  platform,
+                  tab: undefined,
+                  add: undefined,
+                  sim_method: undefined,
+                  sim_host: undefined,
+                  sim_path: undefined,
+                  sim_allow: undefined,
+                })
+              }
             />
           )}
+          {route === "vkeys" && <VirtualKeysPage />}
           {route === "audit" && (
             <AuditPage
               initialSearch={params.q}
               initialPlatform={params.platform}
+              initialDecision={params.decision}
+              onFilterChange={(filters) => replaceParams(filters)}
+              onNavigate={navigate}
             />
           )}
           {route === "settings" && (
             <SettingsPage
               initialTab={params.tab}
-              onProfileDeleted={() => navigate("overview")}
+              onTabChange={(tab) => replaceParams({ tab })}
+              onProfileDeleted={() => navigate("profiles")}
             />
           )}
         </Suspense>
       </AppShell>
-    </ProfileProvider>
+      </ProfileProvider>
+    </UnsavedChangesProvider>
+  )
+}
+
+function AppContent() {
+  const cliAuth = useCliAuthRoute()
+
+  if (cliAuth) {
+    return <CliAuthPage auth={cliAuth} />
+  }
+
+  return (
+    <AuthProvider>
+      <AuthenticatedApp />
+    </AuthProvider>
   )
 }
 
@@ -115,10 +197,8 @@ export function App() {
       <ThemeProvider>
         <QueryClientProvider client={queryClient}>
           <TooltipProvider delayDuration={200}>
-            <AuthProvider>
-              <AuthenticatedApp />
-            </AuthProvider>
-            <Toaster position="bottom-right" richColors closeButton />
+            <AppContent />
+            <Toaster position="bottom-right" closeButton />
           </TooltipProvider>
         </QueryClientProvider>
       </ThemeProvider>

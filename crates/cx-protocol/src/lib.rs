@@ -366,6 +366,19 @@ pub struct CreateScopedTokenResponse {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedTokenSummary {
+    pub id: String,
+    pub name: String,
+    /// `None` means unrestricted (all accessible profiles); `Some(list)` restricts to those profiles.
+    #[serde(default)]
+    pub allowed_profiles: Option<Vec<String>>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateVirtualKeyRequest {
     pub profile: String,
@@ -381,6 +394,16 @@ pub struct CreateVirtualKeyResponse {
     pub virtual_key: String,
     pub profile: String,
     pub platform: String,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualKeySummary {
+    pub id: String,
+    pub profile_name: String,
+    pub platform_id: String,
+    pub created_at: i64,
+    #[serde(default)]
     pub expires_at: Option<i64>,
 }
 

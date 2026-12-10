@@ -1,10 +1,12 @@
 import {
   Activity,
   Blocks,
-  Check,
+  KeyRound,
+  KeySquare,
   Languages,
   Layers,
   LayoutDashboard,
+  LayoutGrid,
   LogOut,
   Moon,
   Plus,
@@ -12,7 +14,10 @@ import {
   Sun,
 } from "lucide-react"
 import { useEffect } from "react"
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Badge } from "@/components/ui/badge"
 import {
+  Command,
   CommandDialog,
   CommandEmpty,
   CommandGroup,
@@ -20,32 +25,38 @@ import {
   CommandItem,
   CommandList,
   CommandSeparator,
+  CommandShortcut,
 } from "@/components/ui/command"
 import type { AppRoute } from "@/hooks/use-hash-route"
 import { useAuth } from "@/lib/auth"
 import { useI18n } from "@/lib/i18n"
 import { useActiveProfile } from "@/lib/profile-context"
+import { isCustomImageIcon, ProviderGlyph } from "@/lib/provider-glyphs"
 import { useTheme } from "@/lib/theme"
+import { useUnsavedChanges } from "@/lib/unsaved-changes"
 
 interface CommandMenuProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   onNavigate: (route: AppRoute, params?: Record<string, string>) => void
+  onSelectProfile: (name: string) => void
 }
 
 export function CommandMenu({
   open,
   onOpenChange,
   onNavigate,
+  onSelectProfile,
 }: CommandMenuProps) {
   const { session, signOut } = useAuth()
   const {
     profiles,
     activeProfile,
-    setActiveProfile,
+    activeProfileMeta,
     setCreateDialogOpen,
   } = useActiveProfile()
   const { resolvedTheme, setTheme } = useTheme()
+  const { confirmIfDirty } = useUnsavedChanges()
   const { locale, setLocale, t } = useI18n()
 
   useEffect(() => {
@@ -61,6 +72,7 @@ export function CommandMenu({
 
   if (!session) return null
   const { context } = session
+  const activePlatforms = activeProfileMeta?.platforms ?? []
 
   function go(route: AppRoute, params?: Record<string, string>) {
     onOpenChange(false)
@@ -74,8 +86,9 @@ export function CommandMenu({
       title={t("cmd.title")}
       description={t("cmd.description")}
     >
-      <CommandInput placeholder={t("cmd.inputPlaceholder")} />
-      <CommandList>
+      <Command>
+        <CommandInput placeholder={t("cmd.inputPlaceholder")} />
+        <CommandList>
         <CommandEmpty>{t("cmd.empty")}</CommandEmpty>
 
         {(profiles.length > 0 || context.admin) && (
@@ -85,6 +98,7 @@ export function CommandMenu({
                 <CommandItem
                   key={`switch-${prof.name}`}
                   value={`profile ${prof.name}`}
+                  data-checked={prof.name === activeProfile || undefined}
                   keywords={[
                     prof.name,
                     "profile",
@@ -92,19 +106,19 @@ export function CommandMenu({
                     ...prof.platforms.map((p) => p.provider_name),
                   ]}
                   onSelect={() => {
-                    setActiveProfile(prof.name)
                     onOpenChange(false)
+                    onSelectProfile(prof.name)
                   }}
                 >
                   <Layers />
-                  <span className="font-mono text-xs">{prof.name}</span>
+                  <span className="truncate font-mono text-xs">{prof.name}</span>
                   {prof.platforms.length > 0 && (
-                    <span className="ml-2 truncate text-xs text-muted-foreground">
-                      {prof.platforms.map((p) => p.id).join(" · ")}
-                    </span>
-                  )}
-                  {prof.name === activeProfile && (
-                    <Check className="ml-auto size-3.5" />
+                    <Badge
+                      variant="secondary"
+                      className="font-mono tabular-nums"
+                    >
+                      {prof.platforms.length}
+                    </Badge>
                   )}
                 </CommandItem>
               ))}
@@ -126,7 +140,61 @@ export function CommandMenu({
           </>
         )}
 
+        {activePlatforms.length > 0 && (
+          <>
+            <CommandGroup heading={t("cmd.groupPlatforms")}>
+              {activePlatforms.map((plat) => (
+                <CommandItem
+                  key={`platform-${plat.id}`}
+                  value={`platform ${plat.id} ${plat.provider_name}`}
+                  keywords={[
+                    plat.id,
+                    plat.provider_id,
+                    plat.provider_name,
+                    ...plat.inject_hosts,
+                  ]}
+                  onSelect={() => go("platforms", { platform: plat.id })}
+                >
+                  {isCustomImageIcon(plat.provider_icon) ? (
+                    <Avatar size="sm" className="size-4">
+                      <AvatarImage src={plat.provider_icon} alt="" />
+                      <AvatarFallback>
+                        <ProviderGlyph
+                          providerId={plat.provider_id}
+                          className="size-3"
+                        />
+                      </AvatarFallback>
+                    </Avatar>
+                  ) : (
+                    <ProviderGlyph
+                      icon={plat.provider_icon}
+                      providerId={plat.provider_id}
+                    />
+                  )}
+                  <span className="truncate">
+                    {plat.id === plat.provider_id ? plat.provider_name : plat.id}
+                  </span>
+                  {plat.inject_hosts[0] && (
+                    <CommandShortcut className="max-w-44 truncate font-mono tracking-normal">
+                      {plat.inject_hosts[0]}
+                    </CommandShortcut>
+                  )}
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+
         <CommandGroup heading={t("cmd.groupPages")}>
+          <CommandItem
+            value="profiles"
+            keywords={["profiles", "workspaces", "projects", "全部", "工作区"]}
+            onSelect={() => go("profiles")}
+          >
+            <LayoutGrid />
+            <span>{t("switcher.allProfiles")}</span>
+          </CommandItem>
           <CommandItem
             value="overview"
             keywords={["overview", "dashboard", "home", "概览", "首页"]}
@@ -153,6 +221,20 @@ export function CommandMenu({
             <span>{t("nav.platforms")}</span>
           </CommandItem>
           <CommandItem
+            value="vkeys"
+            keywords={[
+              "virtual key",
+              "vkey",
+              "env",
+              "虚拟密钥",
+              "密钥",
+            ]}
+            onSelect={() => go("vkeys")}
+          >
+            <KeyRound />
+            <span>{t("nav.vkeys")}</span>
+          </CommandItem>
+          <CommandItem
             value="audit"
             keywords={["audit", "logs", "events", "审计", "日志"]}
             onSelect={() => go("audit")}
@@ -160,22 +242,30 @@ export function CommandMenu({
             <Activity />
             <span>{t("nav.audit")}</span>
           </CommandItem>
+          {context.admin && (
+            <CommandItem
+              value="settings"
+              keywords={["settings", "profile", "设置", "配置"]}
+              onSelect={() => go("settings")}
+            >
+              <SlidersHorizontal />
+              <span>{t("nav.settings")}</span>
+            </CommandItem>
+          )}
           <CommandItem
-            value="settings"
+            value="settings-tokens"
             keywords={[
-              "settings",
-              "tokens",
-              "keys",
-              "virtual",
               "pat",
-              "设置",
+              "token",
+              "scoped",
+              "cx_pat",
               "令牌",
-              "密钥",
+              "限定令牌",
             ]}
-            onSelect={() => go("settings")}
+            onSelect={() => go("tokens")}
           >
-            <SlidersHorizontal />
-            <span>{t("nav.settings")}</span>
+            <KeySquare />
+            <span>{t("nav.tokens")}</span>
           </CommandItem>
         </CommandGroup>
 
@@ -183,7 +273,15 @@ export function CommandMenu({
         <CommandGroup heading={t("cmd.groupSystem")}>
           <CommandItem
             value="toggle-language"
-            keywords={["language", "locale", "english", "chinese", "语言", "中文", "英文"]}
+            keywords={[
+              "language",
+              "locale",
+              "english",
+              "chinese",
+              "语言",
+              "中文",
+              "英文",
+            ]}
             onSelect={() => {
               setLocale(locale === "zh-CN" ? "en" : "zh-CN")
               onOpenChange(false)
@@ -212,14 +310,15 @@ export function CommandMenu({
             keywords={["logout", "sign out", "退出", "登出"]}
             onSelect={() => {
               onOpenChange(false)
-              void signOut()
+              confirmIfDirty(() => void signOut())
             }}
           >
             <LogOut />
             <span>{t("sidebar.signOut")}</span>
           </CommandItem>
         </CommandGroup>
-      </CommandList>
+        </CommandList>
+      </Command>
     </CommandDialog>
   )
 }

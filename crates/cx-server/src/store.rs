@@ -8,7 +8,7 @@ use cx_plugin::{
     PlatformRoutingOverride, PlatformSpec, PolicyRuleConfig, ProfileSpec, SecretBinding,
     SecretScope,
 };
-use cx_protocol::DefaultRouteAction;
+use cx_protocol::{DefaultRouteAction, ScopedTokenSummary, VirtualKeySummary};
 use secrecy::SecretString;
 use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -18,6 +18,15 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::{PostgresConfig, PostgresSslMode};
+
+pub const WEB_CONSOLE_TOKEN_NAME: &str = "oidc-web-console";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    Revoked,
+    NotFound,
+    Forbidden,
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -146,6 +155,18 @@ pub trait ServerStore: Send + Sync {
     async fn verify_access_token(&self, raw_token: &str) -> Result<Option<AuthPrincipal>, StoreError>;
     async fn revoke_access_token(&self, raw_token: &str) -> Result<(), StoreError>;
 
+    async fn list_access_tokens_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ScopedTokenSummary>, StoreError>;
+
+    async fn revoke_access_token_by_id(
+        &self,
+        token_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError>;
+
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError>;
     async fn get_cli_login_by_code(&self, user_code: &str) -> Result<Option<CliLoginRecord>, StoreError>;
     async fn get_cli_login_by_state(&self, oidc_state: &str) -> Result<Option<CliLoginRecord>, StoreError>;
@@ -178,6 +199,19 @@ pub trait ServerStore: Send + Sync {
         owner_user_id: &str,
         profile_name: &str,
     ) -> Result<BTreeMap<String, Vec<String>>, StoreError>;
+
+    async fn list_virtual_keys_for_user(
+        &self,
+        user_id: &str,
+        profile_filter: Option<&str>,
+    ) -> Result<Vec<VirtualKeySummary>, StoreError>;
+
+    async fn delete_virtual_key_by_id(
+        &self,
+        key_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError>;
 
     fn has_master_key(&self) -> bool;
 
@@ -516,6 +550,71 @@ impl ServerStore for PostgresStore {
         Ok(())
     }
 
+    async fn list_access_tokens_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ScopedTokenSummary>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, allowed_profiles, created_at, expires_at, revoked_at
+            FROM access_tokens
+            WHERE user_id = $1
+              AND name <> $2
+            ORDER BY created_at DESC, id DESC
+            "#,
+        )
+        .bind(user_id)
+        .bind(WEB_CONSOLE_TOKEN_NAME)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|r| {
+                let allowed_profiles: Option<Json<Vec<String>>> =
+                    r.try_get("allowed_profiles")?;
+                Ok(ScopedTokenSummary {
+                    id: r.try_get("id")?,
+                    name: r.try_get("name")?,
+                    allowed_profiles: allowed_profiles.map(|j| j.0),
+                    created_at: r.try_get("created_at")?,
+                    expires_at: r.try_get("expires_at")?,
+                    revoked_at: r.try_get("revoked_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn revoke_access_token_by_id(
+        &self,
+        token_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let row = sqlx::query(
+            "SELECT user_id FROM access_tokens WHERE id = $1 AND name <> $2",
+        )
+        .bind(token_id)
+        .bind(WEB_CONSOLE_TOKEN_NAME)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        let owner_id: String = row.try_get("user_id")?;
+        if !is_admin && owner_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE access_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1",
+        )
+        .bind(token_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(RevokeOutcome::Revoked)
+    }
+
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError> {
         sqlx::query(
             r#"
@@ -656,6 +755,72 @@ impl ServerStore for PostgresStore {
             out.entry(platform_id).or_default().push(key_hash);
         }
         Ok(out)
+    }
+
+    async fn list_virtual_keys_for_user(
+        &self,
+        user_id: &str,
+        profile_filter: Option<&str>,
+    ) -> Result<Vec<VirtualKeySummary>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, profile_name, platform_id, created_at, expires_at
+            FROM virtual_keys
+            WHERE owner_user_id = $1
+              AND revoked_at IS NULL
+              AND ($2::text IS NULL OR profile_name = $2)
+            ORDER BY created_at DESC, id DESC
+            "#,
+        )
+        .bind(user_id)
+        .bind(profile_filter)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|r| {
+                Ok(VirtualKeySummary {
+                    id: r.try_get("id")?,
+                    profile_name: r.try_get("profile_name")?,
+                    platform_id: r.try_get("platform_id")?,
+                    created_at: r.try_get("created_at")?,
+                    expires_at: r.try_get("expires_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_virtual_key_by_id(
+        &self,
+        key_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let row = sqlx::query(
+            "SELECT owner_user_id FROM virtual_keys WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(key_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        let owner_id: String = row.try_get("owner_user_id")?;
+        if !is_admin && owner_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        let now = Utc::now().timestamp();
+        let res = sqlx::query(
+            "UPDATE virtual_keys SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(key_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(RevokeOutcome::NotFound);
+        }
+        Ok(RevokeOutcome::Revoked)
     }
 
     fn has_master_key(&self) -> bool {
@@ -1121,19 +1286,44 @@ impl ServerStore for PostgresStore {
 
 // ============================ IN-MEMORY STORE (FOR UNIT/OFFLINE TESTS ONLY) ============================
 
+#[derive(Clone)]
+struct MemAccessToken {
+    id: String,
+    user_id: String,
+    name: String,
+    allowed_profiles: Option<Vec<String>>,
+    created_at: i64,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct MemVirtualKey {
+    id: String,
+    key_hash: String,
+    owner_user_id: String,
+    profile_name: String,
+    platform_id: String,
+    created_at: i64,
+    expires_at: Option<i64>,
+    revoked_at: Option<i64>,
+    seq: u64,
+}
+
 #[derive(Default)]
 struct MemInner {
     users: HashMap<String, UserRecord>,
     oidc_index: HashMap<(String, String), String>,
-    tokens: HashMap<String, (String, Option<Vec<String>>, i64, Option<i64>)>,
+    tokens: HashMap<String, MemAccessToken>,
     cli_logins: HashMap<String, CliLoginRecord>,
-    /// (key_hash, owner_uid, profile_name, platform_id, exp)
-    virtual_keys: Vec<(String, String, String, String, Option<i64>)>,
+    virtual_keys: Vec<MemVirtualKey>,
     /// (name, scope, owner_user_id) -> (blob, updated_at)
     secrets: HashMap<(String, String, String), (EncryptedSecretBlob, i64)>,
     revoked_sessions: HashSet<String>,
     audits: Vec<AuditEvent>,
     profiles: BTreeMap<String, StoredProfile>,
+    next_seq: u64,
 }
 
 /// Pure in-memory store strictly for unit/offline tests when a PostgreSQL daemon isn't running.
@@ -1198,21 +1388,37 @@ impl ServerStore for MemoryStore {
     async fn insert_access_token(
         &self,
         user_id: &str,
-        _name: &str,
+        name: &str,
         raw_token: &str,
         allowed_profiles: Option<&[String]>,
         expires_at: i64,
     ) -> Result<String, StoreError> {
         let mut st = self.inner.lock().unwrap();
+        let token_hash = hash_secret_hex(raw_token);
+        if let Some(existing) = st.tokens.get_mut(&token_hash) {
+            existing.user_id = user_id.to_string();
+            existing.name = name.to_string();
+            existing.allowed_profiles = allowed_profiles.map(|s| s.to_vec());
+            existing.expires_at = expires_at;
+            existing.revoked_at = None;
+            return Ok(existing.id.clone());
+        }
+        st.next_seq += 1;
+        let seq = st.next_seq;
         let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
         st.tokens.insert(
-            hash_secret_hex(raw_token),
-            (
-                user_id.to_string(),
-                allowed_profiles.map(|s| s.to_vec()),
+            token_hash,
+            MemAccessToken {
+                id: id.clone(),
+                user_id: user_id.to_string(),
+                name: name.to_string(),
+                allowed_profiles: allowed_profiles.map(|s| s.to_vec()),
+                created_at: now,
                 expires_at,
-                None,
-            ),
+                revoked_at: None,
+                seq,
+            },
         );
         Ok(id)
     }
@@ -1220,13 +1426,13 @@ impl ServerStore for MemoryStore {
     async fn verify_access_token(&self, raw_token: &str) -> Result<Option<AuthPrincipal>, StoreError> {
         let st = self.inner.lock().unwrap();
         let now = Utc::now().timestamp();
-        let Some((uid, profiles, exp, revoked)) = st.tokens.get(&hash_secret_hex(raw_token)) else {
+        let Some(entry) = st.tokens.get(&hash_secret_hex(raw_token)) else {
             return Ok(None);
         };
-        if revoked.is_some() || now > *exp {
+        if entry.revoked_at.is_some() || now > entry.expires_at {
             return Ok(None);
         }
-        let Some(user) = st.users.get(uid).cloned() else {
+        let Some(user) = st.users.get(&entry.user_id).cloned() else {
             return Ok(None);
         };
         if user.status != "active" {
@@ -1234,18 +1440,65 @@ impl ServerStore for MemoryStore {
         }
         Ok(Some(AuthPrincipal {
             user,
-            allowed_profiles: profiles.clone(),
+            allowed_profiles: entry.allowed_profiles.clone(),
         }))
     }
 
     async fn revoke_access_token(&self, raw_token: &str) -> Result<(), StoreError> {
         let mut st = self.inner.lock().unwrap();
         if let Some(entry) = st.tokens.get_mut(&hash_secret_hex(raw_token)) {
-            if entry.3.is_none() {
-                entry.3 = Some(Utc::now().timestamp());
+            if entry.revoked_at.is_none() {
+                entry.revoked_at = Some(Utc::now().timestamp());
             }
         }
         Ok(())
+    }
+
+    async fn list_access_tokens_for_user(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<ScopedTokenSummary>, StoreError> {
+        let st = self.inner.lock().unwrap();
+        let mut matches: Vec<&MemAccessToken> = st
+            .tokens
+            .values()
+            .filter(|t| t.user_id == user_id && t.name != WEB_CONSOLE_TOKEN_NAME)
+            .collect();
+        matches.sort_by(|a, b| (b.created_at, b.seq).cmp(&(a.created_at, a.seq)));
+        Ok(matches
+            .into_iter()
+            .map(|t| ScopedTokenSummary {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                allowed_profiles: t.allowed_profiles.clone(),
+                created_at: t.created_at,
+                expires_at: t.expires_at,
+                revoked_at: t.revoked_at,
+            })
+            .collect())
+    }
+
+    async fn revoke_access_token_by_id(
+        &self,
+        token_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(entry) = st
+            .tokens
+            .values_mut()
+            .find(|t| t.id == token_id && t.name != WEB_CONSOLE_TOKEN_NAME)
+        else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        if !is_admin && entry.user_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        if entry.revoked_at.is_none() {
+            entry.revoked_at = Some(Utc::now().timestamp());
+        }
+        Ok(RevokeOutcome::Revoked)
     }
 
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError> {
@@ -1330,14 +1583,23 @@ impl ServerStore for MemoryStore {
         raw_vk: &str,
         expires_at: Option<i64>,
     ) -> Result<String, StoreError> {
-        self.inner.lock().unwrap().virtual_keys.push((
-            hash_secret_hex(raw_vk),
-            owner_user_id.into(),
-            profile_name.into(),
-            platform_id.into(),
+        let mut st = self.inner.lock().unwrap();
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        st.virtual_keys.push(MemVirtualKey {
+            id: id.clone(),
+            key_hash: hash_secret_hex(raw_vk),
+            owner_user_id: owner_user_id.into(),
+            profile_name: profile_name.into(),
+            platform_id: platform_id.into(),
+            created_at: now,
             expires_at,
-        ));
-        Ok(Uuid::new_v4().to_string())
+            revoked_at: None,
+            seq,
+        });
+        Ok(id)
     }
 
     async fn list_active_virtual_key_hashes(
@@ -1348,12 +1610,67 @@ impl ServerStore for MemoryStore {
         let now = Utc::now().timestamp();
         let st = self.inner.lock().unwrap();
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (h, u, p, plat, exp) in &st.virtual_keys {
-            if u == owner_user_id && p == profile_name && exp.map(|e| e > now).unwrap_or(true) {
-                out.entry(plat.clone()).or_default().push(h.clone());
+        for vk in &st.virtual_keys {
+            if vk.owner_user_id == owner_user_id
+                && vk.profile_name == profile_name
+                && vk.revoked_at.is_none()
+                && vk.expires_at.map(|e| e > now).unwrap_or(true)
+            {
+                out.entry(vk.platform_id.clone())
+                    .or_default()
+                    .push(vk.key_hash.clone());
             }
         }
         Ok(out)
+    }
+
+    async fn list_virtual_keys_for_user(
+        &self,
+        user_id: &str,
+        profile_filter: Option<&str>,
+    ) -> Result<Vec<VirtualKeySummary>, StoreError> {
+        let st = self.inner.lock().unwrap();
+        let mut matches: Vec<&MemVirtualKey> = st
+            .virtual_keys
+            .iter()
+            .filter(|vk| {
+                vk.owner_user_id == user_id
+                    && vk.revoked_at.is_none()
+                    && profile_filter.is_none_or(|p| vk.profile_name == p)
+            })
+            .collect();
+        matches.sort_by(|a, b| (b.created_at, b.seq).cmp(&(a.created_at, a.seq)));
+        Ok(matches
+            .into_iter()
+            .map(|vk| VirtualKeySummary {
+                id: vk.id.clone(),
+                profile_name: vk.profile_name.clone(),
+                platform_id: vk.platform_id.clone(),
+                created_at: vk.created_at,
+                expires_at: vk.expires_at,
+            })
+            .collect())
+    }
+
+    async fn delete_virtual_key_by_id(
+        &self,
+        key_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(vk) = st
+            .virtual_keys
+            .iter_mut()
+            .find(|vk| vk.id == key_id && vk.revoked_at.is_none())
+        else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        if !is_admin && vk.owner_user_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        vk.revoked_at = Some(Utc::now().timestamp());
+        Ok(RevokeOutcome::Revoked)
     }
 
     fn has_master_key(&self) -> bool {

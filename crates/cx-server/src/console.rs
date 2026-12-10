@@ -29,10 +29,10 @@ type ApiError = (StatusCode, String);
 
 pub fn router() -> Router<Arc<ControlPlaneState>> {
     Router::new()
-        .route("/", get(|| async { Redirect::temporary("/ui/") }))
-        .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route("/ui/", get(|| async { serve_asset("index.html").await }))
-        .route("/ui/assets/{file}", get(asset))
+        .route("/", get(|| async { serve_asset("index.html").await }))
+        .route("/favicon.svg", get(|| async { serve_asset("favicon.svg").await }))
+        .route("/favicon.ico", get(|| async { serve_asset("favicon.svg").await }))
+        .route("/assets/{file}", get(asset))
         .route("/v1/console/auth-config", get(auth_config))
         .route("/v1/console/auth/oidc/start", get(oidc_start))
         .route("/v1/console/auth/logout", post(logout))
@@ -73,7 +73,7 @@ async fn auth_config(
 
 async fn oidc_start(State(state): State<Arc<ControlPlaneState>>) -> Response {
     let Some(oidc) = state.oidc.as_ref() else {
-        return Redirect::to("/ui/?auth_error=oidc_not_configured").into_response();
+        return Redirect::to("/?auth_error=oidc_not_configured").into_response();
     };
 
     let login_id = Uuid::new_v4().to_string();
@@ -102,7 +102,7 @@ async fn oidc_start(State(state): State<Arc<ControlPlaneState>>) -> Response {
         .await
     {
         tracing::error!(%error, "failed persisting web console OIDC login state");
-        return Redirect::to("/ui/?auth_error=oidc_failed").into_response();
+        return Redirect::to("/?auth_error=oidc_failed").into_response();
     }
 
     let auth_url = match oidc
@@ -112,7 +112,7 @@ async fn oidc_start(State(state): State<Arc<ControlPlaneState>>) -> Response {
         Ok(url) => url,
         Err(error) => {
             tracing::warn!(%error, "failed building OIDC authorize URL for web console");
-            return Redirect::to("/ui/?auth_error=oidc_provider_unreachable").into_response();
+            return Redirect::to("/?auth_error=oidc_provider_unreachable").into_response();
         }
     };
 
@@ -172,6 +172,7 @@ async fn serve_asset(file: &str) -> Response {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        Some("svg") => "image/svg+xml; charset=utf-8",
         _ => "font/woff2",
     };
     match tokio::fs::read(root.join(file)).await {
@@ -444,6 +445,7 @@ struct PlatformDetail {
     spec: PlatformSpec,
     provider_name: String,
     provider_icon: Option<String>,
+    available_inject_hosts: Vec<String>,
     inject_hosts: Vec<String>,
     server_tunnel_hosts: Vec<String>,
     preset_rules: Vec<PolicyRuleConfig>,
@@ -491,6 +493,7 @@ fn build_profile_detail(
                 spec,
                 provider_name: plat.provider_name.clone(),
                 provider_icon: plat.provider_icon.clone(),
+                available_inject_hosts: plat.available_inject_hosts.clone(),
                 inject_hosts: plat.inject_hosts.clone(),
                 server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
                 preset_rules: plat.preset_rules.clone(),
@@ -1160,11 +1163,11 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
         assert_eq!(csrf_cb.status(), reqwest::StatusCode::SEE_OTHER);
         assert_eq!(
             csrf_cb.headers().get(reqwest::header::LOCATION).unwrap(),
-            "/ui/?auth_error=oidc_invalid_session"
+            "/?auth_error=oidc_invalid_session"
         );
         assert!(cookie_pair_from_set_cookie(csrf_cb.headers(), "cx_console_session").is_none());
 
-        // 4. Valid callback with cx_oidc_tx cookie -> sets HttpOnly cx_console_session & redirects to /ui/
+        // 4. Valid callback with cx_oidc_tx cookie -> sets HttpOnly cx_console_session & redirects to /
         let ok_cb = client
             .get(format!(
                 "{external_url}/v1/auth/oidc/callback?code=mock-auth-code&state={oidc_state}"
@@ -1176,7 +1179,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
         assert_eq!(ok_cb.status(), reqwest::StatusCode::SEE_OTHER);
         assert_eq!(
             ok_cb.headers().get(reqwest::header::LOCATION).unwrap(),
-            "/ui/"
+            "/"
         );
         let session_cookie = cookie_pair_from_set_cookie(ok_cb.headers(), "cx_console_session")
             .expect("expected cx_console_session cookie");
@@ -1194,7 +1197,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
         assert_eq!(replay_cb.status(), reqwest::StatusCode::SEE_OTHER);
         assert_eq!(
             replay_cb.headers().get(reqwest::header::LOCATION).unwrap(),
-            "/ui/?auth_error=oidc_expired"
+            "/?auth_error=oidc_expired"
         );
         assert!(cookie_pair_from_set_cookie(replay_cb.headers(), "cx_console_session").is_none());
 

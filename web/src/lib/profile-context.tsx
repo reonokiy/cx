@@ -49,9 +49,13 @@ function writeSavedProfile(profile: string) {
 
 export function ProfileProvider({
   requestedProfile,
+  syncUrl = true,
+  onProfileChange,
   children,
 }: {
   requestedProfile?: string
+  syncUrl?: boolean
+  onProfileChange?: (profile: string) => void
   children: ReactNode
 }) {
   const { session } = useAuth()
@@ -87,10 +91,22 @@ export function ProfileProvider({
     return defaultProfileName
   }, [selected, profileNames, defaultProfileName])
 
-  const setActiveProfile = useCallback((next: string) => {
-    setSelected(next)
-    writeSavedProfile(next)
-  }, [])
+  const setActiveProfile = useCallback(
+    (next: string) => {
+      setSelected(next)
+      writeSavedProfile(next)
+      if (syncUrl) {
+        onProfileChange?.(next)
+      }
+    },
+    [syncUrl, onProfileChange]
+  )
+
+  useEffect(() => {
+    if (syncUrl && activeProfile && activeProfile !== requestedProfile) {
+      onProfileChange?.(activeProfile)
+    }
+  }, [syncUrl, activeProfile, requestedProfile, onProfileChange])
 
   const activeProfileMeta = useMemo(
     () => profiles.find((p) => p.name === activeProfile) ?? null,

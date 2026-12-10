@@ -46,7 +46,7 @@ cx doctor
 
 ## Web 控制台
 
-启动服务器后，访问 HTTP 控制面的 `/ui/`，例如 `http://127.0.0.1:8080/ui/`。通过反向代理对外部署时，使用 HTTPS。
+启动服务器后，直接访问 HTTP 控制面根路径，例如 `http://127.0.0.1:8080/`。通过反向代理对外部署时，使用 HTTPS。
 
 - **OIDC 单点登录**：Web 控制台仅通过 **OIDC** 登录（复用 `{external_url}/v1/auth/oidc/callback` 回调地址，使用 PKCE S256、防登录 CSRF 事务 Cookie 及 `HttpOnly; SameSite=Lax` 会话 Cookie 鉴权，退出时在服务端吊销会话令牌）。
 - **本地开发（内置 Dex）**：仓库提供开箱即用且可自定义的本地 Dex + PostgreSQL 开发配置（[`deploy/dev/`](deploy/dev/)），默认预置管理员 `admin@example.com`（`cx-admins`, `eng`）与普通成员 `dev@example.com`（`eng`），密码均为 `password`：

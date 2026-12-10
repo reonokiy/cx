@@ -1,5 +1,10 @@
 import type { AuditEntry } from "@/lib/api"
-import { getCurrentLocale, translate, type Locale } from "@/lib/i18n"
+import {
+  getCurrentLocale,
+  translate,
+  type Locale,
+  type MessageKey,
+} from "@/lib/i18n"
 
 const fullDateFormatters: Record<Locale, Intl.DateTimeFormat> = {
   "zh-CN": new Intl.DateTimeFormat("zh-CN", {
@@ -179,4 +184,58 @@ export function exportAuditAsJson(events: AuditEntry[]) {
     `${JSON.stringify(events, null, 2)}\n`,
     "application/json;charset=utf-8"
   )
+}
+
+export type SemanticBadgeVariant = "secondary" | "destructive" | "outline"
+
+export interface DecisionBadgeProps {
+  variant: SemanticBadgeVariant
+  labelKey: MessageKey | null
+}
+
+export function getDecisionBadgeProps(decision: string): DecisionBadgeProps {
+  if (decision === "allow") {
+    return { variant: "secondary", labelKey: "common.allow" }
+  }
+  if (decision === "deny") {
+    return { variant: "destructive", labelKey: "common.deny" }
+  }
+  return { variant: "outline", labelKey: null }
+}
+
+export function getMethodBadgeVariant(
+  method?: string | null
+): SemanticBadgeVariant {
+  const normalized = (method || "TCP").trim().toUpperCase()
+  if (normalized === "DELETE") return "destructive"
+  if (
+    normalized === "POST" ||
+    normalized === "PUT" ||
+    normalized === "PATCH"
+  ) {
+    return "secondary"
+  }
+  return "outline"
+}
+
+export function getStatusBadgeVariant(
+  code?: number | null
+): SemanticBadgeVariant {
+  if (code == null) return "outline"
+  if (code >= 500) return "destructive"
+  if (code >= 400) return "secondary"
+  return "outline"
+}
+
+const ROUTE_TIER_KEYS: Record<string, MessageKey> = {
+  inject: "tier.inject",
+  server_tunnel: "tier.server_tunnel",
+  server_http_passthrough: "tier.server_http_passthrough",
+  client_passthrough: "tier.client_passthrough",
+  deny: "tier.deny",
+}
+
+export function getRouteTierLabelKey(tier?: string | null): MessageKey | null {
+  if (!tier) return null
+  return ROUTE_TIER_KEYS[tier] ?? null
 }

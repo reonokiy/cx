@@ -72,7 +72,9 @@ pub async fn execute_command(
     cmd: &[String],
 ) -> anyhow::Result<i32> {
     if cmd.is_empty() {
-        bail!("no command provided after `--`");
+        bail!(
+            "no command provided\n  hint: run `cx exec [OPTIONS] [--] <CMD>...` (e.g. `cx exec gh api user`)"
+        );
     }
 
     let effective_mode = match mode {
@@ -93,6 +95,7 @@ pub async fn execute_command(
     };
 
     // 1. Connect QUIC data plane on Host NetNS
+    let has_custom_ca = quic_ca_pem.is_some();
     let quic_addr = resolve_socket_addr(&session.quic_endpoint).await?;
     let tunnel = QuicTunnelClient::connect(
         quic_addr,
@@ -104,7 +107,14 @@ pub async fn execute_command(
         &QuicTuning::default(),
     )
     .await
-    .with_context(|| format!("failed to connect QUIC tunnel at {}", session.quic_endpoint))?;
+    .map_err(|e| {
+        format_quic_connect_error(
+            &session.quic_endpoint,
+            &session.quic_server_name,
+            has_custom_ca,
+            &e.into(),
+        )
+    })?;
 
     // 2. Generate ephemeral P-256 Root CA and write tmpfs CA files
     let ca = Arc::new(EphemeralCa::generate()?);
@@ -129,9 +139,14 @@ pub async fn execute_command(
     );
 
     let exit_code = match effective_mode {
-        InterceptMode::Netns => {
-            run_with_netns(router, &runtime_dir, &child_env, cmd).await?
-        }
+        InterceptMode::Netns => run_with_netns(router, &runtime_dir, &child_env, cmd)
+            .await
+            .map_err(|e| {
+                let detail = format_error_chain_dedup(&e);
+                anyhow::anyhow!(
+                    "Rootless NetNS execution failed ({detail})\n  hint: run `cx doctor` for AppArmor/userns setup instructions, or retry with `cx exec --mode proxy -- <command>`"
+                )
+            })?,
         InterceptMode::Proxy => {
             let nonce = generate_random_token("", 24);
             let proxy = LocalFallbackProxy::start(router, &nonce).await?;
@@ -235,7 +250,15 @@ async fn run_child_process(
         .env_clear()
         .envs(child_env)
         .spawn()
-        .with_context(|| format!("failed to spawn '{program}'"))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "command `{program}` not found in PATH\n  hint: check that `{program}` is installed and available in your PATH"
+                )
+            } else {
+                anyhow::anyhow!("failed to spawn `{program}`: {e}")
+            }
+        })?;
 
     let status = wait_child_forwarding_signals(&mut child).await?;
     Ok(exit_status_to_code(status))
@@ -389,8 +412,126 @@ async fn resolve_socket_addr(endpoint: &str) -> anyhow::Result<SocketAddr> {
     if let Ok(sa) = endpoint.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    let mut addrs = lookup_host(endpoint).await?;
-    addrs
-        .next()
-        .with_context(|| format!("could not resolve QUIC endpoint '{endpoint}'"))
+    let mut addrs = lookup_host(endpoint).await.map_err(|e| {
+        anyhow::anyhow!(
+            "could not resolve QUIC endpoint `{endpoint}` ({e})\n  hint: check your network connection and server QUIC address, or run `cx doctor`"
+        )
+    })?;
+    addrs.next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "could not resolve QUIC endpoint `{endpoint}` (no addresses returned)\n  hint: check your network connection and server QUIC address, or run `cx doctor`"
+        )
+    })
+}
+
+pub(crate) fn format_error_chain_dedup(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let s = cause.to_string();
+        if s.is_empty() {
+            continue;
+        }
+        // Skip redundant inner `#[from]` causes already interpolated into an outer `#[error("...: {0}")]`.
+        if parts.last().is_some_and(|prev| prev.contains(&s)) {
+            continue;
+        }
+        parts.push(s);
+    }
+    parts.join(": ")
+}
+
+pub(crate) fn format_quic_connect_error(
+    endpoint: &str,
+    server_name: &str,
+    has_custom_ca: bool,
+    err: &anyhow::Error,
+) -> anyhow::Error {
+    let raw = format_error_chain_dedup(err);
+    let lower = raw.to_ascii_lowercase();
+    let is_tls = lower.contains("certificate")
+        || lower.contains("crypto")
+        || lower.contains("tls")
+        || lower.contains("ca pem")
+        || lower.contains("unknown issuer")
+        || lower.contains("unknownissuer")
+        || lower.contains("invalidpeer")
+        || lower.contains("badcertificate")
+        || lower.contains("self-signed")
+        || lower.contains("handshake");
+    let is_auth = lower.contains("auth")
+        || lower.contains("unauthorized")
+        || lower.contains("session")
+        || lower.contains("token")
+        || lower.contains("rejected");
+
+    if is_tls {
+        if has_custom_ca {
+            anyhow::anyhow!(
+                "failed to connect QUIC tunnel at {endpoint} (server_name={server_name}): {raw}\n  hint: QUIC TLS verification failed with your configured --quic-ca; verify the CA PEM matches cx-server's QUIC certificate (`cx login --quic-ca <path>`) or run `cx doctor`"
+            )
+        } else {
+            anyhow::anyhow!(
+                "failed to connect QUIC tunnel at {endpoint} (server_name={server_name}): {raw}\n  hint: QUIC TLS verification failed; for self-signed or private CA certificates, re-login with `cx login --quic-ca <path-to-ca.pem>`"
+            )
+        }
+    } else if is_auth {
+        anyhow::anyhow!(
+            "QUIC tunnel authentication failed at {endpoint}: {raw}\n  hint: your session or credentials may have expired; run `cx login` and retry"
+        )
+    } else {
+        anyhow::anyhow!(
+            "failed to connect QUIC tunnel at {endpoint}: {raw}\n  hint: verify UDP traffic to {endpoint} is reachable and cx-server's QUIC listener is running; run `cx doctor` for diagnostics"
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("the cryptographic handshake failed: error 46: peer certificate error")]
+    struct InnerHandshakeErr;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("quic connection error: {0}")]
+    struct OuterTunnelErr(#[from] InnerHandshakeErr);
+
+    #[test]
+    fn quic_connect_error_deduplicates_nested_thiserror_causes() {
+        let err: anyhow::Error = OuterTunnelErr(InnerHandshakeErr).into();
+        let msg = format_quic_connect_error("127.0.0.1:4433", "localhost", false, &err).to_string();
+        let needle = "the cryptographic handshake failed: error 46: peer certificate error";
+        assert_eq!(
+            msg.matches(needle).count(),
+            1,
+            "expected error detail once, got: {msg}"
+        );
+        assert!(msg.contains("cx login --quic-ca"), "got: {msg}");
+    }
+
+    #[test]
+    fn quic_connect_error_suggests_quic_ca_on_tls_failure() {
+        let err = anyhow::anyhow!("connection error: crypto error: UnknownIssuer");
+        let msg = format_quic_connect_error("127.0.0.1:4433", "localhost", false, &err).to_string();
+        assert!(msg.contains("cx login --quic-ca"), "got: {msg}");
+
+        let msg_with_ca =
+            format_quic_connect_error("127.0.0.1:4433", "localhost", true, &err).to_string();
+        assert!(msg_with_ca.contains("configured --quic-ca"), "got: {msg_with_ca}");
+    }
+
+    #[test]
+    fn quic_connect_error_suggests_login_on_auth_failure() {
+        let err = anyhow::anyhow!("QUIC auth rejected: session expired");
+        let msg = format_quic_connect_error("127.0.0.1:4433", "localhost", false, &err).to_string();
+        assert!(msg.contains("cx login"), "got: {msg}");
+    }
+
+    #[test]
+    fn quic_connect_error_suggests_udp_and_doctor_on_timeout() {
+        let err = anyhow::anyhow!("timed out");
+        let msg = format_quic_connect_error("127.0.0.1:4433", "localhost", false, &err).to_string();
+        assert!(msg.contains("UDP") && msg.contains("cx doctor"), "got: {msg}");
+    }
 }

@@ -1,4 +1,6 @@
+pub mod cli;
 pub mod commands;
+pub mod completions;
 pub mod dns;
 pub mod netns;
 pub mod netstack;

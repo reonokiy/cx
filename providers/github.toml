@@ -11,9 +11,9 @@ length = 32
 charset = "alnum"
 
 [params]
-api_host = "api.github.com"
-web_host = "github.com"
-uploads_host = "uploads.github.com"
+api_host = { default = "api.github.com", label = "API 域名", description = "GitHub REST / GraphQL API 地址，企业版可改为私有 API 域名" }
+web_host = { default = "github.com", label = "站点域名", description = "Git HTTPS 及 SSH 重写对应的站点域名" }
+uploads_host = { default = "uploads.github.com", label = "上传域名", description = "Release 附件上传接口域名" }
 
 [env]
 GH_TOKEN = "{{virtual_key}}"

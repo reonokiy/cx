@@ -68,7 +68,7 @@ if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; th
 fi
 
 echo "Starting cx-server with Dex OIDC dev config..."
-echo "  Console UI: http://127.0.0.1:8080/ui/"
+echo "  Console UI: http://127.0.0.1:8080/"
 echo "  Dex OIDC:   http://127.0.0.1:${CX_DEV_DEX_PORT:-5556}/dex"
 echo "  Dev users:  admin@example.com (cx-admins, eng) / dev@example.com (eng) | password: password"
 

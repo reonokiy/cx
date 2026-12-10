@@ -179,6 +179,7 @@ pub struct ResolvedPlatform {
     pub secret_bindings: BTreeMap<String, SecretBinding>,
     pub secret_fields: Vec<String>,
     pub virtual_key: VirtualKeySpec,
+    pub available_inject_hosts: Vec<String>,
     pub inject_hosts: Vec<String>,
     pub server_tunnel_hosts: Vec<String>,
     pub server_tunnel_ports: Vec<u16>,
@@ -310,6 +311,10 @@ impl ResolvedProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderParamInfo {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub required: bool,
     pub default: Option<String>,
 }
@@ -389,6 +394,8 @@ impl ProviderRegistry {
                         }
                         ProviderParamInfo {
                             name: name.clone(),
+                            label: spec.label().map(str::to_string),
+                            description: spec.description().map(str::to_string),
                             required: spec.is_required(),
                             default: spec.default_value().map(str::to_string),
                         }
@@ -656,6 +663,7 @@ impl ProviderRegistry {
             })
             .collect::<Result<_, _>>()?;
 
+        let available_inject_hosts = provider_inject_hosts.clone();
         let inject_hosts = match &spec.routing.inject_hosts {
             Some(custom) => {
                 let mut narrowed = Vec::with_capacity(custom.len());
@@ -751,6 +759,7 @@ impl ProviderRegistry {
             secret_bindings: spec.secrets.clone(),
             secret_fields,
             virtual_key,
+            available_inject_hosts,
             inject_hosts,
             server_tunnel_hosts,
             server_tunnel_ports,

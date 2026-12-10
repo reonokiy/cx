@@ -18,6 +18,8 @@ export interface PolicyRule {
 
 export interface ProviderParamInfo {
   name: string
+  label?: string | null
+  description?: string | null
   required: boolean
   default: string | null
 }
@@ -105,6 +107,7 @@ export interface PlatformDetail {
   spec: PlatformSpec
   provider_name: string
   provider_icon: string | null
+  available_inject_hosts?: string[]
   inject_hosts: string[]
   server_tunnel_hosts: string[]
   preset_rules: PolicyRule[]
@@ -213,6 +216,14 @@ export interface CreateVirtualKeyResponse {
   expires_at: number | null
 }
 
+export interface VirtualKeySummary {
+  id: string
+  profile_name: string
+  platform_id: string
+  created_at: number
+  expires_at: number | null
+}
+
 export interface CreateScopedTokenRequest {
   name: string
   profiles: string[]
@@ -223,6 +234,15 @@ export interface CreateScopedTokenResponse {
   id: string
   token: string
   expires_at: number
+}
+
+export interface ScopedTokenSummary {
+  id: string
+  name: string
+  allowed_profiles: string[] | null
+  created_at: number
+  expires_at: number
+  revoked_at: number | null
 }
 
 export interface UpsertSecretRequest {
@@ -271,8 +291,12 @@ export interface CxApiClient {
   deleteProfile(profile: string): Promise<void>
   listAudit(params: AuditQueryParams, signal?: AbortSignal): Promise<AuditPage>
   upsertSecret(payload: UpsertSecretRequest): Promise<void>
+  listVirtualKeys(profile?: string, signal?: AbortSignal): Promise<VirtualKeySummary[]>
   createVirtualKey(payload: CreateVirtualKeyRequest): Promise<CreateVirtualKeyResponse>
+  revokeVirtualKey(id: string): Promise<void>
+  listScopedTokens(signal?: AbortSignal): Promise<ScopedTokenSummary[]>
   createScopedToken(payload: CreateScopedTokenRequest): Promise<CreateScopedTokenResponse>
+  revokeScopedToken(id: string): Promise<void>
   revokeSession(sessionId: string): Promise<void>
   logout(): Promise<void>
 }
@@ -364,15 +388,29 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
         method: "POST",
         body: JSON.stringify(payload),
       }),
+    listVirtualKeys: (profile, signal) => {
+      const qs = profile ? `?profile=${encodeURIComponent(profile)}` : ""
+      return request<VirtualKeySummary[]>(`/v1/virtual-keys${qs}`, { signal })
+    },
     createVirtualKey: (payload) =>
       request<CreateVirtualKeyResponse>("/v1/virtual-keys", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
+    revokeVirtualKey: (id) =>
+      request<void>(`/v1/virtual-keys/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    listScopedTokens: (signal) =>
+      request<ScopedTokenSummary[]>("/v1/tokens", { signal }),
     createScopedToken: (payload) =>
       request<CreateScopedTokenResponse>("/v1/tokens", {
         method: "POST",
         body: JSON.stringify(payload),
+      }),
+    revokeScopedToken: (id) =>
+      request<void>(`/v1/tokens/${encodeURIComponent(id)}`, {
+        method: "DELETE",
       }),
     revokeSession: (sessionId) =>
       request<void>(`/v1/sessions/${encodeURIComponent(sessionId)}`, {

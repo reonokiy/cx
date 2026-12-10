@@ -1,11 +1,19 @@
-import { Check, Laptop, Moon, Sun } from "lucide-react"
+import { Laptop, Moon, Sun } from "lucide-react"
+import type { ComponentProps } from "react"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
+  DropdownMenuGroup,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { useI18n, type MessageKey } from "@/lib/i18n"
 import { useTheme, type ThemePreference } from "@/lib/theme"
 
@@ -19,40 +27,45 @@ const OPTIONS: {
   { value: "system", labelKey: "theme.system", icon: Laptop },
 ]
 
-export function ThemeToggle() {
+interface ThemeToggleProps {
+  variant?: ComponentProps<typeof Button>["variant"]
+}
+
+export function ThemeToggle({ variant = "outline" }: ThemeToggleProps) {
   const { theme, resolvedTheme, setTheme } = useTheme()
   const { t } = useI18n()
 
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("theme.aria")}
-        >
-          {resolvedTheme === "dark" ? (
-            <Moon className="size-4" />
-          ) : (
-            <Sun className="size-4" />
-          )}
-        </Button>
-      </DropdownMenuTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant={variant}
+              size="icon-sm"
+              aria-label={t("theme.aria")}
+            >
+              {resolvedTheme === "dark" ? <Moon /> : <Sun />}
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{t("theme.aria")}</TooltipContent>
+      </Tooltip>
       <DropdownMenuContent align="end" className="w-36">
-        {OPTIONS.map(({ value, labelKey, icon: Icon }) => (
-          <DropdownMenuItem
-            key={value}
-            onSelect={() => setTheme(value)}
-            className="justify-between"
+        <DropdownMenuGroup>
+          <DropdownMenuRadioGroup
+            value={theme}
+            onValueChange={(value) => setTheme(value as ThemePreference)}
           >
-            <span className="flex items-center gap-2">
-              <Icon className="size-4" />
-              {t(labelKey)}
-            </span>
-            {theme === value && <Check className="size-3.5" />}
-          </DropdownMenuItem>
-        ))}
+            {OPTIONS.map(({ value, labelKey, icon: Icon }) => (
+              <DropdownMenuRadioItem key={value} value={value}>
+                <Icon />
+                {t(labelKey)}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
       </DropdownMenuContent>
     </DropdownMenu>
   )

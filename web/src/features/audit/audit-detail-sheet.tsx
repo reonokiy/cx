@@ -1,14 +1,19 @@
 import {
   Ban,
+  Blocks,
+  Check,
+  Copy,
   Filter,
   Globe,
   Network,
+  Play,
   ShieldAlert,
+  ShieldPlus,
   User,
 } from "lucide-react"
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { toast } from "sonner"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -21,73 +26,77 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Separator } from "@/components/ui/separator"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Sheet,
   SheetContent,
   SheetDescription,
+  SheetFooter,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet"
-import { CopyButton } from "@/components/shared/copy-button"
+import { Spinner } from "@/components/ui/spinner"
 import {
-  DecisionBadge,
-  MethodBadge,
-  RouteTierBadge,
-  StatusCodeBadge,
-} from "@/components/shared/decision-badge"
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { useRevokeSessionMutation } from "@/hooks/use-console-queries"
+import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard"
 import { getErrorMessage, type AuditEntry } from "@/lib/api"
-import { formatDateTime, formatLatency, formatRelativeTime } from "@/lib/format"
+import { useAuth } from "@/lib/auth"
+import {
+  formatDateTime,
+  formatLatency,
+  getDecisionBadgeProps,
+  getRouteTierLabelKey,
+} from "@/lib/format"
 import { useI18n } from "@/lib/i18n"
+import { cn } from "@/lib/utils"
 
 interface AuditDetailSheetProps {
   event: AuditEntry | null
   onClose: () => void
-  onQuickFilter?: (filter: { profile?: string; search?: string }) => void
+  onQuickFilter?: (filter: {
+    profile?: string
+    platform?: string
+    search?: string
+  }) => void
+  onTestInSimulator?: (event: AuditEntry, openAllowRule?: boolean) => void
 }
 
-function DetailRow({
-  label,
-  value,
-  mono = false,
-  copyValue,
-  copyLabel,
-}: {
+interface MetadataRow {
+  key: string
   label: string
-  value: React.ReactNode
+  content: ReactNode
   mono?: boolean
+  span2?: boolean
   copyValue?: string
   copyLabel?: string
-}) {
-  return (
-    <div className="flex items-start justify-between gap-3 py-2 text-sm">
-      <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
-      <div className="flex min-w-0 items-center justify-end gap-1.5 text-right">
-        <span
-          className={
-            mono ? "break-all font-mono text-xs" : "break-all text-xs font-medium"
-          }
-        >
-          {value}
-        </span>
-        {copyValue && <CopyButton value={copyValue} label={copyLabel} />}
-      </div>
-    </div>
-  )
 }
 
 export function AuditDetailSheet({
   event,
   onClose,
   onQuickFilter,
+  onTestInSimulator,
 }: AuditDetailSheetProps) {
+  const { session } = useAuth()
   const { locale, t } = useI18n()
+  const { copiedKey, copy } = useCopyToClipboard()
   const [confirmRevoke, setConfirmRevoke] = useState(false)
   const revokeSession = useRevokeSessionMutation()
+  const isAdmin = Boolean(session?.context.admin)
 
   const requestLine = event
-    ? `${event.http_method ?? "TCP"} ${event.target_host}:${event.target_port}${event.http_path ?? ""}`
+    ? `${(event.http_method ?? "TCP").toUpperCase()} ${event.target_host}${event.target_port !== 443 ? `:${event.target_port}` : ""}${event.http_path ?? ""}`
     : ""
 
   async function handleRevokeSession() {
@@ -101,208 +110,290 @@ export function AuditDetailSheet({
     }
   }
 
+  const decisionBadge = event ? getDecisionBadgeProps(event.decision) : null
+  const routeTierKey = event ? getRouteTierLabelKey(event.route_tier) : null
+
+  const metadataRows: MetadataRow[] = event
+    ? [
+        {
+          key: "user-email",
+          label: t("auditDetail.userEmail"),
+          content: event.user_email,
+          span2: true,
+          copyValue: event.user_email,
+          copyLabel: t("auditDetail.copyLabel", {
+            label: t("auditDetail.userEmail"),
+          }),
+        },
+        {
+          key: "platform",
+          label: t("auditDetail.platform"),
+          content: event.platform_id || "—",
+          mono: true,
+        },
+        {
+          key: "profile",
+          label: t("auditDetail.profile"),
+          content: event.profile_name,
+          mono: true,
+        },
+        {
+          key: "route-tier",
+          label: t("auditDetail.routeTier"),
+          content: routeTierKey ? t(routeTierKey) : event.route_tier,
+        },
+        {
+          key: "latency",
+          label: t("auditDetail.latency"),
+          content: formatLatency(event.latency_ms),
+          mono: true,
+        },
+        {
+          key: "client-ip",
+          label: t("auditDetail.clientIp"),
+          content: event.client_ip,
+          mono: true,
+          copyValue: event.client_ip,
+          copyLabel: t("auditDetail.copyLabel", {
+            label: t("auditDetail.clientIp"),
+          }),
+        },
+        {
+          key: "session-id",
+          label: t("auditDetail.sessionId"),
+          content: event.session_id,
+          mono: true,
+          copyValue: event.session_id,
+          copyLabel: t("auditDetail.copyLabel", {
+            label: t("auditDetail.sessionId"),
+          }),
+        },
+      ]
+    : []
+
   return (
     <>
       <Sheet open={Boolean(event)} onOpenChange={(open) => !open && onClose()}>
-        <SheetContent className="flex w-full flex-col gap-0 p-0 sm:max-w-lg">
-          {event && (
+        <SheetContent
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          className="flex w-full flex-col gap-0 p-0 sm:max-w-md"
+        >
+          {event && decisionBadge && (
             <>
-              <SheetHeader className="border-b px-6 py-5">
-                <div className="flex flex-wrap items-center gap-2 pr-6">
-                  <DecisionBadge decision={event.decision} />
-                  <MethodBadge method={event.http_method} />
-                  <StatusCodeBadge code={event.status_code} />
-                  <Badge variant="outline" className="font-mono text-[11px]">
-                    #{event.id}
+              <SheetHeader className="border-b">
+                <div className="flex flex-wrap items-center gap-2 pr-8">
+                  <Badge variant={decisionBadge.variant}>
+                    {decisionBadge.labelKey
+                      ? t(decisionBadge.labelKey)
+                      : event.decision}
                   </Badge>
+                  {event.status_code != null && (
+                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {event.status_code}
+                    </span>
+                  )}
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                    #{event.id}
+                  </span>
                 </div>
-                <SheetTitle className="mt-2 break-all font-mono text-sm">
-                  {event.target_host}
-                  {event.target_port !== 443 ? `:${event.target_port}` : ""}
-                </SheetTitle>
-                <SheetDescription className="tabular-nums">
-                  {formatDateTime(event.occurred_at, locale)} (
-                  {formatRelativeTime(event.occurred_at, locale)})
+                <div className="mt-1 flex items-start gap-1.5">
+                  <SheetTitle className="min-w-0 flex-1 break-all font-mono text-xs leading-relaxed">
+                    {requestLine}
+                  </SheetTitle>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="shrink-0 text-muted-foreground"
+                        aria-label={t("auditDetail.copyRequestLine")}
+                        onClick={() =>
+                          void copy(requestLine, {
+                            key: "request-line",
+                            toast: true,
+                          })
+                        }
+                      >
+                        {copiedKey === "request-line" ? <Check /> : <Copy />}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {copiedKey === "request-line"
+                        ? t("common.copied")
+                        : t("auditDetail.copyRequestLine")}
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+                <SheetDescription className="text-xs tabular-nums">
+                  {formatDateTime(event.occurred_at, locale)}
                 </SheetDescription>
               </SheetHeader>
 
-              <div className="min-w-0 flex-1 overflow-y-auto">
-                <div className="space-y-5 p-6">
+              <ScrollArea className="min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+                <div className="flex flex-col gap-4 p-4">
                   {event.deny_reason && (
                     <Alert variant="destructive">
                       <ShieldAlert />
-                      <AlertTitle>{t("auditDetail.denyReason")}</AlertTitle>
-                      <AlertDescription className="break-all font-mono text-xs">
+                      <AlertDescription className="break-words font-mono text-xs">
                         {event.deny_reason}
                       </AlertDescription>
                     </Alert>
                   )}
 
-                  {/* Request summary card */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                        <Globe className="size-3.5" />
-                        {t("auditDetail.requestDetails")}
-                      </h3>
-                      <CopyButton
-                        value={requestLine}
-                        label={t("auditDetail.copyRequestLine")}
-                        size="xs"
-                        variant="outline"
-                        showLabel
-                      />
-                    </div>
-                    <div className="divide-y rounded-lg border bg-muted/30 px-3.5 py-1">
-                      <DetailRow
-                        label={t("auditDetail.targetHost")}
-                        value={`${event.target_host}:${event.target_port}`}
-                        mono
-                        copyValue={event.target_host}
-                        copyLabel={t("auditDetail.copyLabel", {
-                          label: t("auditDetail.targetHost"),
-                        })}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.httpMethod")}
-                        value={
-                          event.http_method ?? t("auditDetail.tcpPassthrough")
-                        }
-                        mono
-                      />
-                      <DetailRow
-                        label={t("auditDetail.requestPath")}
-                        value={event.http_path ?? "—"}
-                        mono
-                        copyValue={event.http_path ?? undefined}
-                        copyLabel={t("auditDetail.copyLabel", {
-                          label: t("auditDetail.requestPath"),
-                        })}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.upstreamStatus")}
-                        value={<StatusCodeBadge code={event.status_code} />}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.latency")}
-                        value={formatLatency(event.latency_ms)}
-                        mono
-                      />
-                    </div>
-                  </div>
-
-                  {/* Identity & routing card */}
-                  <div className="space-y-2">
-                    <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                      <User className="size-3.5" />
-                      {t("auditDetail.identityRouting")}
-                    </h3>
-                    <div className="divide-y rounded-lg border bg-muted/30 px-3.5 py-1">
-                      <DetailRow
-                        label={t("auditDetail.userEmail")}
-                        value={event.user_email}
-                        copyValue={event.user_email}
-                        copyLabel={t("auditDetail.copyLabel", {
-                          label: t("auditDetail.userEmail"),
-                        })}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.profile")}
-                        value={event.profile_name}
-                        mono
-                      />
-                      {event.platform_id && (
-                        <DetailRow
-                          label={t("auditDetail.platform")}
-                          value={event.platform_id}
-                          mono
-                        />
-                      )}
-                      <DetailRow
-                        label={t("auditDetail.routeTier")}
-                        value={<RouteTierBadge tier={event.route_tier} />}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.clientIp")}
-                        value={event.client_ip}
-                        mono
-                        copyValue={event.client_ip}
-                        copyLabel={t("auditDetail.copyLabel", {
-                          label: t("auditDetail.clientIp"),
-                        })}
-                      />
-                      <DetailRow
-                        label={t("auditDetail.sessionId")}
-                        value={event.session_id}
-                        mono
-                        copyValue={event.session_id}
-                        copyLabel={t("auditDetail.copyLabel", {
-                          label: t("auditDetail.sessionId"),
-                        })}
-                      />
-                    </div>
-                  </div>
-
-                  {onQuickFilter && (
-                    <>
-                      <Separator />
-                      <div className="space-y-2.5">
-                        <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                          <Filter className="size-3.5" />
-                          {t("auditDetail.quickFilter")}
-                        </h3>
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() =>
-                              onQuickFilter({ search: event.target_host })
-                            }
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-3 rounded-lg border p-3.5">
+                    {metadataRows.map((row) => (
+                      <div
+                        key={row.key}
+                        className={cn(
+                          "flex min-w-0 flex-col gap-0.5",
+                          row.span2 && "col-span-2"
+                        )}
+                      >
+                        <span className="text-xs text-muted-foreground">
+                          {row.label}
+                        </span>
+                        <div className="flex min-w-0 items-center gap-1">
+                          <span
+                            className={cn(
+                              "min-w-0 truncate text-xs",
+                              row.mono
+                                ? "font-mono tabular-nums"
+                                : "font-medium"
+                            )}
                           >
-                            <Globe className="size-3.5" />
-                            {t("auditDetail.onlyThisHost")}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() =>
-                              onQuickFilter({ search: event.session_id })
-                            }
-                          >
-                            <Network className="size-3.5" />
-                            {t("auditDetail.traceSession")}
-                          </Button>
+                            {row.content}
+                          </span>
+                          {row.copyValue && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  className="shrink-0 text-muted-foreground"
+                                  aria-label={row.copyLabel}
+                                  onClick={() =>
+                                    void copy(row.copyValue!, {
+                                      key: row.key,
+                                      toast: true,
+                                    })
+                                  }
+                                >
+                                  {copiedKey === row.key ? <Check /> : <Copy />}
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {copiedKey === row.key
+                                  ? t("common.copied")
+                                  : row.copyLabel}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
                         </div>
                       </div>
-                    </>
-                  )}
-
-                  <Separator />
-
-                  <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3.5">
-                    <div className="space-y-0.5">
-                      <p className="text-xs font-medium">
-                        {t("auditDetail.revokeTitle")}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {t("auditDetail.revokeDesc")}
-                      </p>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="sm"
-                      onClick={() => setConfirmRevoke(true)}
-                      disabled={revokeSession.isPending}
-                    >
-                      <Ban className="size-3.5" />
-                      {t("auditDetail.revokeButton")}
-                    </Button>
+                    ))}
                   </div>
+
+                  {((onTestInSimulator && event.platform_id) ||
+                    onQuickFilter) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onTestInSimulator && event.platform_id && (
+                        <>
+                          {isAdmin && event.decision === "deny" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => onTestInSimulator(event, true)}
+                            >
+                              <ShieldPlus data-icon="inline-start" />
+                              {t("auditDetail.createAllowRule")}
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onTestInSimulator(event, false)}
+                          >
+                            <Play data-icon="inline-start" />
+                            {t("auditDetail.testInSimulator")}
+                          </Button>
+                        </>
+                      )}
+
+                      {onQuickFilter && (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="ml-auto"
+                            >
+                              <Filter data-icon="inline-start" />
+                              {t("auditDetail.quickFilter")}
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuGroup>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  onQuickFilter({ search: event.target_host })
+                                }
+                              >
+                                <Globe />
+                                {t("auditDetail.onlyThisHost")}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  onQuickFilter({ search: event.user_email })
+                                }
+                              >
+                                <User />
+                                {t("auditDetail.onlyThisUser")}
+                              </DropdownMenuItem>
+                              {event.platform_id && (
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    onQuickFilter({
+                                      platform: event.platform_id ?? undefined,
+                                    })
+                                  }
+                                >
+                                  <Blocks />
+                                  {t("auditDetail.onlyThisPlatform")}
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  onQuickFilter({ search: event.session_id })
+                                }
+                              >
+                                <Network />
+                                {t("auditDetail.traceSession")}
+                              </DropdownMenuItem>
+                            </DropdownMenuGroup>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
+                    </div>
+                  )}
                 </div>
-              </div>
+              </ScrollArea>
+
+              <SheetFooter className="flex-row justify-end border-t bg-muted/50">
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setConfirmRevoke(true)}
+                  disabled={revokeSession.isPending}
+                >
+                  <Ban data-icon="inline-start" />
+                  {t("auditDetail.revokeTitle")}
+                </Button>
+              </SheetFooter>
             </>
           )}
         </SheetContent>
@@ -316,7 +407,7 @@ export function AuditDetailSheet({
             </AlertDialogTitle>
             <AlertDialogDescription>
               {t("auditDetail.revokeConfirmBefore")}{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
+              <code className="font-mono text-xs text-foreground">
                 {event?.session_id}
               </code>{" "}
               {t("auditDetail.revokeConfirmAfter")}
@@ -327,13 +418,14 @@ export function AuditDetailSheet({
               {t("common.cancel")}
             </AlertDialogCancel>
             <AlertDialogAction
+              variant="destructive"
               onClick={(e) => {
                 e.preventDefault()
                 void handleRevokeSession()
               }}
               disabled={revokeSession.isPending}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
+              {revokeSession.isPending && <Spinner data-icon="inline-start" />}
               {revokeSession.isPending
                 ? t("auditDetail.revoking")
                 : t("auditDetail.confirmRevoke")}

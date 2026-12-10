@@ -16,6 +16,9 @@ export const queryKeys = {
   audit: (params: AuditQueryParams) => ["console", "audit", params] as const,
   auditRecent: (profile?: string) =>
     ["console", "audit", "recent", profile ?? "all"] as const,
+  scopedTokens: ["console", "tokens"] as const,
+  virtualKeys: (profile?: string) =>
+    ["console", "virtual-keys", profile ?? "all"] as const,
 }
 
 export function useGatewayHealth() {
@@ -113,19 +116,73 @@ export function useUpsertSecretMutation() {
   })
 }
 
+export function useVirtualKeysQuery(profile?: string, enabled = true) {
+  const { api } = useAuth()
+  return useQuery({
+    queryKey: queryKeys.virtualKeys(profile),
+    queryFn: ({ signal }) => api!.listVirtualKeys(profile, signal),
+    enabled: !!api && enabled,
+    staleTime: 10_000,
+  })
+}
+
 export function useCreateVirtualKeyMutation() {
   const { api } = useAuth()
+  const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (payload: CreateVirtualKeyRequest) =>
       api!.createVirtualKey(payload),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["console", "virtual-keys"],
+      })
+    },
+  })
+}
+
+export function useRevokeVirtualKeyMutation() {
+  const { api } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api!.revokeVirtualKey(id),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["console", "virtual-keys"],
+      })
+    },
+  })
+}
+
+export function useScopedTokensQuery(enabled = true) {
+  const { api } = useAuth()
+  return useQuery({
+    queryKey: queryKeys.scopedTokens,
+    queryFn: ({ signal }) => api!.listScopedTokens(signal),
+    enabled: !!api && enabled,
+    staleTime: 10_000,
   })
 }
 
 export function useCreateScopedTokenMutation() {
   const { api } = useAuth()
+  const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (payload: CreateScopedTokenRequest) =>
       api!.createScopedToken(payload),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.scopedTokens })
+    },
+  })
+}
+
+export function useRevokeScopedTokenMutation() {
+  const { api } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api!.revokeScopedToken(id),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.scopedTokens })
+    },
   })
 }
 

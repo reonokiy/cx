@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    .ink { stroke: #18181b; }
+    .dot { fill: #c84e21; }
+    @media (prefers-color-scheme: dark) {
+      .ink { stroke: #f4f4f5; }
+      .dot { fill: #dc6133; }
+    }
+  </style>
+  <path
+    class="ink"
+    d="M 40.63 14.19 A 21 21 0 1 0 40.63 49.81"
+    stroke-width="4.6"
+    stroke-linecap="butt"
+  />
+  <path
+    class="ink"
+    d="M 44.2 21.8 L 54.4 32.0 L 44.2 42.2"
+    stroke-width="4.6"
+    stroke-linecap="butt"
+    stroke-linejoin="miter"
+  />
+  <circle class="dot" cx="29.5" cy="32.0" r="4.4" />
+</svg>
