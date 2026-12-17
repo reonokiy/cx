@@ -12,7 +12,7 @@ use chrono::Utc;
 use cx_crypto::{
     SessionClaims, SessionSigner, constant_time_eq_str, generate_random_token, hash_secret_hex,
 };
-use cx_plugin::{ProviderRegistry, ResolvedProfile};
+use cx_plugin::{ProviderRegistry, ResolvedProfile, SecretScope};
 use cx_protocol::{
     CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 use crate::oidc::OidcClient;
 use crate::store::{
-    AuthPrincipal, CliLoginRecord, RevokeOutcome, ServerStore, UserRecord, WEB_CONSOLE_TOKEN_NAME,
+    AuthPrincipal, CliLoginRecord, RevokeOutcome, SecretMeta, ServerStore, UserRecord,
+    WEB_CONSOLE_TOKEN_NAME,
 };
 
 pub struct ControlPlaneState {
@@ -64,7 +65,10 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             get(list_virtual_keys).post(create_virtual_key),
         )
         .route("/v1/virtual-keys/{id}", delete(delete_virtual_key))
-        .route("/v1/secrets", post(upsert_secret))
+        .route(
+            "/v1/secrets",
+            get(list_secrets).post(upsert_secret).delete(delete_secret),
+        )
         .merge(crate::console::router())
         .layer(axum::middleware::map_response(
             |mut response: axum::response::Response| async move {
@@ -1101,45 +1105,109 @@ async fn create_virtual_key(
     }))
 }
 
-async fn upsert_secret(
-    State(state): State<Arc<ControlPlaneState>>,
-    headers: HeaderMap,
-    Json(req): Json<UpsertSecretRequest>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let principal = authenticate_request(&state, &headers).await?;
+#[derive(Deserialize)]
+struct ListSecretsQuery {
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteSecretQuery {
+    scope: Option<String>,
+    name: Option<String>,
+}
+
+async fn authenticate_unscoped_secret_principal(
+    state: &ControlPlaneState,
+    headers: &HeaderMap,
+) -> Result<AuthPrincipal, (StatusCode, String)> {
+    let principal = authenticate_request(state, headers).await?;
     if principal.allowed_profiles.is_some() {
         return Err((
             StatusCode::FORBIDDEN,
-            "unscoped token required to update secrets".into(),
+            "unscoped token required to manage secrets".into(),
         ));
     }
-    let owner = match req.scope.as_str() {
-        "shared" => {
-            let is_admin = principal
-                .user
-                .groups
-                .iter()
-                .any(|g| state.admin_groups.iter().any(|ag| ag == g));
-            if !is_admin {
+    Ok(principal)
+}
+
+fn parse_secret_scope(raw: &str) -> Result<SecretScope, (StatusCode, String)> {
+    match raw {
+        "shared" => Ok(SecretScope::Shared),
+        "personal" => Ok(SecretScope::Personal),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "scope must be 'shared' or 'personal'".into(),
+        )),
+    }
+}
+
+fn secret_scope_as_str(scope: SecretScope) -> &'static str {
+    match scope {
+        SecretScope::Shared => "shared",
+        SecretScope::Personal => "personal",
+    }
+}
+
+fn resolve_secret_scope_owner<'a>(
+    state: &ControlPlaneState,
+    principal: &'a AuthPrincipal,
+    raw_scope: &str,
+) -> Result<(SecretScope, Option<&'a str>), (StatusCode, String)> {
+    match parse_secret_scope(raw_scope)? {
+        SecretScope::Shared => {
+            if !is_admin_principal(state, principal) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "admin group membership required for shared secrets".into(),
                 ));
             }
-            None
+            Ok((SecretScope::Shared, None))
         }
-        "personal" => Some(principal.user.id.as_str()),
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "scope must be 'shared' or 'personal'".into(),
-            ));
+        SecretScope::Personal => Ok((SecretScope::Personal, Some(principal.user.id.as_str()))),
+    }
+}
+
+async fn list_secrets(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListSecretsQuery>,
+) -> Result<Json<Vec<SecretMeta>>, (StatusCode, String)> {
+    let principal = authenticate_unscoped_secret_principal(&state, &headers).await?;
+    let is_admin = is_admin_principal(&state, &principal);
+    let scope_filter = query
+        .scope
+        .as_deref()
+        .map(|raw| resolve_secret_scope_owner(&state, &principal, raw).map(|(scope, _)| scope))
+        .transpose()?;
+
+    let mut secrets = state
+        .store
+        .list_secret_metadata(&principal.user.id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    secrets.retain(|meta| match scope_filter {
+        Some(SecretScope::Shared) => is_admin && meta.scope == SecretScope::Shared,
+        Some(SecretScope::Personal) => meta.scope == SecretScope::Personal,
+        None => {
+            meta.scope == SecretScope::Personal || (is_admin && meta.scope == SecretScope::Shared)
         }
-    };
+    });
+
+    Ok(Json(secrets))
+}
+
+async fn upsert_secret(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertSecretRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let principal = authenticate_unscoped_secret_principal(&state, &headers).await?;
+    let (scope, owner) = resolve_secret_scope_owner(&state, &principal, &req.scope)?;
 
     state
         .store
-        .upsert_encrypted_secret(&req.name, &req.scope, owner, &req.fields)
+        .upsert_encrypted_secret(&req.name, secret_scope_as_str(scope), owner, &req.fields)
         .await
         .map_err(|e| match e {
             crate::store::StoreError::MasterKeyNotConfigured => {
@@ -1148,6 +1216,41 @@ async fn upsert_secret(
             other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
         })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_secret(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<DeleteSecretQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let principal = authenticate_unscoped_secret_principal(&state, &headers).await?;
+    let name = query.name.as_deref().map(str::trim).unwrap_or("");
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "secret name must be between 1 and 128 characters".into(),
+        ));
+    }
+
+    let raw_scope = query.scope.as_deref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "scope must be 'shared' or 'personal'".into(),
+        )
+    })?;
+    let (scope, owner) = resolve_secret_scope_owner(&state, &principal, raw_scope)?;
+
+    let deleted = state
+        .store
+        .delete_encrypted_secret(name, secret_scope_as_str(scope), owner)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, format!("secret '{name}' not found")))
+    }
 }
 
 #[cfg(test)]
@@ -1164,13 +1267,13 @@ mod tests {
     use cx_crypto::{EnvelopeCipher, SessionSigner};
     use cx_plugin::{
         HostPatternValidator, PlatformRoutingOverride, PlatformSpec, ProfileSpec, ProviderRegistry,
-        ResolvedProfile,
+        ResolvedProfile, SecretScope,
     };
     use cx_protocol::{
         CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse,
         CreateScopedTokenRequest, CreateScopedTokenResponse, CreateVirtualKeyRequest,
-        CreateVirtualKeyResponse, DefaultRouteAction, ScopedTokenSummary, UserSummary,
-        VirtualKeySummary,
+        CreateVirtualKeyResponse, DefaultRouteAction, ScopedTokenSummary, UpsertSecretRequest,
+        UserSummary, VirtualKeySummary,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use sha2::{Digest, Sha256};
@@ -1179,7 +1282,7 @@ mod tests {
     use crate::config::OidcConfig;
     use crate::controlplane::{CONSOLE_SESSION_COOKIE, ControlPlaneState, build_router};
     use crate::oidc::OidcClient;
-    use crate::store::{MemoryStore, ServerStore, WEB_CONSOLE_TOKEN_NAME};
+    use crate::store::{MemoryStore, SecretMeta, ServerStore, WEB_CONSOLE_TOKEN_NAME};
 
     const TEST_EC_PRIVATE_PEM: &str = "\
 -----BEGIN PRIVATE KEY-----
@@ -2086,5 +2189,463 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             .unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].name, "oidc-cli-login");
+    }
+
+    #[tokio::test]
+    async fn secrets_list_and_delete_rbac_and_slash_names() {
+        let (base_url, store) = spawn_test_server(None).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let alice = store
+            .upsert_user(
+                "https://idp.example.com",
+                "alice",
+                "alice@example.com",
+                "Alice",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+        let bob = store
+            .upsert_user(
+                "https://idp.example.com",
+                "bob",
+                "bob@example.com",
+                "Bob",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+        let admin = store
+            .upsert_user(
+                "https://idp.example.com",
+                "admin",
+                "admin@example.com",
+                "Admin",
+                None,
+                &["cx-admins".into(), "eng".into()],
+            )
+            .await
+            .unwrap();
+
+        let alice_bearer = "cx_at_alice_secrets";
+        store
+            .insert_access_token(&alice.id, "alice-cli", alice_bearer, None, now + 3600)
+            .await
+            .unwrap();
+        let bob_bearer = "cx_at_bob_secrets";
+        store
+            .insert_access_token(&bob.id, "bob-cli", bob_bearer, None, now + 3600)
+            .await
+            .unwrap();
+        let admin_bearer = "cx_at_admin_secrets";
+        store
+            .insert_access_token(&admin.id, "admin-cli", admin_bearer, None, now + 3600)
+            .await
+            .unwrap();
+        let admin_scoped_pat = "cx_pat_admin_scoped";
+        store
+            .insert_access_token(
+                &admin.id,
+                "admin-dev-only",
+                admin_scoped_pat,
+                Some(&["dev".into()]),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+
+        // Unauthenticated requests fail with 401
+        assert_eq!(
+            client
+                .get(format!("{base_url}/v1/secrets"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", "personal"), ("name", "dev/github")])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Seed personal and shared secrets (including slash names and colliding names across scopes/users)
+        let alice_secret_pt = "ghp_alice_super_secret";
+        let bob_secret_pt = "ghp_bob_super_secret";
+        let admin_personal_pt = "sk_admin_personal_secret";
+        let shared_ci_pt = "ghp_shared_ci_secret";
+        let shared_slash_pt = "ghp_shared_dev_github_secret";
+
+        for (bearer, name, scope, val) in [
+            (alice_bearer, "dev/github", "personal", alice_secret_pt),
+            (alice_bearer, "openai-personal", "personal", "sk_alice_personal"),
+            (bob_bearer, "dev/github", "personal", bob_secret_pt),
+            (bob_bearer, "bob-only", "personal", "bob_only_val"),
+            (admin_bearer, "admin-personal", "personal", admin_personal_pt),
+            (admin_bearer, "shared/ci", "shared", shared_ci_pt),
+            (admin_bearer, "dev/github", "shared", shared_slash_pt),
+        ] {
+            let resp = client
+                .post(format!("{base_url}/v1/secrets"))
+                .bearer_auth(bearer)
+                .json(&UpsertSecretRequest {
+                    name: name.into(),
+                    scope: scope.into(),
+                    fields: BTreeMap::from([("token".into(), val.into())]),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+        }
+
+        // Scoped PAT (even belonging to an admin) is rejected with 403 on GET and DELETE
+        for resp in [
+            client
+                .get(format!("{base_url}/v1/secrets"))
+                .bearer_auth(admin_scoped_pat)
+                .send()
+                .await
+                .unwrap(),
+            client
+                .get(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", "personal")])
+                .bearer_auth(admin_scoped_pat)
+                .send()
+                .await
+                .unwrap(),
+            client
+                .get(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", "shared")])
+                .bearer_auth(admin_scoped_pat)
+                .send()
+                .await
+                .unwrap(),
+            client
+                .delete(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", "personal"), ("name", "admin-personal")])
+                .bearer_auth(admin_scoped_pat)
+                .send()
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+
+        // Invalid ?scope=... returns 400
+        for bad_scope in ["", "org", "all"] {
+            let resp = client
+                .get(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", bad_scope)])
+                .bearer_auth(admin_bearer)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+
+        // Non-admin GET /v1/secrets?scope=shared -> 403
+        let alice_shared_get = client
+            .get(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared")])
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_shared_get.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Non-admin GET /v1/secrets (omitted scope) -> only caller's personal secrets, never shared, never plaintext
+        let alice_all_raw = client
+            .get(format!("{base_url}/v1/secrets"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for secret_val in [
+            alice_secret_pt,
+            "sk_alice_personal",
+            bob_secret_pt,
+            shared_ci_pt,
+            shared_slash_pt,
+        ] {
+            assert!(!alice_all_raw.contains(secret_val));
+        }
+        let alice_all: Vec<SecretMeta> = serde_json::from_str(&alice_all_raw).unwrap();
+        let alice_pairs: Vec<(&str, SecretScope)> = alice_all
+            .iter()
+            .map(|m| (m.name.as_str(), m.scope))
+            .collect();
+        assert_eq!(
+            alice_pairs,
+            vec![
+                ("dev/github", SecretScope::Personal),
+                ("openai-personal", SecretScope::Personal),
+            ]
+        );
+
+        let alice_personal: Vec<SecretMeta> = client
+            .get(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "personal")])
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_personal, alice_all);
+
+        // Admin GET /v1/secrets (omitted scope) -> admin personal + shared, never alice/bob personal, never plaintext
+        let admin_all_raw = client
+            .get(format!("{base_url}/v1/secrets"))
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for secret_val in [
+            admin_personal_pt,
+            shared_ci_pt,
+            shared_slash_pt,
+            alice_secret_pt,
+            bob_secret_pt,
+        ] {
+            assert!(!admin_all_raw.contains(secret_val));
+        }
+        let admin_all: Vec<SecretMeta> = serde_json::from_str(&admin_all_raw).unwrap();
+        let admin_pairs: Vec<(&str, SecretScope)> = admin_all
+            .iter()
+            .map(|m| (m.name.as_str(), m.scope))
+            .collect();
+        assert_eq!(
+            admin_pairs,
+            vec![
+                ("admin-personal", SecretScope::Personal),
+                ("dev/github", SecretScope::Shared),
+                ("shared/ci", SecretScope::Shared),
+            ]
+        );
+
+        let admin_shared: Vec<SecretMeta> = client
+            .get(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared")])
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_shared
+                .iter()
+                .map(|m| (m.name.as_str(), m.scope))
+                .collect::<Vec<_>>(),
+            vec![
+                ("dev/github", SecretScope::Shared),
+                ("shared/ci", SecretScope::Shared),
+            ]
+        );
+
+        let admin_personal: Vec<SecretMeta> = client
+            .get(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "personal")])
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_personal
+                .iter()
+                .map(|m| (m.name.as_str(), m.scope))
+                .collect::<Vec<_>>(),
+            vec![("admin-personal", SecretScope::Personal)]
+        );
+
+        // DELETE validation errors -> 400
+        let too_long_name = "x".repeat(129);
+        for query in [
+            vec![("scope", "personal")],
+            vec![("scope", "personal"), ("name", "   ")],
+            vec![("scope", "personal"), ("name", too_long_name.as_str())],
+            vec![("name", "dev/github")],
+            vec![("scope", "invalid"), ("name", "dev/github")],
+            vec![("scope", ""), ("name", "dev/github")],
+        ] {
+            let resp = client
+                .delete(format!("{base_url}/v1/secrets"))
+                .query(&query)
+                .bearer_auth(admin_bearer)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+
+        // Non-admin cannot delete shared secret -> 403, secret remains
+        let alice_del_shared = client
+            .delete(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared"), ("name", "shared/ci")])
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_del_shared.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(
+            store
+                .get_encrypted_secret("shared/ci", "shared", None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Nonexistent or other user's personal secret -> 404
+        for name in ["does-not-exist", "bob-only"] {
+            let resp = client
+                .delete(format!("{base_url}/v1/secrets"))
+                .query(&[("scope", "personal"), ("name", name)])
+                .bearer_auth(alice_bearer)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        assert!(
+            store
+                .get_encrypted_secret("bob-only", "personal", Some(&bob.id))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Alice deletes her personal slash-named secret `dev/github` (with trimming) -> 204
+        let alice_del_slash = client
+            .delete(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "personal"), ("name", " dev/github ")])
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_del_slash.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // Second delete -> 404
+        let alice_del_again = client
+            .delete(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "personal"), ("name", "dev/github")])
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_del_again.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Bob's and shared `dev/github` are untouched; Alice only has `openai-personal`
+        assert!(
+            store
+                .get_encrypted_secret("dev/github", "personal", Some(&alice.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_encrypted_secret("dev/github", "personal", Some(&bob.id))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_encrypted_secret("dev/github", "shared", None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let alice_after: Vec<SecretMeta> = client
+            .get(format!("{base_url}/v1/secrets"))
+            .bearer_auth(alice_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_after.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            vec!["openai-personal"]
+        );
+
+        // Admin deletes shared `dev/github` -> 204, then 404 on repeat
+        let admin_del_shared = client
+            .delete(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared"), ("name", "dev/github")])
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_del_shared.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let admin_del_shared_again = client
+            .delete(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared"), ("name", "dev/github")])
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_del_shared_again.status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let admin_shared_after: Vec<SecretMeta> = client
+            .get(format!("{base_url}/v1/secrets"))
+            .query(&[("scope", "shared")])
+            .bearer_auth(admin_bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_shared_after
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["shared/ci"]
+        );
     }
 }

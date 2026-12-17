@@ -1,7 +1,10 @@
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use anyhow::bail;
+use clap::{Parser, Subcommand, ValueEnum, ValueHint};
+use cx_plugin::{PolicyEffect, ProviderSource, SecretScope};
+use cx_protocol::DefaultRouteAction;
 
 use crate::runner::InterceptMode;
 
@@ -16,10 +19,10 @@ use crate::runner::InterceptMode;
         never touch your workstation or child process environment.",
     after_help = "Examples:\n  \
         cx login --server https://cx.example.com\n  \
+        cx status\n  \
         cx profile list\n  \
-        cx profile use dev\n  \
+        cx platform list -p dev\n  \
         cx exec gh api user\n  \
-        cx exec -p dev -- curl -s https://api.github.com/user\n  \
         cx doctor"
 )]
 pub struct Cli {
@@ -57,6 +60,86 @@ pub enum ShellArg {
     Fish,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FallbackArg {
+    /// Allow unmatched hosts directly via client passthrough
+    #[value(name = "client-passthrough", alias = "client_passthrough")]
+    ClientPassthrough,
+    /// Deny unmatched hosts unless allowed by an attached platform
+    Deny,
+}
+
+impl From<FallbackArg> for DefaultRouteAction {
+    fn from(v: FallbackArg) -> Self {
+        match v {
+            FallbackArg::ClientPassthrough => DefaultRouteAction::ClientPassthrough,
+            FallbackArg::Deny => DefaultRouteAction::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProviderSourceArg {
+    Builtin,
+    File,
+    Custom,
+}
+
+impl From<ProviderSourceArg> for ProviderSource {
+    fn from(v: ProviderSourceArg) -> Self {
+        match v {
+            ProviderSourceArg::Builtin => ProviderSource::Builtin,
+            ProviderSourceArg::File => ProviderSource::File,
+            ProviderSourceArg::Custom => ProviderSource::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SecretScopeArg {
+    Shared,
+    Personal,
+}
+
+impl From<SecretScopeArg> for SecretScope {
+    fn from(v: SecretScopeArg) -> Self {
+        match v {
+            SecretScopeArg::Shared => SecretScope::Shared,
+            SecretScopeArg::Personal => SecretScope::Personal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PolicyEffectArg {
+    Allow,
+    Deny,
+}
+
+impl From<PolicyEffectArg> for PolicyEffect {
+    fn from(v: PolicyEffectArg) -> Self {
+        match v {
+            PolicyEffectArg::Allow => PolicyEffect::Allow,
+            PolicyEffectArg::Deny => PolicyEffect::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DecisionArg {
+    Allow,
+    Deny,
+}
+
+impl DecisionArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecisionArg::Allow => "allow",
+            DecisionArg::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Sign in to cx-server via browser OIDC or a scoped access token (--token)
@@ -74,7 +157,7 @@ pub enum Commands {
         #[arg(long, value_name = "PAT")]
         token: Option<String>,
         /// Optional CA PEM file for self-signed or private-CA QUIC certificates
-        #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+        #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
         quic_ca: Option<PathBuf>,
         /// Default profile to activate after login
         #[arg(long, value_name = "NAME")]
@@ -83,11 +166,44 @@ pub enum Commands {
     /// Remove local cx credentials from this machine
     Logout,
     /// Show the currently authenticated identity, server, and default profile
-    Whoami,
-    /// List accessible profiles or switch the default profile
+    Whoami {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show control-plane health, account, active profile readiness, and recent audit activity
+    Status {
+        /// Profile name to inspect (defaults to active default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage profiles, access controls, routing policies, and attached platforms
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Browse the provider catalog and manage custom provider TOML manifests
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
+    /// Attach, configure, bind secrets, and simulate policies for profile platforms
+    Platform {
+        #[command(subcommand)]
+        action: PlatformAction,
+    },
+    /// Manage custom L7 HTTP policy rules on a platform (1-based rule indices)
+    Rule {
+        #[command(subcommand)]
+        action: RuleAction,
+    },
+    /// Manage encrypted secret metadata and credentials (never prints secret values)
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
     },
     /// Manage static placeholder virtual keys
     Key {
@@ -98,6 +214,16 @@ pub enum Commands {
     Token {
         #[command(subcommand)]
         action: TokenAction,
+    },
+    /// Query and export control-plane audit logs
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Manage active proxy tunnel sessions
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
     },
     /// Execute a command with transparent secretless credential injection
     #[command(
@@ -119,15 +245,15 @@ pub enum Commands {
         #[arg(long)]
         allow_host_keyring: bool,
         /// Command and arguments to execute inside the cx session
-        #[arg(
-            trailing_var_arg = true,
-            required = true,
-            value_name = "CMD"
-        )]
+        #[arg(trailing_var_arg = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
     /// Check Linux NetNS, /dev/net/tun, AppArmor, QUIC CA, and server connectivity
-    Doctor,
+    Doctor {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate shell completion scripts for bash, zsh, or fish
     #[command(
         after_help = "Examples:\n  \
@@ -142,9 +268,7 @@ pub enum Commands {
     },
     /// Internal git credential helper invoked by git inside `cx exec`
     #[command(hide = true)]
-    GitCredential {
-        op: Option<String>,
-    },
+    GitCredential { op: Option<String> },
     /// Internal single-threaded Rootless NetNS initializer
     #[command(name = "__netns-init", hide = true)]
     NetnsInit {
@@ -169,12 +293,489 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum ProfileAction {
     /// List profiles accessible to your account
-    List,
+    List {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Set the default profile used by `cx exec` and `cx key create`
     #[command(after_help = "Example:\n  cx profile use dev")]
     Use {
         /// Name of the profile to set as default
         name: String,
+    },
+    /// Show detailed configuration and attached platforms for a profile
+    Show {
+        /// Profile name (defaults to default profile)
+        name: Option<String>,
+        /// Export as CreateProfileInput-compatible JSON
+        #[arg(long)]
+        export: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new profile (admin)
+    Create {
+        /// Profile name (optional when provided in --from-json)
+        name: Option<String>,
+        /// Human-readable description
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Comma-separated allowed OIDC groups
+        #[arg(long, value_delimiter = ',', value_name = "G1,G2")]
+        groups: Option<Vec<String>>,
+        /// Comma-separated allowed user emails/IDs
+        #[arg(long, value_delimiter = ',', value_name = "U1,U2")]
+        users: Option<Vec<String>>,
+        /// Default routing action for unmatched hosts
+        #[arg(long, value_enum)]
+        fallback: Option<FallbackArg>,
+        /// Comma-separated denied host patterns
+        #[arg(long = "deny-hosts", value_delimiter = ',', value_name = "H1,H2")]
+        deny_hosts: Option<Vec<String>>,
+        /// Load CreateProfileInput JSON from file path or `-` for stdin
+        #[arg(long = "from-json", value_name = "FILE", value_hint = ValueHint::FilePath)]
+        from_json: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing profile while preserving untouched fields and platforms (admin)
+    Update {
+        /// Profile name (defaults to default profile)
+        name: Option<String>,
+        /// Human-readable description
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Replace allowed OIDC groups (comma-separated)
+        #[arg(long, value_delimiter = ',', value_name = "G1,G2", conflicts_with = "clear_groups")]
+        groups: Option<Vec<String>>,
+        /// Clear all allowed groups
+        #[arg(long = "clear-groups")]
+        clear_groups: bool,
+        /// Replace allowed users (comma-separated)
+        #[arg(long, value_delimiter = ',', value_name = "U1,U2", conflicts_with = "clear_users")]
+        users: Option<Vec<String>>,
+        /// Clear all allowed users
+        #[arg(long = "clear-users")]
+        clear_users: bool,
+        /// Default routing action for unmatched hosts
+        #[arg(long, value_enum)]
+        fallback: Option<FallbackArg>,
+        /// Replace denied host patterns (comma-separated)
+        #[arg(long = "deny-hosts", value_delimiter = ',', value_name = "H1,H2", conflicts_with = "clear_deny_hosts")]
+        deny_hosts: Option<Vec<String>>,
+        /// Append host pattern(s) to deny_hosts
+        #[arg(long = "add-deny-host", value_delimiter = ',', value_name = "HOST")]
+        add_deny_hosts: Vec<String>,
+        /// Remove host pattern(s) from deny_hosts
+        #[arg(long = "remove-deny-host", value_delimiter = ',', value_name = "HOST")]
+        remove_deny_hosts: Vec<String>,
+        /// Clear all denied host patterns
+        #[arg(long = "clear-deny-hosts")]
+        clear_deny_hosts: bool,
+        /// Load profile patch JSON from file path or `-` for stdin
+        #[arg(long = "from-json", value_name = "FILE", value_hint = ValueHint::FilePath)]
+        from_json: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a profile permanently (admin)
+    Delete {
+        /// Profile name to delete
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderAction {
+    /// List providers in the catalog
+    List {
+        /// Filter by provider source
+        #[arg(long, value_enum)]
+        source: Option<ProviderSourceArg>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show provider metadata or export raw custom provider TOML (--toml)
+    Show {
+        /// Provider ID
+        id: String,
+        /// Print raw manifest_toml for a custom provider (admin)
+        #[arg(long, conflicts_with = "json")]
+        toml: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a custom provider TOML manifest without saving (admin)
+    Validate {
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "positional_file")]
+        file: Option<PathBuf>,
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+        positional_file: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new custom provider from a TOML manifest (admin)
+    Create {
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "positional_file")]
+        file: Option<PathBuf>,
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+        positional_file: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing custom provider from a TOML manifest (admin)
+    Update {
+        /// Custom provider ID (inferred from manifest TOML if omitted)
+        #[arg(value_name = "ID")]
+        id_or_file: Option<String>,
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+        positional_file: Option<PathBuf>,
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "positional_file")]
+        file: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a custom provider idempotently from TOML (admin)
+    Apply {
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE", value_hint = ValueHint::FilePath, conflicts_with = "positional_file")]
+        file: Option<PathBuf>,
+        /// Path to provider manifest TOML file, or `-` for stdin
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+        positional_file: Option<PathBuf>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete an unused custom provider (admin)
+    Delete {
+        /// Custom provider ID to delete
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PlatformAction {
+    /// List platforms attached to a profile
+    List {
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed configuration, secret slots, and rules for a platform
+    Show {
+        /// Platform ID
+        platform_id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach a provider as a platform on a profile (admin)
+    Add {
+        /// Provider ID from `cx provider list`
+        provider_id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Custom platform ID (required for generic-http or duplicate multi-instance providers)
+        #[arg(long, value_name = "PLATFORM_ID")]
+        id: Option<String>,
+        /// Provider parameter override (repeatable)
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Policy preset name or `none` (defaults to readonly -> full -> first -> none)
+        #[arg(long, value_name = "PRESET|none")]
+        preset: Option<String>,
+        /// Secret binding scope (defaults to shared)
+        #[arg(long = "secret-scope", value_enum)]
+        secret_scope: Option<SecretScopeArg>,
+        /// Secret binding name (defaults to `{profile}/{id}` for shared or `{id}` for personal)
+        #[arg(long = "secret-name", value_name = "NAME")]
+        secret_name: Option<String>,
+        /// Override Tier 1 inject hosts (comma-separated)
+        #[arg(long = "inject-hosts", value_delimiter = ',', value_name = "H1,H2")]
+        inject_hosts: Option<Vec<String>>,
+        /// Override Tier 2 passthrough hosts (comma-separated)
+        #[arg(long = "passthrough-hosts", value_delimiter = ',', value_name = "H1,H2")]
+        passthrough_hosts: Option<Vec<String>>,
+        /// Override Tier 2 passthrough ports (comma-separated)
+        #[arg(long = "passthrough-ports", value_delimiter = ',', value_name = "P1,P2")]
+        passthrough_ports: Option<Vec<u16>>,
+        /// Allow plaintext HTTP upstream injection
+        #[arg(long = "allow-insecure-http")]
+        allow_insecure_http: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update platform preset, parameters, or routing overrides (admin)
+    Update {
+        /// Platform ID
+        platform_id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Policy preset name or `none`
+        #[arg(long, value_name = "PRESET|none")]
+        preset: Option<String>,
+        /// Set or update parameter (repeatable)
+        #[arg(long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+        /// Remove parameter key (repeatable)
+        #[arg(long = "unset-param", value_name = "KEY")]
+        unset_params: Vec<String>,
+        /// Override Tier 1 inject hosts (comma-separated)
+        #[arg(long = "inject-hosts", value_delimiter = ',', value_name = "H1,H2", conflicts_with = "reset_inject_hosts")]
+        inject_hosts: Option<Vec<String>>,
+        /// Reset inject hosts to provider default
+        #[arg(long = "reset-inject-hosts")]
+        reset_inject_hosts: bool,
+        /// Override Tier 2 passthrough hosts (comma-separated)
+        #[arg(long = "passthrough-hosts", value_delimiter = ',', value_name = "H1,H2", conflicts_with = "reset_passthrough_hosts")]
+        passthrough_hosts: Option<Vec<String>>,
+        /// Reset passthrough hosts to provider default
+        #[arg(long = "reset-passthrough-hosts")]
+        reset_passthrough_hosts: bool,
+        /// Override Tier 2 passthrough ports (comma-separated)
+        #[arg(long = "passthrough-ports", value_delimiter = ',', value_name = "P1,P2", conflicts_with = "reset_passthrough_ports")]
+        passthrough_ports: Option<Vec<u16>>,
+        /// Reset passthrough ports to provider default
+        #[arg(long = "reset-passthrough-ports")]
+        reset_passthrough_ports: bool,
+        /// Allow plaintext HTTP upstream injection (true/false)
+        #[arg(long = "allow-insecure-http", value_name = "BOOL")]
+        allow_insecure_http: Option<bool>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bind a platform secret slot to an encrypted DB secret or server env variable (admin)
+    #[command(name = "bind-secret")]
+    BindSecret {
+        /// Platform ID
+        platform_id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Secret slot name (e.g. token, api_key)
+        #[arg(long, value_name = "SLOT")]
+        slot: String,
+        /// Encrypted DB secret scope
+        #[arg(long, value_enum, conflicts_with = "env", required_unless_present = "env")]
+        scope: Option<SecretScopeArg>,
+        /// Encrypted DB secret name (defaults to `{profile}/{platform}` or `{platform}`)
+        #[arg(long, value_name = "SECRET_NAME", conflicts_with = "env")]
+        name: Option<String>,
+        /// Field key inside the encrypted DB secret (defaults to slot name)
+        #[arg(long, value_name = "FIELD", conflicts_with = "env")]
+        field: Option<String>,
+        /// Server environment variable name
+        #[arg(long, value_name = "ENV_VAR", conflicts_with_all = ["scope", "name", "field"])]
+        env: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detach a platform from a profile (admin)
+    Remove {
+        /// Platform ID to remove
+        platform_id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Simulate L7 HTTP policy evaluation for a request against preset and custom rules
+    Simulate {
+        /// Platform ID (auto-inferred when profile has 1 platform or --host matches inject_hosts)
+        platform_id: Option<String>,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// HTTP method
+        #[arg(long, default_value = "GET", value_name = "METHOD")]
+        method: String,
+        /// Target hostname
+        #[arg(long, value_name = "HOST")]
+        host: String,
+        /// Request path
+        #[arg(long, default_value = "/", value_name = "PATH")]
+        path: String,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RuleAction {
+    /// List custom rules (and optionally preset rules) on a platform
+    List {
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Include preset rules in output
+        #[arg(long = "include-preset")]
+        include_preset: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a custom L7 policy rule (admin)
+    Add {
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Rule effect
+        #[arg(long, value_enum)]
+        effect: PolicyEffectArg,
+        /// HTTP methods (comma-separated, e.g. GET,POST; defaults to *)
+        #[arg(long, value_delimiter = ',', value_name = "M1,M2")]
+        methods: Option<Vec<String>>,
+        /// Target host patterns (comma-separated; defaults to all hosts)
+        #[arg(long, value_delimiter = ',', value_name = "H1,H2")]
+        hosts: Option<Vec<String>>,
+        /// Path globs (comma-separated or repeatable; defaults to /**)
+        #[arg(long, value_name = "P1,P2")]
+        paths: Option<Vec<String>>,
+        /// 1-based position to insert at (defaults to appending at end)
+        #[arg(long, value_name = "1_BASED_INDEX")]
+        at: Option<usize>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing custom rule by 1-based index (admin)
+    Update {
+        /// 1-based rule index
+        index: usize,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Rule effect
+        #[arg(long, value_enum)]
+        effect: Option<PolicyEffectArg>,
+        /// Replace HTTP methods (comma-separated)
+        #[arg(long, value_delimiter = ',', value_name = "M1,M2")]
+        methods: Option<Vec<String>>,
+        /// Replace host patterns (comma-separated)
+        #[arg(long, value_delimiter = ',', value_name = "H1,H2")]
+        hosts: Option<Vec<String>>,
+        /// Replace path globs (comma-separated or repeatable)
+        #[arg(long, value_name = "P1,P2")]
+        paths: Option<Vec<String>>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a custom rule from one 1-based position to another (admin)
+    Move {
+        /// Current 1-based rule index
+        from_index: usize,
+        /// Target 1-based rule index
+        to_index: usize,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a custom rule by 1-based index (admin)
+    Remove {
+        /// 1-based rule index
+        index: usize,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove all custom rules from a platform (admin)
+    Clear {
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Platform ID (auto-inferred when profile has 1 platform)
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretAction {
+    /// List configured encrypted secret metadata (never prints secret values)
+    List {
+        /// Filter by secret scope
+        #[arg(long, value_enum)]
+        scope: Option<SecretScopeArg>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or rotate an encrypted secret without echoing plaintext
+    Set {
+        /// Secret name (e.g. `dev/github` or `github`)
+        name: String,
+        /// Secret scope
+        #[arg(long, value_enum, default_value_t = SecretScopeArg::Personal)]
+        scope: SecretScopeArg,
+        /// Inline field assignment (repeatable)
+        #[arg(long = "field", value_name = "SLOT=VALUE")]
+        fields: Vec<String>,
+        /// Read field value from file (repeatable)
+        #[arg(long = "field-file", value_name = "SLOT=PATH")]
+        field_files: Vec<String>,
+        /// Read secret value from stdin into `--slot`
+        #[arg(long)]
+        stdin: bool,
+        /// Target field slot when reading from `--stdin`
+        #[arg(long, default_value = "token", value_name = "SLOT")]
+        slot: String,
+    },
+    /// Delete an encrypted secret by name and scope
+    Delete {
+        /// Secret name (e.g. `dev/github`)
+        name: String,
+        /// Secret scope
+        #[arg(long, value_enum, default_value_t = SecretScopeArg::Personal)]
+        scope: SecretScopeArg,
     },
 }
 
@@ -196,6 +797,9 @@ pub enum KeyAction {
         /// Optional lifetime in seconds (defaults to server policy)
         #[arg(long, value_name = "SECONDS")]
         ttl_secs: Option<u64>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List your active and expired placeholder virtual keys
     #[command(
@@ -207,6 +811,9 @@ pub enum KeyAction {
         /// Filter virtual keys to a specific profile
         #[arg(short, long, value_name = "NAME")]
         profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Revoke a virtual key immediately by its ID
     #[command(after_help = "Example:\n  cx key revoke <key-id>")]
@@ -234,15 +841,132 @@ pub enum TokenAction {
         /// Optional lifetime in seconds (defaults to server policy)
         #[arg(long, value_name = "SECONDS")]
         ttl_secs: Option<u64>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List your issued scoped personal access tokens (PATs)
-    List,
+    List {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Revoke a scoped personal access token (PAT) by its ID
     #[command(after_help = "Example:\n  cx token revoke <token-id>")]
     Revoke {
         /// Token ID (find IDs with `cx token list`)
         id: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditAction {
+    /// List audit events with filtering and pagination
+    List {
+        /// Profile name (defaults to default profile unless --all-profiles is set)
+        #[arg(short, long, value_name = "NAME", conflicts_with = "all_profiles")]
+        profile: Option<String>,
+        /// Query across all accessible profiles
+        #[arg(long = "all-profiles")]
+        all_profiles: bool,
+        /// Filter by platform ID
+        #[arg(long, value_name = "ID")]
+        platform: Option<String>,
+        /// Filter by policy decision
+        #[arg(long, value_enum)]
+        decision: Option<DecisionArg>,
+        /// Search host, path, user email, or session ID
+        #[arg(long, value_name = "QUERY")]
+        search: Option<String>,
+        /// Fetch events strictly before this event ID
+        #[arg(long, value_name = "ID")]
+        before: Option<i64>,
+        /// Maximum number of events to return (1..=500)
+        #[arg(long, default_value_t = 25, value_name = "N")]
+        limit: usize,
+        /// Output JSON
+        #[arg(long, conflicts_with = "csv")]
+        json: bool,
+        /// Output RFC 4180 CSV
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
+    },
+    /// Show detailed metadata for a single audit event
+    Show {
+        /// Audit event ID
+        event_id: i64,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionAction {
+    /// Revoke an active QUIC proxy session immediately by session ID
+    Revoke {
+        /// Session ID (e.g. `sess_...`)
+        session_id: String,
+    },
+}
+
+pub fn resolve_manifest_file_arg(
+    file: Option<PathBuf>,
+    positional: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    match (file, positional) {
+        (Some(f), None) => Ok(f),
+        (None, Some(p)) => Ok(p),
+        (Some(_), Some(_)) => bail!("cannot specify manifest file both with `-f/--file` and positionally"),
+        (None, None) => bail!(
+            "missing provider manifest file path\n  hint: pass `<FILE>`, `-f <FILE>`, or `-` for stdin"
+        ),
+    }
+}
+
+pub fn resolve_provider_update_args(
+    id_or_file: Option<String>,
+    positional_file: Option<PathBuf>,
+    file: Option<PathBuf>,
+) -> anyhow::Result<(Option<String>, PathBuf)> {
+    match (id_or_file, positional_file, file) {
+        (Some(id), Some(pos), None) => Ok((Some(id), pos)),
+        (Some(id), None, Some(f)) => Ok((Some(id), f)),
+        (None, None, Some(f)) => Ok((None, f)),
+        (Some(only_pos), None, None) => Ok((None, PathBuf::from(only_pos))),
+        (None, None, None) => bail!(
+            "missing provider manifest file path\n  hint: pass `[ID] -f <FILE>`, `[ID] <FILE>`, or `-f <FILE>` (or `-` for stdin)"
+        ),
+        (_, Some(_), Some(_)) => bail!("cannot specify manifest file both with `-f/--file` and positionally"),
+        (None, Some(pos), None) => Ok((None, pos)),
+    }
+}
+
+pub fn split_brace_aware_csv(raw_items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw_items {
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in item.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    let part = item[start..idx].trim();
+                    if !part.is_empty() {
+                        out.push(part.to_string());
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = item[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -448,7 +1172,15 @@ mod tests {
         assert!(matches!(
             cli.command,
             Commands::Token {
-                action: TokenAction::List
+                action: TokenAction::List { json: false }
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["cx", "token", "list", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Token {
+                action: TokenAction::List { json: true }
             }
         ));
 
@@ -463,23 +1195,29 @@ mod tests {
         let cli = Cli::try_parse_from(["cx", "key", "list"]).unwrap();
         match cli.command {
             Commands::Key {
-                action: KeyAction::List { profile },
-            } => assert_eq!(profile, None),
+                action: KeyAction::List { profile, json },
+            } => {
+                assert_eq!(profile, None);
+                assert!(!json);
+            }
             other => panic!("unexpected: {other:?}"),
         }
 
-        let cli = Cli::try_parse_from(["cx", "key", "list", "--profile", "dev"]).unwrap();
+        let cli = Cli::try_parse_from(["cx", "key", "list", "--profile", "dev", "--json"]).unwrap();
         match cli.command {
             Commands::Key {
-                action: KeyAction::List { profile },
-            } => assert_eq!(profile.as_deref(), Some("dev")),
+                action: KeyAction::List { profile, json },
+            } => {
+                assert_eq!(profile.as_deref(), Some("dev"));
+                assert!(json);
+            }
             other => panic!("unexpected: {other:?}"),
         }
 
         let cli = Cli::try_parse_from(["cx", "key", "list", "-p", "prod"]).unwrap();
         match cli.command {
             Commands::Key {
-                action: KeyAction::List { profile },
+                action: KeyAction::List { profile, .. },
             } => assert_eq!(profile.as_deref(), Some("prod")),
             other => panic!("unexpected: {other:?}"),
         }
@@ -510,5 +1248,124 @@ mod tests {
         let (_, _, allow, cmd) = parse_exec_full(&["gh", "auth", "status", "--allow-host-keyring"]).unwrap();
         assert!(!allow);
         assert_eq!(cmd, vec!["gh", "auth", "status", "--allow-host-keyring"]);
+    }
+
+    #[test]
+    fn console_management_subcommands_parse_cleanly() {
+        let cli = Cli::try_parse_from(["cx", "status", "-p", "dev", "--json"]).unwrap();
+        assert!(matches!(cli.command, Commands::Status { profile: Some(_), json: true }));
+
+        let cli = Cli::try_parse_from([
+            "cx", "profile", "create", "dev", "--groups", "eng,ops", "--fallback", "deny",
+            "--deny-hosts", "evil.com,bad.org", "--json",
+        ]).unwrap();
+        match cli.command {
+            Commands::Profile {
+                action: ProfileAction::Create { name, groups, fallback, deny_hosts, json, .. },
+            } => {
+                assert_eq!(name.as_deref(), Some("dev"));
+                assert_eq!(groups.unwrap(), vec!["eng", "ops"]);
+                assert_eq!(fallback, Some(FallbackArg::Deny));
+                assert_eq!(deny_hosts.unwrap(), vec!["evil.com", "bad.org"]);
+                assert!(json);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "cx", "profile", "update", "dev", "--clear-groups", "--add-deny-host", "a.com",
+            "--remove-deny-host", "b.com",
+        ]).unwrap();
+        assert!(matches!(cli.command, Commands::Profile { action: ProfileAction::Update { clear_groups: true, .. } }));
+
+        // Conflicting --groups and --clear-groups rejected
+        assert!(Cli::try_parse_from(["cx", "profile", "update", "dev", "--groups", "eng", "--clear-groups"]).is_err());
+
+        // Provider validate/update positional & -f combinations
+        let cli = Cli::try_parse_from(["cx", "provider", "validate", "-"]).unwrap();
+        match cli.command {
+            Commands::Provider {
+                action: ProviderAction::Validate { file, positional_file, .. },
+            } => assert_eq!(resolve_manifest_file_arg(file, positional_file).unwrap(), PathBuf::from("-")),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        for (args, exp_id, exp_file) in [
+            (&["my-id", "-f", "p.toml"][..], Some("my-id"), "p.toml"),
+            (&["my-id", "p.toml"][..], Some("my-id"), "p.toml"),
+            (&["-f", "p.toml"][..], None, "p.toml"),
+            (&["p.toml"][..], None, "p.toml"),
+            (&["-"][..], None, "-"),
+        ] {
+            let mut full = vec!["cx", "provider", "update"];
+            full.extend_from_slice(args);
+            let cli = Cli::try_parse_from(full).unwrap();
+            match cli.command {
+                Commands::Provider {
+                    action: ProviderAction::Update { id_or_file, positional_file, file, .. },
+                } => {
+                    let (id, path) = resolve_provider_update_args(id_or_file, positional_file, file).unwrap();
+                    assert_eq!(id.as_deref(), exp_id);
+                    assert_eq!(path, PathBuf::from(exp_file));
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+
+        // Platform update --allow-insecure-http true/false
+        let cli = Cli::try_parse_from([
+            "cx", "platform", "update", "github", "-p", "dev", "--allow-insecure-http", "true",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Platform { action: PlatformAction::Update { allow_insecure_http: Some(true), .. } }
+        ));
+
+        // Platform bind-secret conflicts
+        assert!(Cli::try_parse_from([
+            "cx", "platform", "bind-secret", "github", "--slot", "token", "--scope", "shared", "--env", "GH_TOKEN",
+        ]).is_err());
+        assert!(Cli::try_parse_from([
+            "cx", "platform", "bind-secret", "github", "--slot", "token",
+        ]).is_err());
+        assert!(Cli::try_parse_from([
+            "cx", "platform", "bind-secret", "github", "--slot", "token", "--env", "GH_TOKEN",
+        ]).is_ok());
+
+        // Rule add/move
+        let cli = Cli::try_parse_from([
+            "cx", "rule", "add", "--effect", "allow", "--methods", "GET,POST",
+            "--hosts", "api.github.com", "--paths", "/repos/{a,b}/**,/user", "--at", "1",
+        ]).unwrap();
+        match cli.command {
+            Commands::Rule { action: RuleAction::Add { paths, at, .. } } => {
+                assert_eq!(
+                    split_brace_aware_csv(paths.unwrap()),
+                    vec!["/repos/{a,b}/**", "/user"]
+                );
+                assert_eq!(at, Some(1));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Secret set & delete
+        let cli = Cli::try_parse_from([
+            "cx", "secret", "set", "dev/github", "--scope", "shared", "--stdin", "--slot", "token",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Secret { action: SecretAction::Set { scope: SecretScopeArg::Shared, stdin: true, .. } }
+        ));
+
+        // Audit list conflicts
+        assert!(Cli::try_parse_from(["cx", "audit", "list", "-p", "dev", "--all-profiles"]).is_err());
+        assert!(Cli::try_parse_from(["cx", "audit", "list", "--json", "--csv"]).is_err());
+        let cli = Cli::try_parse_from([
+            "cx", "audit", "list", "--all-profiles", "--decision", "deny", "--limit", "100", "--csv",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Audit { action: AuditAction::List { all_profiles: true, decision: Some(DecisionArg::Deny), limit: 100, csv: true, .. } }
+        ));
     }
 }

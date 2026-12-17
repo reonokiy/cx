@@ -1,11 +1,32 @@
 use clap::Parser;
-use cx_cli::cli::{Cli, Commands, KeyAction, ProfileAction, TokenAction};
+use cx_cli::cli::{
+    AuditAction, Cli, Commands, KeyAction, PlatformAction, ProfileAction, ProviderAction,
+    RuleAction, SecretAction, SessionAction, TokenAction, resolve_manifest_file_arg,
+    resolve_provider_update_args, split_brace_aware_csv,
+};
 use cx_cli::commands::{
     cmd_doctor, cmd_exec, cmd_git_credential, cmd_key_create, cmd_key_list, cmd_key_revoke,
     cmd_login, cmd_logout, cmd_profile_list, cmd_profile_use, cmd_token_create, cmd_token_list,
     cmd_token_revoke, cmd_whoami,
 };
 use cx_cli::completions::generate_completions;
+use cx_cli::manage_ops::{
+    AuditListOpts, SecretSetOpts, cmd_audit_list, cmd_audit_show, cmd_secret_delete,
+    cmd_secret_list, cmd_secret_set, cmd_session_revoke, cmd_status,
+};
+use cx_cli::manage_platform::{
+    PlatformAddOpts, PlatformBindSecretOpts, PlatformSimulateOpts, PlatformUpdateOpts,
+    RuleAddOpts, RuleUpdateOpts, SecretBindTarget, cmd_platform_add, cmd_platform_bind_secret,
+    cmd_platform_list, cmd_platform_remove, cmd_platform_show, cmd_platform_simulate,
+    cmd_platform_update, cmd_rule_add, cmd_rule_clear, cmd_rule_list, cmd_rule_move,
+    cmd_rule_remove, cmd_rule_update,
+};
+use cx_cli::manage_profile::{
+    ProfileCreateOpts, ProfileUpdateOpts, cmd_profile_create, cmd_profile_delete,
+    cmd_profile_show, cmd_profile_update, cmd_provider_apply, cmd_provider_create,
+    cmd_provider_delete, cmd_provider_list, cmd_provider_show, cmd_provider_update,
+    cmd_provider_validate,
+};
 use cx_cli::netns::{run_netns_init, run_netns_probe};
 use tracing_subscriber::EnvFilter;
 
@@ -65,99 +86,7 @@ fn main() {
         .build()
         .expect("failed to build tokio runtime");
 
-    let res = rt.block_on(async move {
-        match cli.command {
-            Commands::Login {
-                server,
-                token,
-                quic_ca,
-                default_profile,
-            } => {
-                cmd_login(server, token, quic_ca, default_profile).await?;
-                Ok::<i32, anyhow::Error>(0)
-            }
-            Commands::Logout => {
-                cmd_logout()?;
-                Ok(0)
-            }
-            Commands::Whoami => {
-                cmd_whoami().await?;
-                Ok(0)
-            }
-            Commands::Profile {
-                action: ProfileAction::List,
-            } => {
-                cmd_profile_list().await?;
-                Ok(0)
-            }
-            Commands::Profile {
-                action: ProfileAction::Use { name },
-            } => {
-                cmd_profile_use(name).await?;
-                Ok(0)
-            }
-            Commands::Key {
-                action:
-                    KeyAction::Create {
-                        profile,
-                        platform,
-                        ttl_secs,
-                    },
-            } => {
-                cmd_key_create(profile, platform, ttl_secs).await?;
-                Ok(0)
-            }
-            Commands::Key {
-                action: KeyAction::List { profile },
-            } => {
-                cmd_key_list(profile).await?;
-                Ok(0)
-            }
-            Commands::Key {
-                action: KeyAction::Revoke { id },
-            } => {
-                cmd_key_revoke(id).await?;
-                Ok(0)
-            }
-            Commands::Token {
-                action:
-                    TokenAction::Create {
-                        name,
-                        profiles,
-                        ttl_secs,
-                    },
-            } => {
-                cmd_token_create(name, profiles, ttl_secs).await?;
-                Ok(0)
-            }
-            Commands::Token {
-                action: TokenAction::List,
-            } => {
-                cmd_token_list().await?;
-                Ok(0)
-            }
-            Commands::Token {
-                action: TokenAction::Revoke { id },
-            } => {
-                cmd_token_revoke(id).await?;
-                Ok(0)
-            }
-            Commands::Exec {
-                profile,
-                mode,
-                allow_host_keyring,
-                cmd,
-            } => cmd_exec(profile, mode.into(), allow_host_keyring, cmd).await,
-            Commands::Doctor => {
-                cmd_doctor().await?;
-                Ok(0)
-            }
-            Commands::Completions { .. }
-            | Commands::GitCredential { .. }
-            | Commands::NetnsInit { .. }
-            | Commands::NetnsProbe => unreachable!(),
-        }
-    });
+    let res = rt.block_on(async move { dispatch_command(cli.command).await });
 
     match res {
         Ok(code) => std::process::exit(code),
@@ -165,5 +94,462 @@ fn main() {
             eprintln!("cx error: {e:#}");
             std::process::exit(1);
         }
+    }
+}
+
+async fn dispatch_command(command: Commands) -> anyhow::Result<i32> {
+    match command {
+        Commands::Login {
+            server,
+            token,
+            quic_ca,
+            default_profile,
+        } => {
+            cmd_login(server, token, quic_ca, default_profile).await?;
+            Ok(0)
+        }
+        Commands::Logout => {
+            cmd_logout()?;
+            Ok(0)
+        }
+        Commands::Whoami { json } => {
+            cmd_whoami(json).await?;
+            Ok(0)
+        }
+        Commands::Status { profile, json } => {
+            cmd_status(profile, json).await?;
+            Ok(0)
+        }
+        Commands::Profile { action } => {
+            dispatch_profile(action).await?;
+            Ok(0)
+        }
+        Commands::Provider { action } => {
+            dispatch_provider(action).await?;
+            Ok(0)
+        }
+        Commands::Platform { action } => {
+            dispatch_platform(action).await?;
+            Ok(0)
+        }
+        Commands::Rule { action } => {
+            dispatch_rule(action).await?;
+            Ok(0)
+        }
+        Commands::Secret { action } => {
+            dispatch_secret(action).await?;
+            Ok(0)
+        }
+        Commands::Key { action } => {
+            dispatch_key(action).await?;
+            Ok(0)
+        }
+        Commands::Token { action } => {
+            dispatch_token(action).await?;
+            Ok(0)
+        }
+        Commands::Audit { action } => {
+            dispatch_audit(action).await?;
+            Ok(0)
+        }
+        Commands::Session {
+            action: SessionAction::Revoke { session_id },
+        } => {
+            cmd_session_revoke(session_id).await?;
+            Ok(0)
+        }
+        Commands::Exec {
+            profile,
+            mode,
+            allow_host_keyring,
+            cmd,
+        } => cmd_exec(profile, mode.into(), allow_host_keyring, cmd).await,
+        Commands::Doctor { json } => {
+            cmd_doctor(json).await?;
+            Ok(0)
+        }
+        Commands::Completions { .. }
+        | Commands::GitCredential { .. }
+        | Commands::NetnsInit { .. }
+        | Commands::NetnsProbe => unreachable!(),
+    }
+}
+
+async fn dispatch_profile(action: ProfileAction) -> anyhow::Result<()> {
+    match action {
+        ProfileAction::List { json } => cmd_profile_list(json).await,
+        ProfileAction::Use { name } => cmd_profile_use(name).await,
+        ProfileAction::Show { name, export, json } => cmd_profile_show(name, export, json).await,
+        ProfileAction::Create {
+            name,
+            description,
+            groups,
+            users,
+            fallback,
+            deny_hosts,
+            from_json,
+            json,
+        } => {
+            cmd_profile_create(ProfileCreateOpts {
+                name,
+                description,
+                groups,
+                users,
+                fallback: fallback.map(Into::into),
+                deny_hosts,
+                from_json,
+                json,
+            })
+            .await
+        }
+        ProfileAction::Update {
+            name,
+            description,
+            groups,
+            clear_groups,
+            users,
+            clear_users,
+            fallback,
+            deny_hosts,
+            add_deny_hosts,
+            remove_deny_hosts,
+            clear_deny_hosts,
+            from_json,
+            json,
+        } => {
+            cmd_profile_update(ProfileUpdateOpts {
+                name,
+                description,
+                groups,
+                clear_groups,
+                users,
+                clear_users,
+                fallback: fallback.map(Into::into),
+                deny_hosts,
+                add_deny_hosts,
+                remove_deny_hosts,
+                clear_deny_hosts,
+                from_json,
+                json,
+            })
+            .await
+        }
+        ProfileAction::Delete { name } => cmd_profile_delete(name).await,
+    }
+}
+
+async fn dispatch_provider(action: ProviderAction) -> anyhow::Result<()> {
+    match action {
+        ProviderAction::List { source, json } => {
+            cmd_provider_list(source.map(Into::into), json).await
+        }
+        ProviderAction::Show { id, toml, json } => cmd_provider_show(id, toml, json).await,
+        ProviderAction::Validate {
+            file,
+            positional_file,
+            json,
+        } => {
+            let path = resolve_manifest_file_arg(file, positional_file)?;
+            cmd_provider_validate(path, json).await
+        }
+        ProviderAction::Create {
+            file,
+            positional_file,
+            json,
+        } => {
+            let path = resolve_manifest_file_arg(file, positional_file)?;
+            cmd_provider_create(path, json).await
+        }
+        ProviderAction::Update {
+            id_or_file,
+            positional_file,
+            file,
+            json,
+        } => {
+            let (id, path) = resolve_provider_update_args(id_or_file, positional_file, file)?;
+            cmd_provider_update(id, path, json).await
+        }
+        ProviderAction::Apply {
+            file,
+            positional_file,
+            json,
+        } => {
+            let path = resolve_manifest_file_arg(file, positional_file)?;
+            cmd_provider_apply(path, json).await
+        }
+        ProviderAction::Delete { id } => cmd_provider_delete(id).await,
+    }
+}
+
+async fn dispatch_platform(action: PlatformAction) -> anyhow::Result<()> {
+    match action {
+        PlatformAction::List { profile, json } => cmd_platform_list(profile, json).await,
+        PlatformAction::Show {
+            platform_id,
+            profile,
+            json,
+        } => cmd_platform_show(platform_id, profile, json).await,
+        PlatformAction::Add {
+            provider_id,
+            profile,
+            id,
+            params,
+            preset,
+            secret_scope,
+            secret_name,
+            inject_hosts,
+            passthrough_hosts,
+            passthrough_ports,
+            allow_insecure_http,
+            json,
+        } => {
+            cmd_platform_add(PlatformAddOpts {
+                provider_id,
+                profile,
+                id,
+                params,
+                preset,
+                secret_scope: secret_scope.map(Into::into),
+                secret_name,
+                inject_hosts,
+                passthrough_hosts,
+                passthrough_ports,
+                allow_insecure_http,
+                json,
+            })
+            .await
+        }
+        PlatformAction::Update {
+            platform_id,
+            profile,
+            preset,
+            params,
+            unset_params,
+            inject_hosts,
+            reset_inject_hosts,
+            passthrough_hosts,
+            reset_passthrough_hosts,
+            passthrough_ports,
+            reset_passthrough_ports,
+            allow_insecure_http,
+            json,
+        } => {
+            cmd_platform_update(PlatformUpdateOpts {
+                platform_id,
+                profile,
+                preset,
+                params,
+                unset_params,
+                inject_hosts,
+                reset_inject_hosts,
+                passthrough_hosts,
+                reset_passthrough_hosts,
+                passthrough_ports,
+                reset_passthrough_ports,
+                allow_insecure_http,
+                json,
+            })
+            .await
+        }
+        PlatformAction::BindSecret {
+            platform_id,
+            profile,
+            slot,
+            scope,
+            name,
+            field,
+            env,
+            json,
+        } => {
+            let target = match (scope, env) {
+                (Some(sc), None) => SecretBindTarget::Db {
+                    scope: sc.into(),
+                    name,
+                    field,
+                },
+                (None, Some(var)) => SecretBindTarget::Env { var },
+                _ => unreachable!("clap enforces exactly one of --scope or --env"),
+            };
+            cmd_platform_bind_secret(PlatformBindSecretOpts {
+                platform_id,
+                profile,
+                slot,
+                target,
+                json,
+            })
+            .await
+        }
+        PlatformAction::Remove {
+            platform_id,
+            profile,
+        } => cmd_platform_remove(platform_id, profile).await,
+        PlatformAction::Simulate {
+            platform_id,
+            profile,
+            method,
+            host,
+            path,
+            json,
+        } => {
+            cmd_platform_simulate(PlatformSimulateOpts {
+                platform_id,
+                profile,
+                method,
+                host,
+                path,
+                json,
+            })
+            .await
+        }
+    }
+}
+
+async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
+    match action {
+        RuleAction::List {
+            profile,
+            platform,
+            include_preset,
+            json,
+        } => cmd_rule_list(profile, platform, include_preset, json).await,
+        RuleAction::Add {
+            profile,
+            platform,
+            effect,
+            methods,
+            hosts,
+            paths,
+            at,
+            json,
+        } => {
+            cmd_rule_add(RuleAddOpts {
+                profile,
+                platform,
+                effect: effect.into(),
+                methods,
+                hosts,
+                paths: paths.map(split_brace_aware_csv),
+                at,
+                json,
+            })
+            .await
+        }
+        RuleAction::Update {
+            index,
+            profile,
+            platform,
+            effect,
+            methods,
+            hosts,
+            paths,
+            json,
+        } => {
+            cmd_rule_update(RuleUpdateOpts {
+                index,
+                profile,
+                platform,
+                effect: effect.map(Into::into),
+                methods,
+                hosts,
+                paths: paths.map(split_brace_aware_csv),
+                json,
+            })
+            .await
+        }
+        RuleAction::Move {
+            from_index,
+            to_index,
+            profile,
+            platform,
+            json,
+        } => cmd_rule_move(from_index, to_index, profile, platform, json).await,
+        RuleAction::Remove {
+            index,
+            profile,
+            platform,
+            json,
+        } => cmd_rule_remove(index, profile, platform, json).await,
+        RuleAction::Clear { profile, platform } => cmd_rule_clear(profile, platform).await,
+    }
+}
+
+async fn dispatch_secret(action: SecretAction) -> anyhow::Result<()> {
+    match action {
+        SecretAction::List { scope, json } => cmd_secret_list(scope.map(Into::into), json).await,
+        SecretAction::Set {
+            name,
+            scope,
+            fields,
+            field_files,
+            stdin,
+            slot,
+        } => {
+            cmd_secret_set(SecretSetOpts {
+                name,
+                scope: scope.into(),
+                fields,
+                field_files,
+                stdin,
+                slot,
+            })
+            .await
+        }
+        SecretAction::Delete { name, scope } => cmd_secret_delete(name, scope.into()).await,
+    }
+}
+
+async fn dispatch_key(action: KeyAction) -> anyhow::Result<()> {
+    match action {
+        KeyAction::Create {
+            profile,
+            platform,
+            ttl_secs,
+            json,
+        } => cmd_key_create(profile, platform, ttl_secs, json).await,
+        KeyAction::List { profile, json } => cmd_key_list(profile, json).await,
+        KeyAction::Revoke { id } => cmd_key_revoke(id).await,
+    }
+}
+
+async fn dispatch_token(action: TokenAction) -> anyhow::Result<()> {
+    match action {
+        TokenAction::Create {
+            name,
+            profiles,
+            ttl_secs,
+            json,
+        } => cmd_token_create(name, profiles, ttl_secs, json).await,
+        TokenAction::List { json } => cmd_token_list(json).await,
+        TokenAction::Revoke { id } => cmd_token_revoke(id).await,
+    }
+}
+
+async fn dispatch_audit(action: AuditAction) -> anyhow::Result<()> {
+    match action {
+        AuditAction::List {
+            profile,
+            all_profiles,
+            platform,
+            decision,
+            search,
+            before,
+            limit,
+            json,
+            csv,
+        } => {
+            cmd_audit_list(AuditListOpts {
+                profile,
+                all_profiles,
+                platform,
+                decision: decision.map(|d| d.as_str().to_string()),
+                search,
+                before,
+                limit,
+                json,
+                csv,
+            })
+            .await
+        }
+        AuditAction::Show { event_id, json } => cmd_audit_show(event_id, json).await,
     }
 }

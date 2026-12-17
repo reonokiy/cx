@@ -1,7 +1,11 @@
 pub mod cli;
 pub mod commands;
 pub mod completions;
+pub mod console_api;
 pub mod dns;
+pub mod manage_ops;
+pub mod manage_platform;
+pub mod manage_profile;
 pub mod netns;
 pub mod netstack;
 pub mod proxy_fallback;

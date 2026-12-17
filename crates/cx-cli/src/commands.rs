@@ -13,6 +13,10 @@ use cx_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::console_api::{
+    ApiClient, ConsoleContext, build_http_client, ensure_ok, format_reqwest_cause, print_json,
+    resolve_credentials_from, send_control_request, validate_id_segment, validate_server_url,
+};
 use crate::netns::diagnose_netns;
 use crate::runner::{InterceptMode, execute_command_with_options};
 
@@ -34,7 +38,7 @@ impl ClientCredentials {
         Ok(dir.join("credentials.json"))
     }
 
-    pub fn load() -> anyhow::Result<Self> {
+    pub fn load_saved() -> anyhow::Result<Self> {
         let path = Self::default_path()?;
         let raw = match fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -59,6 +63,19 @@ impl ClientCredentials {
         })
     }
 
+    pub fn load() -> anyhow::Result<Self> {
+        let env_server = std::env::var("CX_SERVER").ok();
+        let env_token = std::env::var("CX_TOKEN").ok();
+        let env_profile = std::env::var("CX_PROFILE").ok();
+        let saved = Self::load_saved();
+        resolve_credentials_from(
+            saved,
+            env_server.as_deref(),
+            env_token.as_deref(),
+            env_profile.as_deref(),
+        )
+    }
+
     pub fn save(&self) -> anyhow::Result<PathBuf> {
         let path = Self::default_path()?;
         if let Some(parent) = path.parent() {
@@ -70,75 +87,6 @@ impl ClientCredentials {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         Ok(path)
     }
-}
-
-fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-fn validate_server_url(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"));
-    match rest {
-        Some(r) if !r.is_empty() && !r.starts_with('/') && !r.contains(char::is_whitespace) => {
-            Ok(trimmed.to_string())
-        }
-        _ => bail!(
-            "invalid server URL `{raw}`: expected an http:// or https:// URL\n  hint: run `cx login --server https://cx.example.com`"
-        ),
-    }
-}
-
-fn validate_id_segment<'a>(id: &'a str, kind: &str, list_cmd: &str) -> anyhow::Result<&'a str> {
-    let trimmed = id.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains(char::is_whitespace)
-    {
-        bail!("invalid {kind} ID `{id}`\n  hint: run `{list_cmd}` to see valid IDs");
-    }
-    Ok(trimmed)
-}
-
-fn format_reqwest_cause(err: &reqwest::Error) -> String {
-    let mut current: Option<&dyn std::error::Error> = Some(err);
-    let mut deepest = err.to_string();
-    while let Some(src) = current {
-        deepest = src.to_string();
-        current = src.source();
-    }
-    deepest
-}
-
-async fn send_control_request(
-    req: reqwest::RequestBuilder,
-    server_url: &str,
-) -> anyhow::Result<reqwest::Response> {
-    req.send().await.map_err(|e| {
-        let cause = format_reqwest_cause(&e);
-        if e.is_timeout() {
-            anyhow::anyhow!(
-                "timed out reaching cx-server at {server_url} ({cause})\n  hint: verify cx-server is running and reachable, check the URL with `cx login --server <url>`, or run `cx doctor`"
-            )
-        } else if e.is_connect() {
-            anyhow::anyhow!(
-                "could not connect to cx-server at {server_url} ({cause})\n  hint: check that cx-server is running and the URL is correct (`cx login --server <url>`), or run `cx doctor`"
-            )
-        } else {
-            anyhow::anyhow!(
-                "request to cx-server at {server_url} failed ({cause})\n  hint: verify connectivity with `cx doctor`"
-            )
-        }
-    })
 }
 
 fn format_groups(groups: &[String]) -> String {
@@ -156,11 +104,12 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn format_unix_ts(secs: i64) -> String {
+fn split_unix_ts(secs: i64) -> (i64, u64, i64, i64, i64) {
     let days = secs.div_euclid(86_400);
     let secs_of_day = secs.rem_euclid(86_400);
     let hour = secs_of_day / 3_600;
     let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
 
     // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
     let z = days + 719_468;
@@ -173,7 +122,21 @@ pub(crate) fn format_unix_ts(secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d as i64, hour * 3600 + minute * 60 + second, second)
+}
+
+pub(crate) fn format_unix_ts(secs: i64) -> String {
+    let (year, m, d, tod, _) = split_unix_ts(secs);
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}Z")
+}
+
+pub(crate) fn format_unix_ts_secs(secs: i64) -> String {
+    let (year, m, d, tod, second) = split_unix_ts(secs);
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}Z")
 }
 
 pub(crate) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
@@ -326,7 +289,7 @@ pub async fn cmd_login(
     quic_ca: Option<PathBuf>,
     default_profile: Option<String>,
 ) -> anyhow::Result<()> {
-    let existing = ClientCredentials::load().ok();
+    let existing = ClientCredentials::load_saved().ok();
     let server_raw = server
         .or_else(|| existing.as_ref().map(|c| c.server_url.clone()))
         .ok_or_else(|| {
@@ -531,57 +494,7 @@ pub fn cmd_logout() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn ensure_ok(
-    resp: reqwest::Response,
-    action: &str,
-    server_url: &str,
-    hint_override: Option<&str>,
-) -> anyhow::Result<reqwest::Response> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    let body = resp.text().await.unwrap_or_default();
-    let detail = body.trim();
-    let detail_suffix = if detail.is_empty() {
-        String::new()
-    } else {
-        format!(": {detail}")
-    };
-    match status.as_u16() {
-        401 => bail!(
-            "{action} failed: authentication expired or invalid (HTTP 401){detail_suffix}\n  hint: sign in again with `cx login` (or `cx login --server {server_url} --token <pat>`)"
-        ),
-        403 => {
-            let hint = hint_override.unwrap_or(
-                "verify your account groups with `cx whoami` and accessible profiles with `cx profile list`",
-            );
-            bail!("{action} failed: access denied (HTTP 403){detail_suffix}\n  hint: {hint}");
-        }
-        404 => {
-            let hint =
-                hint_override.unwrap_or("run `cx profile list` to inspect available resources");
-            bail!("{action} failed: not found (HTTP 404){detail_suffix}\n  hint: {hint}");
-        }
-        400 => {
-            if let Some(hint) = hint_override {
-                bail!("{action} failed (HTTP 400){detail_suffix}\n  hint: {hint}");
-            }
-            bail!("{action} failed (HTTP 400){detail_suffix}");
-        }
-        500..=599 => bail!(
-            "{action} failed: cx-server error (HTTP {status}){detail_suffix}\n  hint: check server health with `cx doctor` or inspect cx-server logs"
-        ),
-        _ => {
-            if let Some(hint) = hint_override {
-                bail!("{action} failed (HTTP {status}){detail_suffix}\n  hint: {hint}");
-            }
-            bail!("{action} failed (HTTP {status}){detail_suffix}");
-        }
-    }
-}
-
-fn suggest_env_var(platform: &str) -> String {
+pub(crate) fn suggest_env_var(platform: &str) -> String {
     let mut out = String::new();
     let mut prev_underscore = true;
     for ch in platform.chars() {
@@ -601,67 +514,86 @@ fn suggest_env_var(platform: &str) -> String {
     }
 }
 
-pub async fn cmd_whoami() -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.get(format!("{}/v1/whoami", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    let user: UserSummary = ensure_ok(resp, "whoami", &creds.server_url, None)
-        .await?
-        .json()
-        .await?;
-    println!("Server:          {}", creds.server_url);
+#[derive(Serialize)]
+struct WhoamiOutput {
+    server_url: String,
+    default_profile: Option<String>,
+    id: String,
+    email: String,
+    display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar_url: Option<String>,
+    groups: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption_ready: Option<bool>,
+}
+
+pub async fn cmd_whoami(json: bool) -> anyhow::Result<()> {
+    let api = ApiClient::from_env()?;
+    let user: UserSummary = api.get_json("/v1/whoami", "whoami", None).await?;
+    let console: Option<ConsoleContext> = match api.request_raw(reqwest::Method::GET, "/v1/console").await {
+        Ok(resp) if resp.status().is_success() => resp.json().await.ok(),
+        _ => None,
+    };
+    let admin = console.as_ref().map(|c| c.admin);
+    let encryption_ready = console.as_ref().map(|c| c.encryption_ready);
+
+    if json {
+        return print_json(&WhoamiOutput {
+            server_url: api.server_url().to_string(),
+            default_profile: api.default_profile().map(str::to_string),
+            id: user.id,
+            email: user.email,
+            display_name: user.display_name,
+            avatar_url: user.avatar_url,
+            groups: user.groups,
+            admin,
+            encryption_ready,
+        });
+    }
+
+    println!("Server:          {}", api.server_url());
     println!("User:            {} ({})", user.email, user.display_name);
     println!("ID:              {}", user.id);
     println!("Groups:          {}", format_groups(&user.groups));
     println!(
         "Default profile: {}",
-        creds.default_profile.as_deref().unwrap_or("(not set)")
+        api.default_profile().unwrap_or("(not set)")
     );
+    if let Some(is_admin) = admin {
+        println!("Admin:           {}", if is_admin { "yes" } else { "no" });
+    }
+    if let Some(enc) = encryption_ready {
+        println!(
+            "Encryption:      {}",
+            if enc { "ready" } else { "not configured" }
+        );
+    }
     Ok(())
 }
 
-pub async fn cmd_profile_list() -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.get(format!("{}/v1/profiles", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    let profiles: Vec<ProfileSummary> = ensure_ok(resp, "list profiles", &creds.server_url, None)
-        .await?
-        .json()
-        .await?;
+pub async fn cmd_profile_list(json: bool) -> anyhow::Result<()> {
+    let api = ApiClient::from_env()?;
+    let profiles: Vec<ProfileSummary> = api.get_json("/v1/profiles", "list profiles", None).await?;
+    if json {
+        return print_json(&profiles);
+    }
     if profiles.is_empty() {
         println!("No profiles available for your account.");
         return Ok(());
     }
     print!(
         "{}",
-        render_profiles_table(&profiles, creds.default_profile.as_deref())
+        render_profiles_table(&profiles, api.default_profile())
     );
     Ok(())
 }
 
 pub async fn cmd_profile_use(name: String) -> anyhow::Result<()> {
-    let mut creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.get(format!("{}/v1/profiles", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    let profiles: Vec<ProfileSummary> = ensure_ok(resp, "list profiles", &creds.server_url, None)
-        .await?
-        .json()
-        .await?;
+    let api = ApiClient::from_env()?;
+    let profiles: Vec<ProfileSummary> = api.get_json("/v1/profiles", "list profiles", None).await?;
     if !profiles.iter().any(|p| p.name == name) {
         let available: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
         if available.is_empty() {
@@ -674,8 +606,14 @@ pub async fn cmd_profile_use(name: String) -> anyhow::Result<()> {
             available.join(", ")
         );
     }
-    creds.default_profile = Some(name.clone());
-    creds.save()?;
+    let mut saved = ClientCredentials::load_saved().map_err(|_| {
+        anyhow::anyhow!(
+            "cannot persist default profile without saved credentials\n  hint: sign in with `cx login --server {} --default-profile {name}` or set CX_PROFILE={name}",
+            api.server_url()
+        )
+    })?;
+    saved.default_profile = Some(name.clone());
+    saved.save()?;
     println!("Default profile set to `{name}`.");
     Ok(())
 }
@@ -684,36 +622,25 @@ pub async fn cmd_key_create(
     profile_opt: Option<String>,
     platform: Option<String>,
     ttl_secs: Option<u64>,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
-    let profile = profile_opt
-        .or(creds.default_profile.clone())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no profile specified and no default profile is configured\n  hint: pass `-p <name>`, set CX_PROFILE, or run `cx profile use <name>`"
-            )
-        })?;
-    let http = build_http_client();
-    let raw_resp = send_control_request(
-        http.post(format!("{}/v1/virtual-keys", creds.server_url))
-            .bearer_auth(&creds.access_token)
-            .json(&CreateVirtualKeyRequest {
+    let api = ApiClient::from_env()?;
+    let profile = api.resolve_profile(profile_opt)?;
+    let resp: CreateVirtualKeyResponse = api
+        .post_json(
+            "/v1/virtual-keys",
+            &CreateVirtualKeyRequest {
                 profile,
                 platform,
                 ttl_secs,
-            }),
-        &creds.server_url,
-    )
-    .await?;
-    let resp: CreateVirtualKeyResponse = ensure_ok(
-        raw_resp,
-        "create virtual key",
-        &creds.server_url,
-        Some("run `cx profile list` to check available profiles and platform IDs"),
-    )
-    .await?
-    .json()
-    .await?;
+            },
+            "create virtual key",
+            Some("run `cx profile list` to check available profiles and platform IDs"),
+        )
+        .await?;
+    if json {
+        return print_json(&resp);
+    }
     let env_var = suggest_env_var(&resp.platform);
     println!(
         "Virtual key created (id: {}, profile: {}, platform: {}):",
@@ -728,25 +655,23 @@ pub async fn cmd_key_create(
     Ok(())
 }
 
-pub async fn cmd_key_list(profile: Option<String>) -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let mut req = http
-        .get(format!("{}/v1/virtual-keys", creds.server_url))
-        .bearer_auth(&creds.access_token);
-    if let Some(ref prof) = profile {
-        req = req.query(&[("profile", prof.as_str())]);
+pub async fn cmd_key_list(profile: Option<String>, json: bool) -> anyhow::Result<()> {
+    let api = ApiClient::from_env()?;
+    let query: Vec<(&str, &str)> = profile
+        .as_deref()
+        .map(|p| vec![("profile", p)])
+        .unwrap_or_default();
+    let keys: Vec<VirtualKeySummary> = api
+        .get_json_query(
+            "/v1/virtual-keys",
+            &query,
+            "list virtual keys",
+            Some("run `cx profile list` to check accessible profiles"),
+        )
+        .await?;
+    if json {
+        return print_json(&keys);
     }
-    let resp = send_control_request(req, &creds.server_url).await?;
-    let keys: Vec<VirtualKeySummary> = ensure_ok(
-        resp,
-        "list virtual keys",
-        &creds.server_url,
-        Some("run `cx profile list` to check accessible profiles"),
-    )
-    .await?
-    .json()
-    .await?;
     if keys.is_empty() {
         if let Some(prof) = profile {
             println!(
@@ -763,18 +688,10 @@ pub async fn cmd_key_list(profile: Option<String>) -> anyhow::Result<()> {
 
 pub async fn cmd_key_revoke(id: String) -> anyhow::Result<()> {
     let id = validate_id_segment(&id, "virtual key", "cx key list")?;
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.delete(format!("{}/v1/virtual-keys/{id}", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    ensure_ok(
-        resp,
+    let api = ApiClient::from_env()?;
+    api.delete(
+        &format!("/v1/virtual-keys/{id}"),
         &format!("revoke virtual key `{id}`"),
-        &creds.server_url,
         Some("run `cx key list` to view active virtual keys and their IDs"),
     )
     .await?;
@@ -786,38 +703,33 @@ pub async fn cmd_token_create(
     name: String,
     mut profiles: Vec<String>,
     ttl_secs: Option<u64>,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
+    let api = ApiClient::from_env()?;
     if profiles.is_empty() {
-        if let Some(def) = creds.default_profile.clone() {
-            profiles.push(def);
+        if let Some(def) = api.default_profile() {
+            profiles.push(def.to_string());
         } else {
             bail!(
                 "no profiles specified and no default profile is configured\n  hint: pass `--profiles <p1,p2>` or set a default profile with `cx profile use <name>`"
             );
         }
     }
-    let http = build_http_client();
-    let raw_resp = send_control_request(
-        http.post(format!("{}/v1/tokens", creds.server_url))
-            .bearer_auth(&creds.access_token)
-            .json(&CreateScopedTokenRequest {
+    let resp: CreateScopedTokenResponse = api
+        .post_json(
+            "/v1/tokens",
+            &CreateScopedTokenRequest {
                 name,
                 profiles: profiles.clone(),
                 ttl_secs,
-            }),
-        &creds.server_url,
-    )
-    .await?;
-    let resp: CreateScopedTokenResponse = ensure_ok(
-        raw_resp,
-        "create scoped token",
-        &creds.server_url,
-        Some("run `cx profile list` to verify accessible profile names"),
-    )
-    .await?
-    .json()
-    .await?;
+            },
+            "create scoped token",
+            Some("run `cx profile list` to verify accessible profile names"),
+        )
+        .await?;
+    if json {
+        return print_json(&resp);
+    }
     println!(
         "Scoped access token created (id: {}, expires: {}):",
         resp.id,
@@ -827,30 +739,21 @@ pub async fn cmd_token_create(
     if let Some(first_profile) = profiles.first() {
         println!(
             "  cx login --server \"{}\" --token \"{}\" --default-profile \"{}\"",
-            creds.server_url, resp.token, first_profile
+            api.server_url(),
+            resp.token,
+            first_profile
         );
     }
     Ok(())
 }
 
-pub async fn cmd_token_list() -> anyhow::Result<()> {
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.get(format!("{}/v1/tokens", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    let tokens: Vec<ScopedTokenSummary> = ensure_ok(
-        resp,
-        "list scoped tokens",
-        &creds.server_url,
-        None,
-    )
-    .await?
-    .json()
-    .await?;
+pub async fn cmd_token_list(json: bool) -> anyhow::Result<()> {
+    let api = ApiClient::from_env()?;
+    let tokens: Vec<ScopedTokenSummary> =
+        api.get_json("/v1/tokens", "list scoped tokens", None).await?;
+    if json {
+        return print_json(&tokens);
+    }
     if tokens.is_empty() {
         println!("No scoped access tokens found. Create one with `cx token create --name <name>`.");
         return Ok(());
@@ -861,18 +764,10 @@ pub async fn cmd_token_list() -> anyhow::Result<()> {
 
 pub async fn cmd_token_revoke(id: String) -> anyhow::Result<()> {
     let id = validate_id_segment(&id, "token", "cx token list")?;
-    let creds = ClientCredentials::load()?;
-    let http = build_http_client();
-    let resp = send_control_request(
-        http.delete(format!("{}/v1/tokens/{id}", creds.server_url))
-            .bearer_auth(&creds.access_token),
-        &creds.server_url,
-    )
-    .await?;
-    ensure_ok(
-        resp,
+    let api = ApiClient::from_env()?;
+    api.delete(
+        &format!("/v1/tokens/{id}"),
         &format!("revoke scoped token `{id}`"),
-        &creds.server_url,
         Some("run `cx token list` to view your tokens and their IDs"),
     )
     .await?;
@@ -1013,9 +908,95 @@ pub fn cmd_git_credential(op: Option<&str>) {
     }
 }
 
-pub async fn cmd_doctor() -> anyhow::Result<()> {
-    println!("=== cx doctor (Linux) ===");
+#[derive(Serialize)]
+struct DoctorNetnsReport {
+    tun_accessible: bool,
+    unshare_works: bool,
+    apparmor_restrict_userns: bool,
+    details: String,
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    netns: DoctorNetnsReport,
+    logged_in: bool,
+    server_url: Option<String>,
+    default_profile: Option<String>,
+    quic_ca_path: Option<String>,
+    quic_ca_ok: Option<bool>,
+    control_plane_ok: Option<bool>,
+    control_plane_latency_ms: Option<u64>,
+    control_plane_error: Option<String>,
+    auth_ok: Option<bool>,
+    user_email: Option<String>,
+    auth_error: Option<String>,
+}
+
+pub async fn cmd_doctor(json: bool) -> anyhow::Result<()> {
     let diag = diagnose_netns();
+
+    if json {
+        let mut report = DoctorReport {
+            netns: DoctorNetnsReport {
+                tun_accessible: diag.tun_accessible,
+                unshare_works: diag.unshare_works,
+                apparmor_restrict_userns: diag.apparmor_restrict_userns,
+                details: diag.details.clone(),
+            },
+            logged_in: false,
+            server_url: None,
+            default_profile: None,
+            quic_ca_path: None,
+            quic_ca_ok: None,
+            control_plane_ok: None,
+            control_plane_latency_ms: None,
+            control_plane_error: None,
+            auth_ok: None,
+            user_email: None,
+            auth_error: None,
+        };
+        if let Ok(creds) = ClientCredentials::load() {
+            report.logged_in = true;
+            report.server_url = Some(creds.server_url.clone());
+            report.default_profile = creds.default_profile.clone();
+            if let Some(ref ca_path) = creds.quic_ca_path {
+                report.quic_ca_path = Some(ca_path.display().to_string());
+                report.quic_ca_ok = Some(fs::metadata(ca_path).is_ok());
+            }
+            let api = ApiClient::new(creds.clone());
+            let (cp_ok, cp_ms, cp_err) = api.check_healthz().await;
+            report.control_plane_ok = Some(cp_ok);
+            report.control_plane_latency_ms = (cp_ms > 0).then_some(cp_ms);
+            report.control_plane_error = cp_err;
+
+            let http = build_http_client();
+            match http
+                .get(format!("{}/v1/whoami", creds.server_url))
+                .bearer_auth(&creds.access_token)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    report.auth_ok = Some(true);
+                    if let Ok(u) = r.json::<UserSummary>().await {
+                        report.user_email = Some(u.email);
+                    }
+                }
+                Ok(r) => {
+                    report.auth_ok = Some(false);
+                    report.auth_error = Some(format!("HTTP {}", r.status()));
+                }
+                Err(e) => {
+                    report.auth_ok = Some(false);
+                    report.auth_error = Some(format_reqwest_cause(&e));
+                }
+            }
+        }
+        return print_json(&report);
+    }
+
+    println!("=== cx doctor (Linux) ===");
     println!(
         "  /dev/net/tun readable/writable: {}",
         if diag.tun_accessible { "OK" } else { "FAILED" }
@@ -1147,7 +1128,15 @@ mod tests {
                 .unwrap(),
             "550e8400-e29b-41d4-a716-446655440000"
         );
+        assert_eq!(
+            validate_id_segment("my.profile", "profile", "cx profile list").unwrap(),
+            "my.profile"
+        );
         assert!(validate_id_segment("", "token", "cx token list").is_err());
+        assert!(validate_id_segment(".", "profile", "cx profile list").is_err());
+        assert!(validate_id_segment("..", "profile", "cx profile list").is_err());
+        assert!(validate_id_segment(" . ", "token", "cx token list").is_err());
+        assert!(validate_id_segment(" .. ", "token", "cx token list").is_err());
         assert!(validate_id_segment("../other", "token", "cx token list").is_err());
         assert!(validate_id_segment("a?b=c", "key", "cx key list").is_err());
     }

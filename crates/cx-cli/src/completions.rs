@@ -240,12 +240,31 @@ fn generate_bash(root: &Command) -> String {
 
             for leaf in sub_subs {
                 let leaf_words = bash_leaf_words(leaf);
+                let has_file_pos = visible_positionals(leaf).iter().any(|p| {
+                    matches!(p.get_value_hint(), ValueHint::FilePath | ValueHint::AnyPath)
+                });
                 writeln!(out, "        {}:{})", sub.get_name(), leaf.get_name()).unwrap();
-                writeln!(
-                    out,
-                    "            COMPREPLY=( $(compgen -W \"{leaf_words}\" -- \"$cur\") )"
-                )
-                .unwrap();
+                if has_file_pos {
+                    writeln!(out, "            if [[ \"$cur\" == -* || -z \"$cur\" ]]; then").unwrap();
+                    writeln!(
+                        out,
+                        "                COMPREPLY=( $(compgen -W \"{leaf_words}\" -- \"$cur\") $(compgen -f -- \"$cur\") )"
+                    )
+                    .unwrap();
+                    writeln!(out, "            else").unwrap();
+                    writeln!(
+                        out,
+                        "                COMPREPLY=( $(compgen -f -- \"$cur\") )"
+                    )
+                    .unwrap();
+                    writeln!(out, "            fi").unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "            COMPREPLY=( $(compgen -W \"{leaf_words}\" -- \"$cur\") )"
+                    )
+                    .unwrap();
+                }
                 writeln!(out, "            ;;").unwrap();
             }
         } else {
@@ -545,6 +564,13 @@ fn emit_zsh_leaf_arguments(out: &mut String, cmd: &Command, indent: &str) {
             let pvs = possible_value_names(pos);
             if !pvs.is_empty() {
                 specs.push(format!("'{}:{label}:({})'", idx + 1, pvs.join(" ")));
+            } else if matches!(
+                pos.get_value_hint(),
+                ValueHint::FilePath | ValueHint::AnyPath
+            ) {
+                specs.push(format!("'{}:{label}:_files'", idx + 1));
+            } else if matches!(pos.get_value_hint(), ValueHint::DirPath) {
+                specs.push(format!("'{}:{label}:_files -/'", idx + 1));
             } else {
                 specs.push(format!("'{}:{label}: '", idx + 1));
             }
@@ -688,6 +714,12 @@ fn emit_fish_option(out: &mut String, bin: &str, cond: &str, opt: &Arg) {
 
 fn emit_fish_positionals(out: &mut String, bin: &str, cond: &str, cmd: &Command) {
     for pos in visible_positionals(cmd) {
+        if matches!(
+            pos.get_value_hint(),
+            ValueHint::FilePath | ValueHint::AnyPath | ValueHint::DirPath
+        ) {
+            writeln!(out, "complete -c {bin} -n \"{cond}\" -F").unwrap();
+        }
         let pvs = pos
             .get_possible_values()
             .into_iter()
@@ -729,15 +761,34 @@ mod tests {
                 "login",
                 "logout",
                 "whoami",
+                "status",
                 "profile",
+                "provider",
+                "platform",
+                "rule",
+                "secret",
                 "key",
                 "token",
+                "audit",
+                "session",
                 "exec",
                 "doctor",
                 "completions",
                 "list",
+                "show",
                 "use",
                 "create",
+                "update",
+                "delete",
+                "validate",
+                "apply",
+                "add",
+                "bind-secret",
+                "remove",
+                "simulate",
+                "move",
+                "clear",
+                "set",
                 "revoke",
                 "bash",
                 "zsh",
@@ -745,6 +796,7 @@ mod tests {
                 "netns",
                 "proxy",
                 "auto",
+                "client-passthrough",
             ] {
                 assert!(
                     script.contains(expected),
@@ -752,8 +804,36 @@ mod tests {
                 );
             }
             let flag_tokens: &[&str] = match shell {
-                ShellArg::Fish => &["-l server", "-l quic-ca", "-l profile", "-l mode"],
-                ShellArg::Bash | ShellArg::Zsh => &["--server", "--quic-ca", "--profile", "--mode"],
+                ShellArg::Fish => &[
+                    "-l server",
+                    "-l quic-ca",
+                    "-l profile",
+                    "-l mode",
+                    "-l json",
+                    "-l csv",
+                    "-l from-json",
+                    "-l file",
+                    "-l toml",
+                    "-l preset",
+                    "-l fallback",
+                    "-l scope",
+                    "-l stdin",
+                ],
+                ShellArg::Bash | ShellArg::Zsh => &[
+                    "--server",
+                    "--quic-ca",
+                    "--profile",
+                    "--mode",
+                    "--json",
+                    "--csv",
+                    "--from-json",
+                    "--file",
+                    "--toml",
+                    "--preset",
+                    "--fallback",
+                    "--scope",
+                    "--stdin",
+                ],
             };
             for expected in flag_tokens {
                 assert!(
@@ -767,6 +847,15 @@ mod tests {
                     "{shell:?} completion leaked hidden command `{hidden}`"
                 );
             }
+            let file_hint_token = match shell {
+                ShellArg::Bash => "compgen -f",
+                ShellArg::Zsh => "_files",
+                ShellArg::Fish => " -F",
+            };
+            assert!(
+                script.contains(file_hint_token),
+                "{shell:?} completion missing file-path hint `{file_hint_token}`"
+            );
         }
     }
 
@@ -811,7 +900,23 @@ mod tests {
             COMP_WORDS=(cx completions z)\n\
             COMP_CWORD=2\n\
             _cx_completions\n\
-            printf 'SHELL=%s\\n' \"${{COMPREPLY[*]}}\"\n"
+            printf 'SHELL=%s\\n' \"${{COMPREPLY[*]}}\"\n\
+            COMP_WORDS=(cx platform sim)\n\
+            COMP_CWORD=2\n\
+            _cx_completions\n\
+            printf 'PLAT=%s\\n' \"${{COMPREPLY[*]}}\"\n\
+            COMP_WORDS=(cx rule m)\n\
+            COMP_CWORD=2\n\
+            _cx_completions\n\
+            printf 'RULE=%s\\n' \"${{COMPREPLY[*]}}\"\n\
+            COMP_WORDS=(cx profile update --fallback c)\n\
+            COMP_CWORD=4\n\
+            _cx_completions\n\
+            printf 'FB=%s\\n' \"${{COMPREPLY[*]}}\"\n\
+            COMP_WORDS=(cx provider validate -f Cargo.to)\n\
+            COMP_CWORD=4\n\
+            _cx_completions\n\
+            printf 'FILE=%s\\n' \"${{COMPREPLY[*]}}\"\n"
         );
         let output = std::process::Command::new("bash")
             .arg("-c")
@@ -824,8 +929,12 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains("TOP=profile\n"), "got: {stdout}");
+        assert!(stdout.contains("TOP=profile provider\n"), "got: {stdout}");
         assert!(stdout.contains("MODE=netns\n"), "got: {stdout}");
         assert!(stdout.contains("SHELL=zsh\n"), "got: {stdout}");
+        assert!(stdout.contains("PLAT=simulate\n"), "got: {stdout}");
+        assert!(stdout.contains("RULE=move\n"), "got: {stdout}");
+        assert!(stdout.contains("FB=client-passthrough\n"), "got: {stdout}");
+        assert!(stdout.contains("FILE=Cargo.toml\n"), "got: {stdout}");
     }
 }

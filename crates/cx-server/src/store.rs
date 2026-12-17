@@ -10,7 +10,7 @@ use cx_plugin::{
 };
 use cx_protocol::{DefaultRouteAction, ScopedTokenSummary, VirtualKeySummary};
 use secrecy::SecretString;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
@@ -93,7 +93,7 @@ pub struct StoredCustomProvider {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMeta {
     pub name: String,
     pub scope: SecretScope,
@@ -242,6 +242,13 @@ pub trait ServerStore: Send + Sync {
     /// List configured secret metadata (never decrypts or returns plaintext):
     /// all `shared` secrets plus `personal` secrets owned by `owner_user_id`.
     async fn list_secret_metadata(&self, owner_user_id: &str) -> Result<Vec<SecretMeta>, StoreError>;
+
+    async fn delete_encrypted_secret(
+        &self,
+        name: &str,
+        scope: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<bool, StoreError>;
 
     async fn revoke_session(&self, session_id: &str) -> Result<(), StoreError>;
     async fn is_session_revoked(&self, session_id: &str) -> Result<bool, StoreError>;
@@ -963,6 +970,35 @@ impl ServerStore for PostgresStore {
                 }
             })
             .collect())
+    }
+
+    async fn delete_encrypted_secret(
+        &self,
+        name: &str,
+        scope: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let res = match (scope, owner_user_id) {
+            ("shared", None) => {
+                sqlx::query(
+                    "DELETE FROM secrets WHERE name = $1 AND scope = 'shared' AND owner_user_id = ''",
+                )
+                .bind(name)
+                .execute(&self.pool)
+                .await?
+            }
+            ("personal", Some(uid)) if !uid.is_empty() => {
+                sqlx::query(
+                    "DELETE FROM secrets WHERE name = $1 AND scope = 'personal' AND owner_user_id = $2",
+                )
+                .bind(name)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?
+            }
+            _ => return Ok(false),
+        };
+        Ok(res.rows_affected() > 0)
     }
 
     async fn revoke_session(&self, session_id: &str) -> Result<(), StoreError> {
@@ -1896,6 +1932,22 @@ impl ServerStore for MemoryStore {
         Ok(out)
     }
 
+    async fn delete_encrypted_secret(
+        &self,
+        name: &str,
+        scope: &str,
+        owner_user_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let key = match (scope, owner_user_id) {
+            ("shared", None) => (name.to_string(), "shared".to_string(), String::new()),
+            ("personal", Some(uid)) if !uid.is_empty() => {
+                (name.to_string(), "personal".to_string(), uid.to_string())
+            }
+            _ => return Ok(false),
+        };
+        Ok(self.inner.lock().unwrap().secrets.remove(&key).is_some())
+    }
+
     async fn revoke_session(&self, session_id: &str) -> Result<(), StoreError> {
         self.inner
             .lock()
@@ -2101,5 +2153,64 @@ impl ServerStore for MemoryStore {
             .custom_providers
             .remove(id)
             .is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use base64::Engine;
+    use cx_crypto::EnvelopeCipher;
+    use cx_plugin::SecretScope;
+
+    use super::{MemoryStore, ServerStore};
+
+    #[tokio::test]
+    async fn memory_store_secret_delete_respects_scope_and_owner() {
+        let cipher = EnvelopeCipher::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .unwrap();
+        let store = MemoryStore::new(Some(cipher));
+
+        let fields = BTreeMap::from([("token".to_string(), "ghp_secret_value".to_string())]);
+        store
+            .upsert_encrypted_secret("dev/github", "personal", Some("alice"), &fields)
+            .await
+            .unwrap();
+        store
+            .upsert_encrypted_secret("dev/github", "personal", Some("bob"), &fields)
+            .await
+            .unwrap();
+        store
+            .upsert_encrypted_secret("dev/github", "shared", None, &fields)
+            .await
+            .unwrap();
+
+        // Wrong owner/scope combinations never delete matching names
+        assert!(!store.delete_encrypted_secret("dev/github", "personal", None).await.unwrap());
+        assert!(!store.delete_encrypted_secret("dev/github", "personal", Some("")).await.unwrap());
+        assert!(!store.delete_encrypted_secret("dev/github", "shared", Some("alice")).await.unwrap());
+        assert!(!store.delete_encrypted_secret("missing", "personal", Some("alice")).await.unwrap());
+        assert!(!store.delete_encrypted_secret("dev/github", "invalid", None).await.unwrap());
+
+        // Delete alice's personal secret only
+        assert!(store.delete_encrypted_secret("dev/github", "personal", Some("alice")).await.unwrap());
+        assert!(!store.delete_encrypted_secret("dev/github", "personal", Some("alice")).await.unwrap());
+        assert!(store.get_encrypted_secret("dev/github", "personal", Some("alice")).await.unwrap().is_none());
+        assert!(store.get_encrypted_secret("dev/github", "personal", Some("bob")).await.unwrap().is_some());
+        assert!(store.get_encrypted_secret("dev/github", "shared", None).await.unwrap().is_some());
+
+        // Delete shared secret only
+        assert!(store.delete_encrypted_secret("dev/github", "shared", None).await.unwrap());
+        assert!(!store.delete_encrypted_secret("dev/github", "shared", None).await.unwrap());
+        assert!(store.get_encrypted_secret("dev/github", "shared", None).await.unwrap().is_none());
+        assert!(store.get_encrypted_secret("dev/github", "personal", Some("bob")).await.unwrap().is_some());
+
+        let bob_meta = store.list_secret_metadata("bob").await.unwrap();
+        assert_eq!(bob_meta.len(), 1);
+        assert_eq!(bob_meta[0].name, "dev/github");
+        assert_eq!(bob_meta[0].scope, SecretScope::Personal);
     }
 }

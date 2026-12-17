@@ -68,6 +68,130 @@ npm --prefix web run build
 
 服务默认从当前目录下的 `web/dist` 读取资源，也可通过 `CX_WEB_DIR` 指定。开发时可运行 `npm --prefix web run dev`，Vite 会把 API 请求转发到 `http://127.0.0.1:8080`，也可通过 `CX_API_ORIGIN` 修改目标。
 
+## CLI 管理与查询 (CLI Console Management & Query)
+
+Web 控制台中的全部配置与查询能力均可通过 `cx` CLI 直接完成（控制面查询/只读与个人命令支持常规登录态；`Profile`、`Provider`、平台配置、自定义规则与 `shared` 作用域凭据管理需使用**未限定作用域的管理员令牌**，`personal` 凭据需使用未限定作用域的用户令牌）。
+
+> **无状态自动化 / CI（Stateless Automation）**：直接设置 `CX_SERVER` 与 `CX_TOKEN` 环境变量即可在不执行 `cx login`（无本地 `~/.config/cx/credentials.json`）的情况下执行所有 CLI 管理、查询与 `cx exec` 命令；可选设置 `CX_PROFILE` 指定默认 Profile。
+
+```bash
+export CX_SERVER="https://cx.example.com"
+export CX_TOKEN="cx_at_..."           # 未限定作用域令牌（管理与凭据写入）；`cx exec`/只读查询亦可用 `cx_pat_...`
+export CX_PROFILE="dev"                # 可选：替代 -p <profile> 与本地默认 Profile
+```
+
+### 1. 环境与只读查询（Identity, Status & Diagnostics）
+
+- `cx whoami [--json]`：查看当前认证身份、所属组别、`CX_SERVER`、默认 Profile，以及控制面可达时的 `admin` 与 `encryption_ready` 状态。
+- `cx status [-p|--profile <name>] [--json]`：聚合检查 `/healthz` 健康与延迟、OIDC 开关、账号权限、加密主密钥就绪状态、当前 Profile 各平台凭据就绪度，以及近期审计摘要（总请求数、`allow`/`deny` 统计、平均延迟与 Top Hosts）。
+- `cx doctor [--json]`：检查本机 Linux Rootless NetNS（`/dev/net/tun`、`unshare`、AppArmor）、Keyring/D-Bus 隔离、QUIC CA 与控制面连通性，支持 `--json` 输出。
+
+```bash
+cx whoami --json
+cx status -p dev
+cx doctor --json
+```
+
+### 2. Profile 管理与配置（Profiles）
+
+- `cx profile list [--json]`：列出当前账号可访问的 Profile。
+- `cx profile use <name>`：切换本地默认 Profile。
+- `cx profile show [name] [--export] [--json]`：查看 Profile 详情（访问控制、兜底策略、`deny_hosts`、已挂载平台与凭据状态）；`--export` 导出与 `CreateProfileInput` 兼容的 JSON。
+- `cx profile create [name] [--description <text>] [--groups <g1,g2>] [--users <u1,u2>] [--fallback client-passthrough|deny] [--deny-hosts <h1,h2>] [--from-json <file|->] [--json]`：创建 Profile，支持通过 `--from-json` 从文件或标准输入 `-` 导入完整配置。
+- `cx profile update [name] [--description <text>] [--groups <g1,g2> | --clear-groups] [--users <u1,u2> | --clear-users] [--fallback client-passthrough|deny] [--deny-hosts <h1,h2> | --add-deny-host <host> | --remove-deny-host <host> | --clear-deny-hosts] [--from-json <file|->] [--json]`：增量修改访问控制或出网策略，自动携带当前 `revision` 并发校验并保留未修改字段及已挂载平台。
+- `cx profile delete <name>`：永久删除指定 Profile。
+
+```bash
+# 导出已有 Profile 并在修订后导入新环境
+cx profile show dev --export > dev-profile.json
+cx profile create staging --from-json dev-profile.json --fallback deny
+
+# 更新访问控制与拒绝域名（保留已挂载平台）
+cx profile update staging --groups cx-admins,eng --add-deny-host internal.corp --json
+```
+
+### 3. Provider 目录与自定义模板（Providers & Custom TOML）
+
+- `cx provider list [--source builtin|file|custom] [--json]`：列出 Provider 目录，可按来源（`builtin`、`file`、`custom`）过滤。
+- `cx provider show <id> [--toml] [--json]`：查看 Provider 参数、凭据槽位、默认注入/透传域名与预设策略；对自定义 Provider 传入 `--toml` 可导出原始 `manifest_toml`。
+- `cx provider validate [-f|--file] <file.toml|-> [--json]`：在不落库的情况下校验自定义 Provider TOML 模板。
+- `cx provider create [-f|--file] <file.toml|-> [--json]`：创建自定义 Provider（支持 `-f <file.toml>`、位置参数或 `-f -` 从 stdin 读取）。
+- `cx provider update [id] [-f|--file] <file.toml|-> [--json]`：更新自定义 Provider（省略 `[id]` 时自动从 TOML manifest 的 `id` 字段推断）。
+- `cx provider apply [-f|--file] <file.toml|-> [--json]`：幂等应用自定义 Provider（不存在则创建，已存在则更新）。
+- `cx provider delete <id>`：删除未绑定到任何 Profile 的自定义 Provider。
+
+```bash
+cx provider list --source custom
+cx provider show my-api --toml > my-api.toml
+cat my-api.toml | cx provider validate -f -
+cx provider apply -f my-api.toml
+```
+
+### 4. 平台挂载、参数、路由覆盖、凭据绑定与策略模拟（Platforms）
+
+- `cx platform list [-p|--profile <name>] [--json]`：查看 Profile 已挂载的平台摘要。
+- `cx platform show <platform_id> [-p|--profile <name>] [--json]`：查看平台参数、注入/透传域名、凭据槽位绑定状态及预设/自定义规则。
+- `cx platform add <provider_id> [-p|--profile <name>] [--id <platform_id>] [--param <key=value>...] [--preset <preset|none>] [--secret-scope shared|personal] [--secret-name <name>] [--inject-hosts <h1,h2>] [--passthrough-hosts <h1,h2>] [--passthrough-ports <p1,p2>] [--allow-insecure-http] [--json]`：挂载平台到 Profile（`generic-http` 或多实例 Provider 需通过 `--id` 区分实例；`--preset` 默认按 `readonly -> full -> 首个可用预设 -> none` 自动选择，并自动将 `secret_fields` 绑定到 `{profile}/{id}` 或 `{id}`）。
+- `cx platform update <platform_id> [-p|--profile <name>] [--preset <preset|none>] [--param <key=value>...] [--unset-param <key>...] [--inject-hosts <h1,h2> | --reset-inject-hosts] [--passthrough-hosts <h1,h2> | --reset-passthrough-hosts] [--passthrough-ports <p1,p2> | --reset-passthrough-ports] [--allow-insecure-http <true|false>] [--json]`：调整预设、参数与域名/端口覆盖或重置为 Provider 默认值。
+- `cx platform bind-secret <platform_id> [-p|--profile <name>] --slot <slot> (--scope shared|personal [--name <secret_name>] [--field <field>] | --env <env_var>) [--json]`：将平台凭据槽位绑定到加密数据库凭据或服务端环境变量。
+- `cx platform remove <platform_id> [-p|--profile <name>]`：从 Profile 中移除平台。
+- `cx platform simulate [platform_id] [-p|--profile <name>] [--method <METHOD>] --host <host> [--path <path>] [--json]`：使用与服务端相同的 `CompiledPolicy` 规则引擎模拟 L7 策略判定（默认 `--method GET`、`--path /`，单平台或匹配 `inject_hosts` 时可省略 `platform_id`；拒绝时自动给出建议的 `cx rule add` 命令）。
+
+```bash
+cx platform add forgejo -p dev --id corp-git --param host=git.example.com --preset readonly
+cx platform bind-secret corp-git -p dev --slot token --scope shared --name dev/corp-git
+cx platform simulate -p dev --method POST --host git.example.com --path /api/v1/repos
+```
+
+### 5. 自定义访问规则（L7 Rules，1-based 序号）
+
+规则序号与 Web 控制台保持一致，均采用 **1-based** 索引（`1` 表示第一条自定义规则）；当 Profile 仅挂载一个平台时可省略 `--platform <id>`：
+
+- `cx rule list [-p|--profile <name>] [--platform <id>] [--include-preset] [--json]`：列出自定义规则（`--include-preset` 同时展示预设内置规则）。
+- `cx rule add [-p|--profile <name>] [--platform <id>] --effect allow|deny [--methods <m1,m2>] [--hosts <h1,h2>] [--paths <p1,p2>] [--at <1_based_index>] [--json]`：追加或按 `--at` 插入规则（`--methods` 默认 `*`，`--paths` 默认 `/**` 并支持如 `/repos/{org,user}/**` 的花括号模式）。
+- `cx rule update <index> [-p|--profile <name>] [--platform <id>] [--effect allow|deny] [--methods <m1,m2>] [--hosts <h1,h2>] [--paths <p1,p2>] [--json]`：修改指定序号规则。
+- `cx rule move <from_index> <to_index> [-p|--profile <name>] [--platform <id>] [--json]`：移动规则优先级顺序。
+- `cx rule remove <index> [-p|--profile <name>] [--platform <id>] [--json]`：删除指定序号规则。
+- `cx rule clear [-p|--profile <name>] [--platform <id>]`：清空全部自定义规则。
+
+```bash
+cx rule list -p dev --platform github --include-preset
+cx rule add -p dev --platform github --effect allow --methods POST --hosts api.github.com --paths /graphql --at 1
+cx rule move 2 1 -p dev --platform github
+```
+
+### 6. 加密凭据管理（Encrypted Secrets，不回显明文）
+
+服务端与 CLI 均**绝不返回或打印明文凭据**，所有写入均经服务端信封加密落库：
+
+- `cx secret list [--scope shared|personal] [--json]`：列出已配置的加密凭据元数据（名称、作用域、更新时间；若服务端版本较旧自动回退至 `/v1/console` 元数据）。
+- `cx secret set <name> [--scope shared|personal] [--field <slot=value>...] [--field-file <slot=path>...] [--stdin] [--slot <slot>]`：写入或轮换凭据（默认 `--scope personal`；通过 `--stdin` 写入时默认目标槽位为 `--slot token`，也可通过 `--field-file` 从文件读取以避免明文残留于命令历史）。
+- `cx secret delete <name> [--scope shared|personal]`：按名称与作用域（默认 `personal`）删除凭据，支持含 `/` 的名称（如 `dev/github`）。
+
+```bash
+printf '%s' "$GITHUB_PAT" | cx secret set dev/github --scope shared --stdin
+cx secret set my-api --scope personal --field-file token=./api.key --field-file secret=./api.sec
+cx secret list --json
+cx secret delete dev/github --scope shared
+```
+
+### 7. 虚拟密钥、PAT、审计日志与会话吊销（Keys, Tokens, Audit & Sessions）
+
+- **虚拟密钥 (`cx key`)**：`cx key create [-p|--profile <name>] [--platform <id>] [--ttl-secs <seconds>] [--json]`、`cx key list [-p|--profile <name>] [--json]`、`cx key revoke <id>`。
+- **个人访问令牌 (`cx token`)**：`cx token create --name <name> [--profiles <p1,p2>] [--ttl-secs <seconds>] [--json]`、`cx token list [--json]`、`cx token revoke <id>`。
+- **审计日志 (`cx audit`)**：
+  - `cx audit list [-p|--profile <name> | --all-profiles] [--platform <id>] [--decision allow|deny] [--search <query>] [--before <id>] [--limit <1..500>] [--json | --csv]`：默认查询当前默认 Profile（自动游标分页至 `--limit`，默认 `25`，上限 `500`），支持 `--json` 与兼容 Web 导出列/防公式注入的 RFC 4180 `--csv`。
+  - `cx audit show <event_id> [--json]`：反查单条审计事件完整上下文（含 `session_id`、`route_tier`、`deny_reason` 等）。
+- **会话吊销 (`cx session`)**：`cx session revoke <session_id>` 立即吊销活跃的 QUIC 代理会话（如 `sess_...`）。
+
+```bash
+cx key create -p dev --platform github --json
+cx token create --name ci-deploy --profiles dev,staging --ttl-secs 86400 --json
+cx audit list -p dev --decision deny --limit 100 --csv > deny-audit.csv
+cx audit show 42 --json
+cx session revoke sess_0123456789abcdef
+```
+
 ## Server Deployment (Docker / GHCR)
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every `v*` release:
