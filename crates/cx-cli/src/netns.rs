@@ -1,9 +1,10 @@
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use nix::mount::{MsFlags, mount};
@@ -72,6 +73,8 @@ pub fn run_netns_init(
     sock_fd: RawFd,
     resolv_path: &Path,
     nsswitch_path: &Path,
+    mask_file: Option<&Path>,
+    mask_dir: Option<&Path>,
     cmd: &[String],
 ) -> anyhow::Result<()> {
     if cmd.is_empty() {
@@ -111,6 +114,7 @@ pub fn run_netns_init(
 
     bind_mount_readonly(resolv_path, Path::new("/etc/resolv.conf"))?;
     bind_mount_readonly(nsswitch_path, Path::new("/etc/nsswitch.conf"))?;
+    mask_host_keyring_sockets(uid, mask_file, mask_dir);
 
     // 6. Pass `tun_fd` to parent over `SCM_RIGHTS`
     let tag = [b'T'];
@@ -200,6 +204,39 @@ fn bind_mount_readonly(src: &Path, dst: &Path) -> anyhow::Result<()> {
         None::<&str>,
     );
     Ok(())
+}
+
+/// Mask host D-Bus session bus and desktop keyring directories inside the child's mount namespace.
+fn mask_host_keyring_sockets(uid: u32, mask_file: Option<&Path>, mask_dir: Option<&Path>) {
+    if mask_file.is_none() && mask_dir.is_none() {
+        return;
+    }
+
+    let mut runtime_dirs = BTreeSet::new();
+    runtime_dirs.insert(PathBuf::from(format!("/run/user/{uid}")));
+    if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        runtime_dirs.insert(xdg_runtime);
+    }
+
+    for rt_dir in &runtime_dirs {
+        if let Some(mf) = mask_file {
+            for name in ["bus", "kwallet5.socket"] {
+                let target = rt_dir.join(name);
+                if target.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                    let _ = bind_mount_readonly(mf, &target);
+                }
+            }
+        }
+        if let Some(md) = mask_dir {
+            let keyring_dir = rt_dir.join("keyring");
+            if keyring_dir.is_dir() {
+                let _ = bind_mount_readonly(md, &keyring_dir);
+            }
+        }
+    }
 }
 
 // --- Pure-Rust Minimal Linux Netlink (`NETLINK_ROUTE`) Interface & Route Config ---

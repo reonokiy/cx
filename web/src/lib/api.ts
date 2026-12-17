@@ -24,6 +24,8 @@ export interface ProviderParamInfo {
   default: string | null
 }
 
+export type ProviderSource = "builtin" | "file" | "custom"
+
 export interface ProviderCatalogEntry {
   id: string
   name: string
@@ -31,11 +33,35 @@ export interface ProviderCatalogEntry {
   version: string
   description: string
   allow_multiple: boolean
+  source?: ProviderSource
   params: ProviderParamInfo[]
   secret_fields: string[]
   default_inject_hosts: string[]
   default_passthrough_hosts: string[]
   presets: Record<string, PolicyRule[]>
+}
+
+export interface CustomProviderDetail {
+  id: string
+  name: string
+  icon: string | null
+  version: string
+  description: string
+  allow_multiple: boolean
+  manifest_toml: string
+  updated_by: string
+  updated_at: number
+  created_at: number
+  used_by_profiles: string[]
+  catalog_entry: ProviderCatalogEntry
+}
+
+export interface CustomProviderManifestPayload {
+  manifest_toml: string
+}
+
+export interface ValidateCustomProviderResponse {
+  catalog_entry: ProviderCatalogEntry
 }
 
 export type SecretBinding =
@@ -284,6 +310,18 @@ export function getErrorMessage(error: unknown): string {
 export interface CxApiClient {
   request<T>(path: string, init?: RequestInit): Promise<T>
   getConsoleContext(signal?: AbortSignal): Promise<ConsoleContext>
+  listCustomProviders(signal?: AbortSignal): Promise<CustomProviderDetail[]>
+  validateCustomProvider(
+    payload: CustomProviderManifestPayload
+  ): Promise<ValidateCustomProviderResponse>
+  createCustomProvider(
+    payload: CustomProviderManifestPayload
+  ): Promise<CustomProviderDetail>
+  updateCustomProvider(
+    id: string,
+    payload: CustomProviderManifestPayload
+  ): Promise<CustomProviderDetail>
+  deleteCustomProvider(id: string): Promise<void>
   getWhoAmI(signal?: AbortSignal): Promise<UserSummary>
   getProfileDetail(profile: string, signal?: AbortSignal): Promise<ProfileDetail>
   createProfile(payload: CreateProfileInput): Promise<ProfileDetail>
@@ -348,6 +386,33 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
     request,
     getConsoleContext: (signal) =>
       request<ConsoleContext>("/v1/console", { signal }),
+    listCustomProviders: (signal) =>
+      request<CustomProviderDetail[]>("/v1/console/providers", { signal }),
+    validateCustomProvider: (payload) =>
+      request<ValidateCustomProviderResponse>(
+        "/v1/console/providers/validate",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    createCustomProvider: (payload) =>
+      request<CustomProviderDetail>("/v1/console/providers", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    updateCustomProvider: (id, payload) =>
+      request<CustomProviderDetail>(
+        `/v1/console/providers/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        }
+      ),
+    deleteCustomProvider: (id) =>
+      request<void>(`/v1/console/providers/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
     getWhoAmI: (signal) => request<UserSummary>("/v1/whoami", { signal }),
     getProfileDetail: (profile, signal) =>
       request<ProfileDetail>(

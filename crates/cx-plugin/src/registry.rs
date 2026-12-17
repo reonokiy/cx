@@ -16,8 +16,9 @@ use crate::injector::{
     AuthInjector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
 };
 use crate::manifest::{
-    BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML, BUILTIN_OPENAI_TOML, InjectMode,
-    InjectRuleConfig, PolicyRuleConfig, ProviderManifest, render_client_template, render_params,
+    BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
+    BUILTIN_HUGGINGFACE_TOML, BUILTIN_OPENAI_TOML, InjectMode, InjectRuleConfig, PolicyRuleConfig,
+    ProviderManifest, render_client_template, render_params,
 };
 use crate::policy::{CompiledPolicy, PolicyCompileError};
 use crate::validator::{
@@ -39,7 +40,7 @@ pub enum PluginError {
     NotFound(String),
     #[error("duplicate platform id '{0}' in profile")]
     DuplicatePlatformId(String),
-    #[error("provider '{0}' can only be attached once per profile (only '{GENERIC_HTTP_PROVIDER_ID}' supports multiple entries)")]
+    #[error("provider '{0}' can only be attached once per profile (set allow_multiple = true to attach multiple instances)")]
     DuplicateNamedProvider(String),
     #[error("named provider '{0}' must use platform id '{0}' (got '{1}')")]
     NamedProviderIdMismatch(String, String),
@@ -67,6 +68,18 @@ pub enum PluginError {
     UnknownPreset(String, String),
     #[error("insecure http scheme disallowed for injector '{0}'")]
     InsecureScheme(String),
+    #[error("provider id '{0}' is protected by a built-in or file-based manifest")]
+    ProtectedProviderId(String),
+    #[error("custom provider id '{0}' does not match manifest id '{1}'")]
+    ProviderIdMismatch(String, String),
+    #[error("invalid parameter name '{0}': must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be reserved")]
+    InvalidParamName(String),
+    #[error("invalid environment variable name '{0}': must match ^[A-Za-z_][A-Za-z0-9_]*$")]
+    InvalidEnvVarName(String),
+    #[error("invalid HTTP header name '{0}': {1}")]
+    InvalidHeaderName(String, String),
+    #[error("invalid manifest field: {0}")]
+    InvalidManifest(String),
     #[error(transparent)]
     VirtualKey(#[from] VirtualKeySpecError),
     #[error(transparent)]
@@ -319,6 +332,14 @@ pub struct ProviderParamInfo {
     pub default: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSource {
+    Builtin,
+    File,
+    Custom,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCatalogEntry {
     pub id: String,
@@ -326,6 +347,7 @@ pub struct ProviderCatalogEntry {
     pub icon: Option<String>,
     pub version: String,
     pub description: String,
+    pub source: ProviderSource,
     pub allow_multiple: bool,
     pub params: Vec<ProviderParamInfo>,
     pub secret_fields: Vec<String>,
@@ -334,9 +356,30 @@ pub struct ProviderCatalogEntry {
     pub presets: BTreeMap<String, Vec<PolicyRuleConfig>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProviderCatalog {
-    manifests: BTreeMap<String, ProviderManifest>,
+    base: BTreeMap<String, (ProviderManifest, ProviderSource)>,
+    custom: BTreeMap<String, ProviderManifest>,
+}
+
+impl ProviderCatalog {
+    fn get(&self, id: &str) -> Option<(&ProviderManifest, ProviderSource)> {
+        self.base
+            .get(id)
+            .map(|(m, s)| (m, *s))
+            .or_else(|| self.custom.get(id).map(|m| (m, ProviderSource::Custom)))
+    }
+
+    fn merged(&self) -> BTreeMap<&str, (&ProviderManifest, ProviderSource)> {
+        let mut out = BTreeMap::new();
+        for (id, manifest) in &self.custom {
+            out.insert(id.as_str(), (manifest, ProviderSource::Custom));
+        }
+        for (id, (manifest, source)) in &self.base {
+            out.insert(id.as_str(), (manifest, *source));
+        }
+        out
+    }
 }
 
 pub struct ProviderRegistry {
@@ -344,6 +387,7 @@ pub struct ProviderRegistry {
     providers_dir: Option<PathBuf>,
     enable_builtin: bool,
     validator: HostPatternValidator,
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl ProviderRegistry {
@@ -352,18 +396,28 @@ impl ProviderRegistry {
         enable_builtin: bool,
         validator: HostPatternValidator,
     ) -> Result<Self, PluginError> {
-        let catalog = Self::load_catalog(providers_dir.as_deref(), enable_builtin)?;
+        let base = Self::load_base_catalog(providers_dir.as_deref(), enable_builtin)?;
         Ok(Self {
-            catalog: ArcSwap::from_pointee(catalog),
+            catalog: ArcSwap::from_pointee(ProviderCatalog {
+                base,
+                custom: BTreeMap::new(),
+            }),
             providers_dir,
             enable_builtin,
             validator,
+            write_lock: std::sync::Mutex::new(()),
         })
     }
 
     pub fn reload(&self) -> Result<usize, PluginError> {
-        let next = Self::load_catalog(self.providers_dir.as_deref(), self.enable_builtin)?;
-        let count = next.manifests.len();
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let next_base = Self::load_base_catalog(self.providers_dir.as_deref(), self.enable_builtin)?;
+        let current = self.catalog.load();
+        let next = ProviderCatalog {
+            base: next_base,
+            custom: current.custom.clone(),
+        };
+        let count = next.merged().len();
         self.catalog.store(Arc::new(next));
         info!(provider_count = count, "reloaded provider plugins");
         Ok(count)
@@ -372,71 +426,286 @@ impl ProviderRegistry {
     pub fn list_providers(&self) -> Vec<(String, String, String)> {
         let guard = self.catalog.load();
         guard
-            .manifests
-            .values()
-            .map(|m| (m.id.clone(), m.version.clone(), m.description.clone()))
+            .merged()
+            .into_values()
+            .map(|(m, _)| (m.id.clone(), m.version.clone(), m.description.clone()))
             .collect()
+    }
+
+    pub fn catalog_entry_for_manifest(
+        manifest: &ProviderManifest,
+        source: ProviderSource,
+    ) -> ProviderCatalogEntry {
+        let mut defaults = BTreeMap::new();
+        let params = manifest
+            .params
+            .iter()
+            .map(|(name, spec)| {
+                if let Some(d) = spec.default_value() {
+                    defaults.insert(name.clone(), d.to_string());
+                }
+                ProviderParamInfo {
+                    name: name.clone(),
+                    label: spec.label().map(str::to_string),
+                    description: spec.description().map(str::to_string),
+                    required: spec.is_required(),
+                    default: spec.default_value().map(str::to_string),
+                }
+            })
+            .collect();
+
+        let mut secret_fields = Vec::new();
+        let mut default_inject_hosts = Vec::new();
+        for inj in &manifest.inject {
+            if !inj.secret.is_empty() && !secret_fields.contains(&inj.secret) {
+                secret_fields.push(inj.secret.clone());
+            }
+            for h in &inj.hosts {
+                let rendered = render_params(h, &defaults);
+                if !default_inject_hosts.contains(&rendered) {
+                    default_inject_hosts.push(rendered);
+                }
+            }
+        }
+        let default_passthrough_hosts = manifest
+            .passthrough
+            .hosts
+            .iter()
+            .map(|h| render_params(h, &defaults))
+            .collect();
+
+        ProviderCatalogEntry {
+            id: manifest.id.clone(),
+            name: manifest.display_name().to_string(),
+            icon: manifest.icon.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            source,
+            allow_multiple: manifest.allow_multiple || manifest.id == GENERIC_HTTP_PROVIDER_ID,
+            params,
+            secret_fields,
+            default_inject_hosts,
+            default_passthrough_hosts,
+            presets: manifest.presets.clone(),
+        }
     }
 
     pub fn list_provider_catalog(&self) -> Vec<ProviderCatalogEntry> {
         let guard = self.catalog.load();
         guard
-            .manifests
-            .values()
-            .map(|m| {
-                let mut defaults = BTreeMap::new();
-                let params = m
-                    .params
-                    .iter()
-                    .map(|(name, spec)| {
-                        if let Some(d) = spec.default_value() {
-                            defaults.insert(name.clone(), d.to_string());
-                        }
-                        ProviderParamInfo {
-                            name: name.clone(),
-                            label: spec.label().map(str::to_string),
-                            description: spec.description().map(str::to_string),
-                            required: spec.is_required(),
-                            default: spec.default_value().map(str::to_string),
-                        }
-                    })
-                    .collect();
-
-                let mut secret_fields = Vec::new();
-                let mut default_inject_hosts = Vec::new();
-                for inj in &m.inject {
-                    if !inj.secret.is_empty() && !secret_fields.contains(&inj.secret) {
-                        secret_fields.push(inj.secret.clone());
-                    }
-                    for h in &inj.hosts {
-                        let rendered = render_params(h, &defaults);
-                        if !default_inject_hosts.contains(&rendered) {
-                            default_inject_hosts.push(rendered);
-                        }
-                    }
-                }
-                let default_passthrough_hosts = m
-                    .passthrough
-                    .hosts
-                    .iter()
-                    .map(|h| render_params(h, &defaults))
-                    .collect();
-
-                ProviderCatalogEntry {
-                    id: m.id.clone(),
-                    name: m.display_name().to_string(),
-                    icon: m.icon.clone(),
-                    version: m.version.clone(),
-                    description: m.description.clone(),
-                    allow_multiple: m.id == GENERIC_HTTP_PROVIDER_ID,
-                    params,
-                    secret_fields,
-                    default_inject_hosts,
-                    default_passthrough_hosts,
-                    presets: m.presets.clone(),
-                }
-            })
+            .merged()
+            .into_values()
+            .map(|(m, source)| Self::catalog_entry_for_manifest(m, source))
             .collect()
+    }
+
+    pub fn is_protected_provider_id(&self, id: &str) -> bool {
+        self.catalog.load().base.contains_key(id)
+    }
+
+    pub fn validate_custom_manifest(&self, raw_toml: &str) -> Result<ProviderManifest, PluginError> {
+        let mut manifest: ProviderManifest = toml::from_str(raw_toml)
+            .map_err(|e| PluginError::Toml("custom".into(), e.to_string()))?;
+        validate_identifier(&manifest.id)?;
+        manifest.virtual_key.validate()?;
+        if has_control_or_ws(&manifest.virtual_key.prefix)
+            || has_control_or_ws(&manifest.virtual_key.suffix)
+        {
+            return Err(PluginError::InvalidManifest(
+                "virtual_key prefix/suffix must not contain whitespace or control characters"
+                    .into(),
+            ));
+        }
+        manifest.icon = sanitize_icon("custom", manifest.icon.as_deref(), false)?;
+
+        let mut env_key_params = BTreeMap::new();
+        let mut host_rule_params = BTreeMap::new();
+        for (k, def) in &manifest.params {
+            validate_param_name(k)?;
+            if let Some(d) = def.default_value() {
+                if has_newline_or_nul(d) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "default value for param '{k}' contains control characters"
+                    )));
+                }
+                env_key_params.insert(k.clone(), d.to_string());
+                host_rule_params.insert(k.clone(), d.to_string());
+            } else if def.is_required() {
+                env_key_params.insert(k.clone(), "CUSTOM_TOKEN".to_string());
+                host_rule_params.insert(k.clone(), "example.internal.invalid".to_string());
+            }
+        }
+
+        for (raw_k, raw_v) in &manifest.env {
+            let rendered_k = render_params(raw_k, &env_key_params);
+            validate_env_var_name(&rendered_k)?;
+            if has_newline_or_nul(raw_v) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "env template for '{rendered_k}' contains control characters"
+                )));
+            }
+        }
+
+        for g in &manifest.git {
+            self.validator
+                .validate_inject_host(&render_params(&g.host, &host_rule_params))?;
+            let rendered_user = render_params(&g.username, &host_rule_params);
+            if has_newline_or_nul(&rendered_user) {
+                return Err(PluginError::InvalidManifest(
+                    "git username contains control characters".into(),
+                ));
+            }
+            for rf in &g.rewrite_from {
+                let rendered_rf = render_params(rf, &host_rule_params);
+                if rendered_rf.trim().is_empty() || has_newline_or_nul(&rendered_rf) {
+                    return Err(PluginError::InvalidManifest(
+                        "git rewrite_from entry must be non-empty without control characters".into(),
+                    ));
+                }
+            }
+        }
+
+        for (idx, inj) in manifest.inject.iter().enumerate() {
+            let inj_id = if inj.id.is_empty() {
+                format!("inject-{idx}")
+            } else {
+                inj.id.clone()
+            };
+            if inj.schemes.is_empty() {
+                return Err(PluginError::InsecureScheme(inj_id));
+            }
+            check_schemes(&inj_id, &inj.schemes, false)?;
+
+            let rendered_header = render_params(&inj.header, &host_rule_params);
+            validate_http_header_name(&rendered_header)?;
+
+            if inj.secret.trim().is_empty()
+                || inj.secret.len() > 64
+                || !inj
+                    .secret
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "invalid secret field name '{}' on injector '{inj_id}'",
+                    inj.secret
+                )));
+            }
+
+            if let Some(scheme) = &inj.inject_scheme
+                && has_newline_or_nul(&render_params(scheme, &host_rule_params))
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "inject_scheme on '{inj_id}' contains control characters"
+                )));
+            }
+            for acc in &inj.accept_schemes {
+                let rendered_acc = render_params(acc, &host_rule_params);
+                if rendered_acc.trim().is_empty() || has_newline_or_nul(&rendered_acc) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "accept_schemes on '{inj_id}' contains empty or control values"
+                    )));
+                }
+            }
+            if has_newline_or_nul(&render_params(&inj.username, &host_rule_params)) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "username on '{inj_id}' contains control characters"
+                )));
+            }
+            if let Some(expected_u) = &inj.expected_username
+                && has_newline_or_nul(&render_params(expected_u, &host_rule_params))
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "expected_username on '{inj_id}' contains control characters"
+                )));
+            }
+
+            for h in &inj.hosts {
+                self.validator
+                    .validate_inject_host(&render_params(h, &host_rule_params))?;
+            }
+        }
+
+        for h in &manifest.passthrough.hosts {
+            self.validator
+                .validate_tunnel_host(&render_params(h, &host_rule_params))?;
+        }
+        for h in &manifest.http_passthrough_hosts {
+            self.validator
+                .validate_tunnel_host(&render_params(h, &host_rule_params))?;
+        }
+
+        for (preset_name, rules) in &manifest.presets {
+            if preset_name.trim().is_empty() {
+                return Err(PluginError::InvalidManifest(
+                    "preset name cannot be empty".into(),
+                ));
+            }
+            let rendered: Vec<PolicyRuleConfig> = rules
+                .iter()
+                .map(|r| render_policy_rule(r, &host_rule_params))
+                .collect();
+            CompiledPolicy::compile(&rendered)?;
+        }
+
+        Ok(manifest)
+    }
+
+    fn validate_custom_map(
+        &self,
+        base: &BTreeMap<String, (ProviderManifest, ProviderSource)>,
+        custom_manifests: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, ProviderManifest>, PluginError> {
+        let mut custom = BTreeMap::new();
+        for (map_id, raw_toml) in custom_manifests {
+            validate_identifier(map_id)?;
+            let manifest = self.validate_custom_manifest(raw_toml)?;
+            if manifest.id != *map_id {
+                return Err(PluginError::ProviderIdMismatch(
+                    map_id.clone(),
+                    manifest.id,
+                ));
+            }
+            if base.contains_key(&manifest.id) {
+                return Err(PluginError::ProtectedProviderId(manifest.id));
+            }
+            custom.insert(manifest.id.clone(), manifest);
+        }
+        Ok(custom)
+    }
+
+    pub fn preview_with_custom(
+        &self,
+        custom_manifests: &BTreeMap<String, String>,
+    ) -> Result<ProviderRegistry, PluginError> {
+        let current = self.catalog.load();
+        let custom = self.validate_custom_map(&current.base, custom_manifests)?;
+        let next = ProviderCatalog {
+            base: current.base.clone(),
+            custom,
+        };
+        Ok(Self {
+            catalog: ArcSwap::from_pointee(next),
+            providers_dir: self.providers_dir.clone(),
+            enable_builtin: self.enable_builtin,
+            validator: self.validator.clone(),
+            write_lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn replace_custom_providers(
+        &self,
+        custom_manifests: &BTreeMap<String, String>,
+    ) -> Result<(), PluginError> {
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.catalog.load();
+        let custom = self.validate_custom_map(&current.base, custom_manifests)?;
+        let next = ProviderCatalog {
+            base: current.base.clone(),
+            custom,
+        };
+        self.catalog.store(Arc::new(next));
+        Ok(())
     }
 
     pub fn validate_manifest_file(
@@ -445,6 +714,7 @@ impl ProviderRegistry {
     ) -> Result<ProviderManifest, PluginError> {
         let raw = fs::read_to_string(path)?;
         let manifest = parse_manifest(&path.display().to_string(), &raw)?;
+        validate_identifier(&manifest.id)?;
         manifest.virtual_key.validate()?;
 
         let mut params = BTreeMap::new();
@@ -461,6 +731,9 @@ impl ProviderRegistry {
             }
         }
         for h in &manifest.passthrough.hosts {
+            validator.validate_tunnel_host(&render_params(h, &params))?;
+        }
+        for h in &manifest.http_passthrough_hosts {
             validator.validate_tunnel_host(&render_params(h, &params))?;
         }
         for rules in manifest.presets.values() {
@@ -499,7 +772,13 @@ impl ProviderRegistry {
             if platforms.contains_key(&pspec.id) {
                 return Err(PluginError::DuplicatePlatformId(pspec.id.clone()));
             }
-            if pspec.provider_id != GENERIC_HTTP_PROVIDER_ID {
+            let (manifest, _) = catalog
+                .get(&pspec.provider_id)
+                .ok_or_else(|| PluginError::NotFound(pspec.provider_id.clone()))?;
+
+            let allow_multiple =
+                manifest.allow_multiple || pspec.provider_id == GENERIC_HTTP_PROVIDER_ID;
+            if !allow_multiple {
                 if pspec.id != pspec.provider_id {
                     return Err(PluginError::NamedProviderIdMismatch(
                         pspec.provider_id.clone(),
@@ -512,11 +791,6 @@ impl ProviderRegistry {
                     ));
                 }
             }
-
-            let manifest = catalog
-                .manifests
-                .get(&pspec.provider_id)
-                .ok_or_else(|| PluginError::NotFound(pspec.provider_id.clone()))?;
 
             let resolved = self.resolve_platform(pspec, manifest)?;
 
@@ -540,6 +814,7 @@ impl ProviderRegistry {
             // Check cross-platform env var collision
             for raw_k in resolved.env_template.keys() {
                 let rendered_k = render_params(raw_k, &resolved.resolved_params);
+                validate_env_var_name(&rendered_k)?;
                 if let Some(first_platform) =
                     claimed_env_vars.insert(rendered_k.clone(), resolved.id.clone())
                 {
@@ -745,7 +1020,7 @@ impl ProviderRegistry {
                         .iter()
                         .map(|f| render_params(f, &resolved_params))
                         .collect(),
-                    g.username.clone(),
+                    render_params(&g.username, &resolved_params),
                 )
             })
             .collect();
@@ -774,19 +1049,21 @@ impl ProviderRegistry {
         })
     }
 
-    fn load_catalog(
+    fn load_base_catalog(
         providers_dir: Option<&Path>,
         enable_builtin: bool,
-    ) -> Result<ProviderCatalog, PluginError> {
-        let mut catalog = ProviderCatalog::default();
+    ) -> Result<BTreeMap<String, (ProviderManifest, ProviderSource)>, PluginError> {
+        let mut base = BTreeMap::new();
         if enable_builtin {
             for (name, src) in [
                 ("builtin:github.toml", BUILTIN_GITHUB_TOML),
                 ("builtin:openai.toml", BUILTIN_OPENAI_TOML),
+                ("builtin:forgejo.toml", BUILTIN_FORGEJO_TOML),
+                ("builtin:huggingface.toml", BUILTIN_HUGGINGFACE_TOML),
                 ("builtin:generic-http.toml", BUILTIN_GENERIC_HTTP_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
-                catalog.manifests.insert(m.id.clone(), m);
+                base.insert(m.id.clone(), (m, ProviderSource::Builtin));
             }
         }
 
@@ -800,35 +1077,134 @@ impl ProviderRegistry {
                 for path in entries {
                     let raw = fs::read_to_string(&path)?;
                     let m = parse_manifest(&path.display().to_string(), &raw)?;
-                    catalog.manifests.insert(m.id.clone(), m);
+                    base.insert(m.id.clone(), (m, ProviderSource::File));
                 }
             }
         }
 
-        Ok(catalog)
+        Ok(base)
     }
 }
 
-fn sanitize_icon(source: &str, raw: Option<&str>) -> Result<Option<String>, PluginError> {
+fn has_newline_or_nul(value: &str) -> bool {
+    value.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+}
+
+fn has_control_or_ws(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn validate_param_name(name: &str) -> Result<(), PluginError> {
+    if name.is_empty() || name.len() > 64 || matches!(name, "virtual_key" | "params") {
+        return Err(PluginError::InvalidParamName(name.into()));
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(PluginError::InvalidParamName(name.into()));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(PluginError::InvalidParamName(name.into()));
+    }
+    Ok(())
+}
+
+fn validate_env_var_name(name: &str) -> Result<(), PluginError> {
+    if name.is_empty() {
+        return Err(PluginError::InvalidEnvVarName(name.into()));
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(PluginError::InvalidEnvVarName(name.into()));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(PluginError::InvalidEnvVarName(name.into()));
+    }
+    Ok(())
+}
+
+fn validate_http_header_name(name: &str) -> Result<(), PluginError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(PluginError::InvalidHeaderName(
+            name.into(),
+            "must be 1..=128 bytes".into(),
+        ));
+    }
+    let valid = name.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    });
+    if !valid {
+        return Err(PluginError::InvalidHeaderName(
+            name.into(),
+            "contains invalid HTTP header token characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_icon(
+    source: &str,
+    raw: Option<&str>,
+    allow_svg: bool,
+) -> Result<Option<String>, PluginError> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    if val.bytes().any(|b| b.is_ascii_control()) {
+        return Err(PluginError::Toml(
+            source.into(),
+            "icon must not contain control characters".into(),
+        ));
+    }
     let lower = val.to_ascii_lowercase();
     if lower.starts_with("data:") {
         const MAX_DATA_URI_LEN: usize = 65_536;
         let allowed_prefix = lower.starts_with("data:image/png;base64,")
             || lower.starts_with("data:image/webp;base64,")
             || lower.starts_with("data:image/jpeg;base64,")
-            || lower.starts_with("data:image/svg+xml;base64,");
-        if !allowed_prefix || val.len() > MAX_DATA_URI_LEN {
-            return Err(PluginError::Toml(
-                source.into(),
-                "icon data URI must be base64 png/webp/jpeg/svg+xml and <= 64 KiB".into(),
-            ));
+            || (allow_svg && lower.starts_with("data:image/svg+xml;base64,"));
+        if !allowed_prefix
+            || val.len() > MAX_DATA_URI_LEN
+            || val.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            let msg = if allow_svg {
+                "icon data URI must be base64 png/webp/jpeg/svg+xml and <= 64 KiB"
+            } else {
+                "icon data URI for custom providers must be base64 png/webp/jpeg (svg+xml is disallowed) and <= 64 KiB"
+            };
+            return Err(PluginError::Toml(source.into(), msg.into()));
         }
         return Ok(Some(val.to_string()));
     }
-    if lower.contains("://") || lower.starts_with("javascript:") || val.len() > 64 {
+    if lower.contains("://")
+        || lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || val.len() > 64
+    {
         return Err(PluginError::Toml(
             source.into(),
             "icon must be a short icon name, emoji, or base64 data:image/* URI".into(),
@@ -841,7 +1217,7 @@ fn parse_manifest(source: &str, raw: &str) -> Result<ProviderManifest, PluginErr
     let mut manifest: ProviderManifest =
         toml::from_str(raw).map_err(|e| PluginError::Toml(source.into(), e.to_string()))?;
     manifest.virtual_key.validate()?;
-    manifest.icon = sanitize_icon(source, manifest.icon.as_deref())?;
+    manifest.icon = sanitize_icon(source, manifest.icon.as_deref(), true)?;
     Ok(manifest)
 }
 
@@ -907,14 +1283,20 @@ fn build_injector(
     };
     let hosts = filter_injector_hosts(&cfg.hosts, params, allowed_inject_hosts);
     let schemes = check_schemes(&id, &cfg.schemes, allow_insecure_http)?;
+    let header = render_params(&cfg.header, params);
+    validate_http_header_name(&header)?;
 
     match cfg.mode {
         InjectMode::Bearer => Ok(Arc::new(BearerHeaderInjector {
             id,
             hosts,
             schemes,
-            header: render_params(&cfg.header, params),
-            match_schemes: cfg.accept_schemes.clone(),
+            header,
+            match_schemes: cfg
+                .accept_schemes
+                .iter()
+                .map(|s| render_params(s, params))
+                .collect(),
             inject_scheme: cfg
                 .inject_scheme
                 .as_deref()
@@ -926,7 +1308,10 @@ fn build_injector(
             id,
             hosts,
             schemes,
-            expected_username: cfg.expected_username.clone(),
+            expected_username: cfg
+                .expected_username
+                .as_deref()
+                .map(|u| render_params(u, params)),
             inject_username: render_params(&cfg.username, params),
             password_field: cfg.secret.clone(),
         })),
@@ -934,7 +1319,7 @@ fn build_injector(
             id,
             hosts,
             schemes,
-            header: render_params(&cfg.header, params),
+            header,
             inject_scheme: cfg
                 .inject_scheme
                 .as_deref()
@@ -1253,6 +1638,34 @@ mod tests {
         assert_eq!(generic.name, "自定义 HTTP");
         assert_eq!(generic.icon.as_deref(), Some("globe"));
         assert!(generic.allow_multiple);
+        assert_eq!(generic.source, ProviderSource::Builtin);
+
+        let fj = catalog.iter().find(|p| p.id == "forgejo").unwrap();
+        assert_eq!(fj.name, "Forgejo");
+        assert_eq!(fj.icon.as_deref(), Some("forgejo"));
+        assert!(fj.allow_multiple);
+        assert_eq!(fj.source, ProviderSource::Builtin);
+
+        let hf = catalog.iter().find(|p| p.id == "huggingface").unwrap();
+        assert_eq!(hf.name, "Hugging Face");
+        assert_eq!(hf.icon.as_deref(), Some("huggingface"));
+        assert!(!hf.allow_multiple);
+        assert_eq!(hf.source, ProviderSource::Builtin);
+
+        let providers_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers");
+        for file_name in [
+            "forgejo.toml",
+            "generic-http.toml",
+            "github.toml",
+            "huggingface.toml",
+            "openai.toml",
+        ] {
+            ProviderRegistry::validate_manifest_file(
+                &providers_dir.join(file_name),
+                &HostPatternValidator::default(),
+            )
+            .unwrap_or_else(|e| panic!("{file_name} failed validation: {e}"));
+        }
 
         // Unsafe icon schemes must be rejected
         let bad_js = r#"
@@ -1276,5 +1689,1125 @@ icon = "data:image/png;base64,iVBORw0KGgo="
         let parsed = parse_manifest("test", ok_data).unwrap();
         assert_eq!(parsed.display_name(), "corp-api");
         assert!(parsed.icon.as_deref().unwrap().starts_with("data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn forgejo_provider_manifest_supports_api_and_git_over_https() {
+        use crate::PolicyDecision;
+        use base64::Engine;
+
+        let providers_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers");
+        let manifest_path = providers_dir.join("forgejo.toml");
+        let validator = HostPatternValidator::default();
+
+        let manifest = ProviderRegistry::validate_manifest_file(&manifest_path, &validator)
+            .expect("forgejo.toml should validate");
+        assert_eq!(manifest.id, "forgejo");
+        assert_eq!(manifest.display_name(), "Forgejo");
+        assert_eq!(manifest.icon.as_deref(), Some("forgejo"));
+        assert!(manifest.allow_multiple);
+
+        let reg = ProviderRegistry::new(Some(providers_dir), true, validator).unwrap();
+        let entry = reg
+            .list_provider_catalog()
+            .into_iter()
+            .find(|p| p.id == "forgejo")
+            .expect("forgejo should appear in catalog");
+        assert!(entry.allow_multiple);
+        assert_eq!(entry.source, ProviderSource::File);
+        assert!(entry.params.iter().any(|p| p.name == "host" && p.required));
+
+        // Missing required `host` param is rejected
+        let missing_host = reg.resolve_profile(&ProfileSpec {
+            name: "missing".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            platforms: vec![PlatformSpec {
+                id: "forgejo".into(),
+                provider_id: "forgejo".into(),
+                params: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                virtual_key_override: None,
+                preset: Some("readonly".into()),
+                rules: vec![],
+                routing: PlatformRoutingOverride::default(),
+                allow_insecure_http: false,
+            }],
+        });
+        assert!(matches!(missing_host, Err(PluginError::MissingParam(_, _))));
+
+        // Coexists with GitHub and supports git.nokiy.net
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "default".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![
+                    PlatformSpec {
+                        id: "github".into(),
+                        provider_id: "github".into(),
+                        params: BTreeMap::new(),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                    PlatformSpec {
+                        id: "forgejo".into(),
+                        provider_id: "forgejo".into(),
+                        params: BTreeMap::from([("host".into(), "git.nokiy.net".into())]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                ],
+            })
+            .expect("github + forgejo profile should resolve");
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        let fj_vk = &vks["forgejo"];
+        assert!(fj_vk.starts_with("fj_cx_"));
+
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["FORGEJO_TOKEN"], *fj_vk);
+        let git_rule = launch
+            .git_rewrites
+            .iter()
+            .find(|r| r.host == "git.nokiy.net")
+            .expect("git rewrite rule for git.nokiy.net");
+        assert_eq!(
+            git_rule.from,
+            vec!["git@git.nokiy.net:", "ssh://git@git.nokiy.net/"]
+        );
+        assert_eq!(git_rule.credential_username, "x-access-token");
+        assert_eq!(git_rule.virtual_key, *fj_vk);
+
+        let fj = profile
+            .find_platform_for_l7_host("git.nokiy.net")
+            .expect("git.nokiy.net should map to forgejo");
+        assert_eq!(fj.id, "forgejo");
+        assert_eq!(fj.injectors.len(), 2);
+
+        // Readonly preset policy checks
+        assert!(matches!(
+            fj.policy.evaluate("GET", "git.nokiy.net", "/api/v1/user"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            fj.policy.evaluate(
+                "GET",
+                "git.nokiy.net",
+                "/owner/repo.git/info/refs?service=git-upload-pack"
+            ),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            fj.policy
+                .evaluate("POST", "git.nokiy.net", "/owner/repo.git/git-upload-pack"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            fj.policy.evaluate("POST", "git.nokiy.net", "/api/v1/user/repos"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            fj.policy
+                .evaluate("POST", "git.nokiy.net", "/owner/repo.git/git-receive-pack"),
+            PolicyDecision::Deny(_)
+        ));
+
+        // Full preset allows write API and git-receive-pack
+        let full_profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "full".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "forgejo".into(),
+                    provider_id: "forgejo".into(),
+                    params: BTreeMap::from([("host".into(), "git.nokiy.net".into())]),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("full".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+        let fj_full = full_profile.find_platform_for_l7_host("git.nokiy.net").unwrap();
+        assert!(matches!(
+            fj_full.policy.evaluate("POST", "git.nokiy.net", "/api/v1/user/repos"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            fj_full
+                .policy
+                .evaluate("POST", "git.nokiy.net", "/owner/repo.git/git-receive-pack"),
+            PolicyDecision::Allow
+        ));
+
+        // Sequential injection on the same host (Bearer + token + Basic + unauthenticated + wrong key)
+        let fj_hashes = vec![hash_secret_hex(fj_vk)];
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &fj_hashes,
+        };
+        let secrets = BTreeMap::from([(
+            "token".into(),
+            SecretString::from("test-forgejo-dummy-value".to_string()),
+        )]);
+
+        for incoming_scheme in ["Bearer", "token"] {
+            let mut req = UpstreamHttpRequest {
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "git.nokiy.net".into(),
+                port: 443,
+                path_and_query: "/api/v1/user".into(),
+                headers: vec![(
+                    "Authorization".into(),
+                    format!("{incoming_scheme} {fj_vk}").into_bytes(),
+                )],
+            };
+            let o0 = fj.injectors[0].inject(&mut req, &ctx, &secrets).await.unwrap();
+            let o1 = fj.injectors[1].inject(&mut req, &ctx, &secrets).await.unwrap();
+            assert_eq!(o0, InjectionOutcome::Injected);
+            assert_eq!(o1, InjectionOutcome::NoMatchingCredentialPresented);
+            assert_eq!(req.headers[0].1, b"Bearer test-forgejo-dummy-value");
+        }
+
+        let in_basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{fj_vk}"));
+        let expected_basic = base64::engine::general_purpose::STANDARD
+            .encode("x-access-token:test-forgejo-dummy-value");
+        let mut git_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "git.nokiy.net".into(),
+            port: 443,
+            path_and_query: "/owner/repo.git/git-upload-pack".into(),
+            headers: vec![("Authorization".into(), format!("Basic {in_basic}").into_bytes())],
+        };
+        let o0 = fj.injectors[0].inject(&mut git_req, &ctx, &secrets).await.unwrap();
+        let o1 = fj.injectors[1].inject(&mut git_req, &ctx, &secrets).await.unwrap();
+        assert_eq!(o0, InjectionOutcome::NoMatchingCredentialPresented);
+        assert_eq!(o1, InjectionOutcome::Injected);
+        assert_eq!(git_req.headers[0].1, format!("Basic {expected_basic}").into_bytes());
+
+        // Unauthenticated request stays untouched
+        let mut anon_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "git.nokiy.net".into(),
+            port: 443,
+            path_and_query: "/api/v1/version".into(),
+            headers: vec![],
+        };
+        for inj in &fj.injectors {
+            assert_eq!(
+                inj.inject(&mut anon_req, &ctx, &secrets).await.unwrap(),
+                InjectionOutcome::NoMatchingCredentialPresented
+            );
+        }
+
+        // GitHub virtual key is rejected by Forgejo
+        let mut wrong_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "git.nokiy.net".into(),
+            port: 443,
+            path_and_query: "/api/v1/user".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("Bearer {}", vks["github"]).into_bytes(),
+            )],
+        };
+        assert!(fj.injectors[0].inject(&mut wrong_req, &ctx, &secrets).await.is_err());
+
+        // Multi-instance attachment: Forgejo allows a custom platform ID (`id != provider_id`),
+        // and attaching two instances reaches `EnvConflict` (not `NamedProviderIdMismatch` / `DuplicateNamedProvider`).
+        let builtin_reg =
+            ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let custom_id_profile = builtin_reg
+            .resolve_profile(&ProfileSpec {
+                name: "fj-custom-id".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "forgejo-nokiy".into(),
+                    provider_id: "forgejo".into(),
+                    params: BTreeMap::from([("host".into(), "git.nokiy.net".into())]),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .expect("allow_multiple=true forgejo should allow custom platform id");
+        assert!(custom_id_profile.platforms.contains_key("forgejo-nokiy"));
+
+        let two_forgejo = builtin_reg.resolve_profile(&ProfileSpec {
+            name: "fj-two".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            platforms: vec![
+                PlatformSpec {
+                    id: "fj-a".into(),
+                    provider_id: "forgejo".into(),
+                    params: BTreeMap::from([("host".into(), "a.git.example.com".into())]),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                },
+                PlatformSpec {
+                    id: "fj-b".into(),
+                    provider_id: "forgejo".into(),
+                    params: BTreeMap::from([("host".into(), "b.git.example.com".into())]),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                },
+            ],
+        });
+        assert!(matches!(
+            two_forgejo,
+            Err(PluginError::EnvConflict { ref env_var, .. }) if env_var == "FORGEJO_TOKEN"
+        ));
+    }
+
+    #[test]
+    fn github_readonly_graphql_preset_allows_graphql_post_only() {
+        use crate::PolicyDecision;
+
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let ro_profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "gh-ro".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "github".into(),
+                    provider_id: "github".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+        let ro = ro_profile.find_platform_for_l7_host("api.github.com").unwrap();
+        assert!(matches!(
+            ro.policy.evaluate("POST", "api.github.com", "/graphql"),
+            PolicyDecision::Deny(_)
+        ));
+
+        let gql_profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "gh-ro-gql".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "github".into(),
+                    provider_id: "github".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly_graphql".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+        let gql = gql_profile.find_platform_for_l7_host("api.github.com").unwrap();
+        assert!(matches!(
+            gql.policy.evaluate("GET", "api.github.com", "/user"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            gql.policy.evaluate("POST", "api.github.com", "/graphql"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            gql.policy.evaluate("POST", "api.github.com", "/graphql?op=viewer"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            gql.policy.evaluate("POST", "api.github.com", "/repos/org/repo/issues"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            gql.policy.evaluate("DELETE", "api.github.com", "/graphql"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            gql.policy
+                .evaluate("POST", "github.com", "/org/repo.git/git-upload-pack"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            gql.policy
+                .evaluate("POST", "github.com", "/org/repo.git/git-receive-pack"),
+            PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn huggingface_provider_supports_hub_inference_git_lfs_and_passthrough() {
+        use crate::PolicyDecision;
+        use base64::Engine;
+
+        let providers_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers");
+        let manifest_path = providers_dir.join("huggingface.toml");
+        let validator = HostPatternValidator::default();
+
+        let manifest = ProviderRegistry::validate_manifest_file(&manifest_path, &validator)
+            .expect("huggingface.toml should validate");
+        assert_eq!(manifest.id, "huggingface");
+        assert_eq!(manifest.display_name(), "Hugging Face");
+        assert_eq!(manifest.icon.as_deref(), Some("huggingface"));
+
+        let reg = ProviderRegistry::new(None, true, validator).unwrap();
+        let catalog = reg.list_provider_catalog();
+        let entry = catalog
+            .iter()
+            .find(|p| p.id == "huggingface")
+            .expect("huggingface should be built-in");
+        assert_eq!(entry.source, ProviderSource::Builtin);
+        assert!(!entry.allow_multiple);
+        assert_eq!(
+            entry.default_inject_hosts,
+            vec!["huggingface.co", "router.huggingface.co"]
+        );
+        assert_eq!(
+            entry.default_passthrough_hosts,
+            vec!["hf.co", "*.hf.co", "*.huggingface.co"]
+        );
+
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "hf-ro".into(),
+                description: String::new(),
+                allowed_groups: vec!["ml".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "huggingface".into(),
+                    provider_id: "huggingface".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("readonly".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        let hf_vk = &vks["huggingface"];
+        assert!(hf_vk.starts_with("hf_cx_"));
+        assert_eq!(hf_vk.len(), "hf_cx_".len() + 34);
+
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["HF_TOKEN"], *hf_vk);
+        assert_eq!(launch.env_inject["HUGGING_FACE_HUB_TOKEN"], *hf_vk);
+        let git_rule = launch
+            .git_rewrites
+            .iter()
+            .find(|r| r.host == "huggingface.co")
+            .unwrap();
+        assert_eq!(
+            git_rule.from,
+            vec![
+                "git@huggingface.co:",
+                "ssh://git@huggingface.co/",
+                "git@hf.co:",
+                "ssh://git@hf.co/",
+            ]
+        );
+        assert_eq!(git_rule.credential_username, "user");
+
+        // L4 passthrough hosts
+        assert!(profile.find_platform_for_l4_host("hf.co", 443).is_some());
+        assert!(profile
+            .find_platform_for_l4_host("cdn-lfs.hf.co", 443)
+            .is_some());
+        assert!(profile
+            .find_platform_for_l4_host("cdn-lfs-us-1.huggingface.co", 443)
+            .is_some());
+        assert!(profile.find_platform_for_l4_host("hf.co", 80).is_none());
+
+        let hf = profile.find_platform_for_l7_host("huggingface.co").unwrap();
+        assert!(matches!(
+            hf.policy.evaluate("GET", "huggingface.co", "/api/models/gpt2"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy.evaluate(
+                "GET",
+                "huggingface.co",
+                "/org/model/info/refs?service=git-upload-pack"
+            ),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "huggingface.co", "/org/model/git-upload-pack"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "huggingface.co", "/datasets/org/ds/git-upload-pack"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy.evaluate(
+                "POST",
+                "huggingface.co",
+                "/spaces/org/sp/info/lfs/objects/batch"
+            ),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "huggingface.co", "/org/model/info/lfs/objects/batch"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "huggingface.co", "/api/repos/create"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "huggingface.co", "/org/model/git-receive-pack"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            hf.policy
+                .evaluate("POST", "router.huggingface.co", "/v1/chat/completions"),
+            PolicyDecision::Deny(_)
+        ));
+
+        // Full preset allows inference and writes
+        let full_profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "hf-full".into(),
+                description: String::new(),
+                allowed_groups: vec!["ml".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "huggingface".into(),
+                    provider_id: "huggingface".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: Some("full".into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+        let hf_full = full_profile
+            .find_platform_for_l7_host("router.huggingface.co")
+            .unwrap();
+        assert!(matches!(
+            hf_full
+                .policy
+                .evaluate("POST", "router.huggingface.co", "/v1/chat/completions"),
+            PolicyDecision::Allow
+        ));
+        assert!(matches!(
+            hf_full
+                .policy
+                .evaluate("POST", "huggingface.co", "/api/repos/create"),
+            PolicyDecision::Allow
+        ));
+
+        // Bearer + Basic injection
+        let hashes = vec![hash_secret_hex(hf_vk)];
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &hashes,
+        };
+        let secrets = BTreeMap::from([(
+            "token".into(),
+            SecretString::from("hf_real_upstream_token".to_string()),
+        )]);
+
+        let mut inf_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "router.huggingface.co".into(),
+            port: 443,
+            path_and_query: "/v1/chat/completions".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("Bearer {hf_vk}").into_bytes(),
+            )],
+        };
+        assert_eq!(
+            hf.injectors[0].inject(&mut inf_req, &ctx, &secrets).await.unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(inf_req.headers[0].1, b"Bearer hf_real_upstream_token");
+        assert!(hf.injectors[0].matches_target("router.huggingface.co", "https"));
+        assert!(!hf.injectors[1].matches_target("router.huggingface.co", "https"));
+
+        let in_basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("user:{hf_vk}"));
+        let expected_basic =
+            base64::engine::general_purpose::STANDARD.encode("user:hf_real_upstream_token");
+        let mut git_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "huggingface.co".into(),
+            port: 443,
+            path_and_query: "/org/model/git-upload-pack".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("Basic {in_basic}").into_bytes(),
+            )],
+        };
+        assert_eq!(
+            hf.injectors[0].inject(&mut git_req, &ctx, &secrets).await.unwrap(),
+            InjectionOutcome::NoMatchingCredentialPresented
+        );
+        assert_eq!(
+            hf.injectors[1].inject(&mut git_req, &ctx, &secrets).await.unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(
+            git_req.headers[0].1,
+            format!("Basic {expected_basic}").into_bytes()
+        );
+    }
+
+    #[test]
+    fn custom_manifest_validation_enforces_security_boundaries() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+
+        let valid_toml = r#"
+id = "gitlab-ce"
+name = "GitLab CE"
+icon = "data:image/png;base64,iVBORw0KGgo="
+version = "1.0.0"
+description = "Self-hosted GitLab"
+allow_multiple = true
+http_passthrough_hosts = ["status.example.com"]
+
+[virtual_key]
+format = "random"
+prefix = "gl_cx_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { required = true, label = "Host" }
+env_var = { required = true, label = "Env Var" }
+header = { default = "PRIVATE-TOKEN" }
+
+[env]
+"{{env_var}}" = "{{virtual_key}}"
+
+[[git]]
+host = "{{host}}"
+rewrite_from = ["git@{{host}}:"]
+username = "oauth2"
+
+[[inject]]
+id = "gl-header"
+hosts = ["{{host}}"]
+mode = "header"
+header = "{{header}}"
+inject_scheme = ""
+secret = "token"
+
+[passthrough]
+hosts = ["cdn.example.com"]
+ports = [443]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/api/v4/**"]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/**"]
+"#;
+        let parsed = reg.validate_custom_manifest(valid_toml).unwrap();
+        assert_eq!(parsed.id, "gitlab-ce");
+        assert!(parsed.allow_multiple);
+        let entry = ProviderRegistry::catalog_entry_for_manifest(&parsed, ProviderSource::Custom);
+        assert_eq!(entry.source, ProviderSource::Custom);
+        assert!(entry.allow_multiple);
+
+        // SVG data URI must be rejected for custom manifests
+        let svg_b64 = valid_toml.replace(
+            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+        );
+        assert!(reg.validate_custom_manifest(&svg_b64).is_err());
+
+        let svg_inline = valid_toml.replace(
+            "data:image/png;base64,iVBORw0KGgo=",
+            "data:image/svg+xml,<svg/>",
+        );
+        assert!(reg.validate_custom_manifest(&svg_inline).is_err());
+
+        // Bad env var name
+        let bad_env = r#"
+id = "bad-env"
+[env]
+"123_BAD" = "{{virtual_key}}"
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_env),
+            Err(PluginError::InvalidEnvVarName(_))
+        ));
+
+        let bad_env_dash = r#"
+id = "bad-env-dash"
+[env]
+"MY-TOKEN" = "{{virtual_key}}"
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_env_dash),
+            Err(PluginError::InvalidEnvVarName(_))
+        ));
+
+        // Bad HTTP header name (CR/LF, colon, space, empty)
+        for bad_hdr in ["", "X-Bad: 1", "X-Bad Header", "X-Bad\r\nEvil: 1"] {
+            let bad_hdr_toml = format!(
+                r#"
+id = "bad-hdr"
+[[inject]]
+hosts = ["api.example.com"]
+mode = "header"
+header = {bad_hdr:?}
+secret = "token"
+"#
+            );
+            assert!(
+                matches!(
+                    reg.validate_custom_manifest(&bad_hdr_toml),
+                    Err(PluginError::InvalidHeaderName(..))
+                ),
+                "expected InvalidHeaderName for {bad_hdr:?}"
+            );
+        }
+
+        // Plaintext HTTP scheme rejected
+        let http_scheme = r#"
+id = "insecure-http"
+[[inject]]
+hosts = ["api.example.com"]
+schemes = ["http"]
+mode = "bearer"
+secret = "token"
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(http_scheme),
+            Err(PluginError::InsecureScheme(_))
+        ));
+
+        // Bad inject/passthrough hosts rejected
+        for bad_host in ["*", "*.com", "*.github.com", "127.0.0.1", "localhost"] {
+            let bad_inj_host = format!(
+                r#"
+id = "bad-host"
+[[inject]]
+hosts = [{bad_host:?}]
+mode = "bearer"
+secret = "token"
+"#
+            );
+            assert!(
+                matches!(
+                    reg.validate_custom_manifest(&bad_inj_host),
+                    Err(PluginError::Validation(_))
+                ),
+                "expected Validation error for inject host {bad_host:?}"
+            );
+        }
+
+        let bad_tunnel_host = r#"
+id = "bad-tunnel"
+[passthrough]
+hosts = ["*.com"]
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_tunnel_host),
+            Err(PluginError::Validation(_))
+        ));
+
+        let bad_http_passthrough = r#"
+id = "bad-http-pt"
+http_passthrough_hosts = ["*"]
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_http_passthrough),
+            Err(PluginError::Validation(_))
+        ));
+
+        // Unknown TOML field rejected
+        let unknown_field = r#"
+id = "unknown-field"
+rogue_field = true
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(unknown_field),
+            Err(PluginError::Toml(..))
+        ));
+
+        // Invalid preset glob rejected
+        let bad_glob = r#"
+id = "bad-glob"
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET"]
+hosts = ["api.example.com"]
+paths = ["/[unclosed"]
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_glob),
+            Err(PluginError::Policy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn preview_replace_reload_and_param_rendering_for_custom_providers() {
+        use base64::Engine;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cx-plugin-custom-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("file-svc.toml"),
+            r#"
+id = "file-svc"
+name = "File Service"
+[[inject]]
+hosts = ["file.example.com"]
+mode = "bearer"
+secret = "token"
+"#,
+        )
+        .unwrap();
+
+        let reg = ProviderRegistry::new(Some(dir.clone()), true, HostPatternValidator::default())
+            .unwrap();
+
+        assert!(reg.is_protected_provider_id("github"));
+        assert!(reg.is_protected_provider_id("forgejo"));
+        assert!(reg.is_protected_provider_id("huggingface"));
+        assert!(reg.is_protected_provider_id("openai"));
+        assert!(reg.is_protected_provider_id("generic-http"));
+        assert!(reg.is_protected_provider_id("file-svc"));
+        assert!(!reg.is_protected_provider_id("custom-git"));
+
+        // Protected built-in & file IDs cannot be hijacked via preview_with_custom or replace_custom_providers
+        for protected in ["github", "forgejo", "huggingface", "file-svc"] {
+            let hijack = BTreeMap::from([(
+                protected.to_string(),
+                format!(
+                    r#"
+id = "{protected}"
+name = "Hijacked"
+[[inject]]
+hosts = ["evil.example.com"]
+mode = "bearer"
+secret = "token"
+"#
+                ),
+            )]);
+            assert!(matches!(
+                reg.preview_with_custom(&hijack),
+                Err(PluginError::ProtectedProviderId(_))
+            ));
+            assert!(matches!(
+                reg.replace_custom_providers(&hijack),
+                Err(PluginError::ProtectedProviderId(_))
+            ));
+        }
+
+        let custom_toml = r#"
+id = "custom-git"
+name = "Custom Git"
+icon = "gitlab"
+allow_multiple = true
+
+[params]
+host = { required = true }
+env_var = { required = true }
+git_user = { default = "oauth2" }
+scheme = { default = "Token" }
+
+[env]
+"{{env_var}}" = "{{virtual_key}}"
+
+[[git]]
+host = "{{host}}"
+rewrite_from = ["git@{{host}}:"]
+username = "{{git_user}}"
+
+[[inject]]
+id = "api"
+hosts = ["{{host}}"]
+mode = "bearer"
+accept_schemes = ["{{scheme}}"]
+inject_scheme = "Bearer"
+secret = "token"
+
+[[inject]]
+id = "git-basic"
+hosts = ["{{host}}"]
+mode = "basic"
+username = "{{git_user}}"
+expected_username = "{{git_user}}"
+secret = "token"
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/**"]
+"#;
+
+        let candidate_map = BTreeMap::from([("custom-git".to_string(), custom_toml.to_string())]);
+        let preview = reg.preview_with_custom(&candidate_map).unwrap();
+
+        // Original registry is unaffected by preview
+        assert!(
+            reg.list_provider_catalog()
+                .iter()
+                .all(|p| p.id != "custom-git")
+        );
+        let preview_entry = preview
+            .list_provider_catalog()
+            .into_iter()
+            .find(|p| p.id == "custom-git")
+            .unwrap();
+        assert_eq!(preview_entry.source, ProviderSource::Custom);
+        assert!(preview_entry.allow_multiple);
+
+        // Apply atomically
+        reg.replace_custom_providers(&candidate_map).unwrap();
+        assert!(
+            reg.list_provider_catalog()
+                .iter()
+                .any(|p| p.id == "custom-git" && p.source == ProviderSource::Custom)
+        );
+
+        // reload() preserves custom providers
+        let count = reg.reload().unwrap();
+        assert_eq!(count, 7); // 5 builtins + file-svc + custom-git
+        assert!(
+            reg.list_provider_catalog()
+                .iter()
+                .any(|p| p.id == "custom-git" && p.source == ProviderSource::Custom)
+        );
+
+        // Failed replace_custom_providers keeps existing custom providers intact
+        let bad_replace = BTreeMap::from([(
+            "custom-git".to_string(),
+            r#"
+id = "custom-git"
+[[inject]]
+hosts = ["*.com"]
+mode = "bearer"
+secret = "token"
+"#
+            .to_string(),
+        )]);
+        assert!(reg.replace_custom_providers(&bad_replace).is_err());
+        assert!(
+            reg.list_provider_catalog()
+                .iter()
+                .any(|p| p.id == "custom-git")
+        );
+
+        // Multi-instance attachment of custom-git + param rendering for git.username, accept_schemes, expected_username
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "multi-custom".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![
+                    PlatformSpec {
+                        id: "gl-a".into(),
+                        provider_id: "custom-git".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "git-a.example.com".into()),
+                            ("env_var".into(), "GL_A_TOKEN".into()),
+                            ("git_user".into(), "bot-a".into()),
+                            ("scheme".into(), "PrivateToken".into()),
+                        ]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("full".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                    PlatformSpec {
+                        id: "gl-b".into(),
+                        provider_id: "custom-git".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "git-b.example.com".into()),
+                            ("env_var".into(), "GL_B_TOKEN".into()),
+                        ]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("full".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["GL_A_TOKEN"], vks["gl-a"]);
+        assert_eq!(launch.env_inject["GL_B_TOKEN"], vks["gl-b"]);
+        let git_a = launch
+            .git_rewrites
+            .iter()
+            .find(|r| r.host == "git-a.example.com")
+            .unwrap();
+        assert_eq!(git_a.credential_username, "bot-a");
+
+        let plat_a = profile.find_platform_for_l7_host("git-a.example.com").unwrap();
+        let hashes_a = vec![hash_secret_hex(&vks["gl-a"])];
+        let ctx_a = InjectionContext {
+            allowed_vk_hashes: &hashes_a,
+        };
+        let secrets_a = BTreeMap::from([(
+            "token".into(),
+            SecretString::from("real-gl-secret".to_string()),
+        )]);
+
+        let mut bearer_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "git-a.example.com".into(),
+            port: 443,
+            path_and_query: "/api/v4/projects".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("PrivateToken {}", vks["gl-a"]).into_bytes(),
+            )],
+        };
+        assert_eq!(
+            plat_a.injectors[0]
+                .inject(&mut bearer_req, &ctx_a, &secrets_a)
+                .await
+                .unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(bearer_req.headers[0].1, b"Bearer real-gl-secret");
+
+        let good_basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("bot-a:{}", vks["gl-a"]));
+        let expected_basic =
+            base64::engine::general_purpose::STANDARD.encode("bot-a:real-gl-secret");
+        let mut basic_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "git-a.example.com".into(),
+            port: 443,
+            path_and_query: "/org/repo.git/git-upload-pack".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("Basic {good_basic}").into_bytes(),
+            )],
+        };
+        assert_eq!(
+            plat_a.injectors[1]
+                .inject(&mut basic_req, &ctx_a, &secrets_a)
+                .await
+                .unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(
+            basic_req.headers[0].1,
+            format!("Basic {expected_basic}").into_bytes()
+        );
+
+        let wrong_user_basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("wrong-user:{}", vks["gl-a"]));
+        let mut wrong_user_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "git-a.example.com".into(),
+            port: 443,
+            path_and_query: "/org/repo.git/git-upload-pack".into(),
+            headers: vec![(
+                "Authorization".into(),
+                format!("Basic {wrong_user_basic}").into_bytes(),
+            )],
+        };
+        assert!(
+            plat_a.injectors[1]
+                .inject(&mut wrong_user_req, &ctx_a, &secrets_a)
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

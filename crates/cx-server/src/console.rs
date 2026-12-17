@@ -1,17 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use cx_crypto::{generate_random_token, hash_secret_hex};
 use cx_plugin::{
-    PlatformSpec, PolicyRuleConfig, ProfileSpec, ProviderCatalogEntry, ResolvedProfile,
-    SecretBinding, SecretScope,
+    PlatformSpec, PolicyRuleConfig, ProfileSpec, ProviderCatalogEntry, ProviderManifest,
+    ProviderRegistry, ProviderSource, ResolvedProfile, SecretBinding, SecretScope,
 };
 use cx_protocol::DefaultRouteAction;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,8 @@ use crate::controlplane::{
     authenticate_request, build_cookie, check_console_csrf, extract_cookie, is_https_external_url,
 };
 use crate::store::{
-    AuditEntry, AuditFilter, AuthPrincipal, CliLoginRecord, SecretMeta, StoreError, StoredProfile,
+    AuditEntry, AuditFilter, AuthPrincipal, CliLoginRecord, SecretMeta, StoreError,
+    StoredCustomProvider, StoredProfile,
 };
 
 type ApiError = (StatusCode, String);
@@ -37,6 +38,18 @@ pub fn router() -> Router<Arc<ControlPlaneState>> {
         .route("/v1/console/auth/oidc/start", get(oidc_start))
         .route("/v1/console/auth/logout", post(logout))
         .route("/v1/console", get(context))
+        .route(
+            "/v1/console/providers",
+            get(list_custom_providers).post(create_custom_provider),
+        )
+        .route(
+            "/v1/console/providers/validate",
+            post(validate_custom_provider),
+        )
+        .route(
+            "/v1/console/providers/{id}",
+            put(update_custom_provider).delete(delete_custom_provider),
+        )
         .route("/v1/console/profiles", post(create_profile))
         .route(
             "/v1/console/profiles/{profile}",
@@ -694,10 +707,6 @@ async fn create_profile(
         platforms: input.platforms,
     };
     validate_profile_limits(&spec)?;
-    let resolved = state
-        .registry
-        .resolve_profile(&spec)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
 
     let revision = Uuid::new_v4().to_string();
     let actor = principal.user.email.clone();
@@ -706,6 +715,10 @@ async fn create_profile(
 
     let (stored, resolved_arc) = {
         let _guard = state.profile_write.lock().await;
+        let resolved = state
+            .registry
+            .resolve_profile(&spec)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         let Some(stored) = state
             .store
             .create_profile(&spec, &revision, &actor)
@@ -780,10 +793,6 @@ async fn update_profile(
         platforms: input.platforms,
     };
     validate_profile_limits(&spec)?;
-    let resolved = state
-        .registry
-        .resolve_profile(&spec)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
 
     let new_revision = Uuid::new_v4().to_string();
     let actor = principal.user.email.clone();
@@ -801,6 +810,10 @@ async fn update_profile(
         {
             return Err((StatusCode::NOT_FOUND, "profile not found".into()));
         }
+        let resolved = state
+            .registry
+            .resolve_profile(&spec)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         let Some(stored) = state
             .store
             .update_profile(&spec, &input.revision, &new_revision, &actor)
@@ -858,6 +871,451 @@ async fn delete_profile(
     let mut next = (**state.profiles.load()).clone();
     next.remove(&profile_name);
     state.profiles.store(Arc::new(next));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+const MAX_CUSTOM_MANIFEST_BYTES: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomProviderInput {
+    manifest_toml: String,
+}
+
+#[derive(Serialize)]
+struct ValidateCustomProviderResponse {
+    catalog_entry: ProviderCatalogEntry,
+}
+
+#[derive(Serialize)]
+struct CustomProviderDetail {
+    id: String,
+    name: String,
+    icon: Option<String>,
+    version: String,
+    description: String,
+    allow_multiple: bool,
+    manifest_toml: String,
+    updated_by: String,
+    updated_at: i64,
+    created_at: i64,
+    used_by_profiles: Vec<String>,
+    catalog_entry: ProviderCatalogEntry,
+}
+
+fn map_plugin_api_error(error: cx_plugin::PluginError) -> ApiError {
+    match error {
+        cx_plugin::PluginError::ProtectedProviderId(_) => {
+            (StatusCode::CONFLICT, error.to_string())
+        }
+        other => (StatusCode::BAD_REQUEST, other.to_string()),
+    }
+}
+
+fn validate_custom_toml_and_id(
+    registry: &ProviderRegistry,
+    raw_toml: &str,
+) -> Result<ProviderManifest, ApiError> {
+    if raw_toml.len() > MAX_CUSTOM_MANIFEST_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "manifest_toml exceeds maximum size of {} bytes",
+                MAX_CUSTOM_MANIFEST_BYTES
+            ),
+        ));
+    }
+    let manifest = registry
+        .validate_custom_manifest(raw_toml)
+        .map_err(map_plugin_api_error)?;
+    if registry.is_protected_provider_id(&manifest.id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "provider id '{}' is reserved by a built-in or file provider",
+                manifest.id
+            ),
+        ));
+    }
+    if manifest.id == "validate" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider id 'validate' is reserved".into(),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn build_used_by_index(profiles: &[StoredProfile]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for profile in profiles {
+        for platform in &profile.spec.platforms {
+            map.entry(platform.provider_id.clone())
+                .or_default()
+                .insert(profile.spec.name.clone());
+        }
+    }
+    map.into_iter()
+        .map(|(provider_id, names)| (provider_id, names.into_iter().collect()))
+        .collect()
+}
+
+fn build_valid_custom_map(
+    registry: &ProviderRegistry,
+    existing: &[StoredCustomProvider],
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for cp in existing {
+        if registry.is_protected_provider_id(&cp.id) {
+            tracing::error!(
+                provider_id = %cp.id,
+                "skipping stored custom provider conflicting with built-in or file provider"
+            );
+            continue;
+        }
+        match registry.validate_custom_manifest(&cp.manifest_toml) {
+            Ok(manifest) if manifest.id == cp.id => {
+                map.insert(cp.id.clone(), cp.manifest_toml.clone());
+            }
+            Ok(manifest) => {
+                tracing::error!(
+                    stored_id = %cp.id,
+                    manifest_id = %manifest.id,
+                    "skipping stored custom provider with mismatched manifest id"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    provider_id = %cp.id,
+                    %error,
+                    "skipping invalid stored custom provider"
+                );
+            }
+        }
+    }
+    map
+}
+
+fn build_custom_provider_detail(
+    stored: StoredCustomProvider,
+    catalog_entry: ProviderCatalogEntry,
+    used_by_profiles: Vec<String>,
+) -> CustomProviderDetail {
+    CustomProviderDetail {
+        id: stored.id,
+        name: catalog_entry.name.clone(),
+        icon: catalog_entry.icon.clone(),
+        version: catalog_entry.version.clone(),
+        description: catalog_entry.description.clone(),
+        allow_multiple: catalog_entry.allow_multiple,
+        manifest_toml: stored.manifest_toml,
+        updated_by: stored.updated_by,
+        updated_at: stored.updated_at,
+        created_at: stored.created_at,
+        used_by_profiles,
+        catalog_entry,
+    }
+}
+
+async fn preview_and_resolve_profiles(
+    state: &ControlPlaneState,
+    candidate_map: &BTreeMap<String, String>,
+) -> Result<(Vec<StoredProfile>, BTreeMap<String, Arc<ResolvedProfile>>), ApiError> {
+    let candidate_registry = state
+        .registry
+        .preview_with_custom(candidate_map)
+        .map_err(map_plugin_api_error)?;
+
+    let stored_profiles = state.store.list_profiles().await.map_err(store_error)?;
+    let mut resolved_map = BTreeMap::new();
+    for stored in &stored_profiles {
+        let resolved = candidate_registry.resolve_profile(&stored.spec).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "custom provider change breaks existing profile '{}': {e}",
+                    stored.spec.name
+                ),
+            )
+        })?;
+        resolved_map.insert(resolved.name.clone(), Arc::new(resolved));
+    }
+    Ok((stored_profiles, resolved_map))
+}
+
+fn commit_custom_providers(
+    state: &ControlPlaneState,
+    candidate_map: &BTreeMap<String, String>,
+    next_profiles: BTreeMap<String, Arc<ResolvedProfile>>,
+) -> Result<(), ApiError> {
+    state
+        .registry
+        .replace_custom_providers(candidate_map)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    state.profiles.store(Arc::new(next_profiles));
+    Ok(())
+}
+
+async fn list_custom_providers(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CustomProviderDetail>>, ApiError> {
+    let _ = require_admin(&state, &headers).await?;
+    let stored_providers = state
+        .store
+        .list_custom_providers()
+        .await
+        .map_err(store_error)?;
+    let stored_profiles = state.store.list_profiles().await.map_err(store_error)?;
+    let used_by_index = build_used_by_index(&stored_profiles);
+
+    let active_catalog: HashMap<String, ProviderCatalogEntry> = state
+        .registry
+        .list_provider_catalog()
+        .into_iter()
+        .filter(|entry| entry.source == ProviderSource::Custom)
+        .map(|entry| (entry.id.clone(), entry))
+        .collect();
+
+    let mut out = Vec::with_capacity(stored_providers.len());
+    for stored in stored_providers {
+        let catalog_entry = if let Some(entry) = active_catalog.get(&stored.id) {
+            entry.clone()
+        } else {
+            match state.registry.validate_custom_manifest(&stored.manifest_toml) {
+                Ok(manifest) => {
+                    ProviderRegistry::catalog_entry_for_manifest(&manifest, ProviderSource::Custom)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        provider_id = %stored.id,
+                        %error,
+                        "stored custom provider failed validation; parsing fallback entry"
+                    );
+                    let Ok(mut manifest) = toml::from_str::<ProviderManifest>(&stored.manifest_toml) else {
+                        continue;
+                    };
+                    manifest.icon = None;
+                    ProviderRegistry::catalog_entry_for_manifest(&manifest, ProviderSource::Custom)
+                }
+            }
+        };
+        let used_by_profiles = used_by_index.get(&stored.id).cloned().unwrap_or_default();
+        out.push(build_custom_provider_detail(
+            stored,
+            catalog_entry,
+            used_by_profiles,
+        ));
+    }
+
+    Ok(Json(out))
+}
+
+async fn validate_custom_provider(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(input): Json<CustomProviderInput>,
+) -> Result<Json<ValidateCustomProviderResponse>, ApiError> {
+    let _ = require_admin(&state, &headers).await?;
+    let manifest = validate_custom_toml_and_id(&state.registry, &input.manifest_toml)?;
+    let catalog_entry =
+        ProviderRegistry::catalog_entry_for_manifest(&manifest, ProviderSource::Custom);
+    Ok(Json(ValidateCustomProviderResponse { catalog_entry }))
+}
+
+async fn create_custom_provider(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Json(input): Json<CustomProviderInput>,
+) -> Result<(StatusCode, Json<CustomProviderDetail>), ApiError> {
+    let principal = require_admin(&state, &headers).await?;
+    let manifest = validate_custom_toml_and_id(&state.registry, &input.manifest_toml)?;
+    let catalog_entry =
+        ProviderRegistry::catalog_entry_for_manifest(&manifest, ProviderSource::Custom);
+
+    let _guard = state.profile_write.lock().await;
+    let existing = state
+        .store
+        .list_custom_providers()
+        .await
+        .map_err(store_error)?;
+    if existing.iter().any(|cp| cp.id == manifest.id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("custom provider '{}' already exists", manifest.id),
+        ));
+    }
+
+    let mut candidate_map = build_valid_custom_map(&state.registry, &existing);
+    candidate_map.insert(manifest.id.clone(), input.manifest_toml.clone());
+
+    let (stored_profiles, next_profiles) =
+        preview_and_resolve_profiles(&state, &candidate_map).await?;
+    let used_by_profiles = build_used_by_index(&stored_profiles)
+        .remove(&manifest.id)
+        .unwrap_or_default();
+
+    let Some(stored) = state
+        .store
+        .create_custom_provider(&manifest.id, &input.manifest_toml, &principal.user.email)
+        .await
+        .map_err(store_error)?
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("custom provider '{}' already exists", manifest.id),
+        ));
+    };
+
+    commit_custom_providers(&state, &candidate_map, next_profiles)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(build_custom_provider_detail(
+            stored,
+            catalog_entry,
+            used_by_profiles,
+        )),
+    ))
+}
+
+async fn update_custom_provider(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<CustomProviderInput>,
+) -> Result<Json<CustomProviderDetail>, ApiError> {
+    let principal = require_admin(&state, &headers).await?;
+    if state.registry.is_protected_provider_id(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "provider '{}' is a protected built-in or file provider",
+                id
+            ),
+        ));
+    }
+    let manifest = validate_custom_toml_and_id(&state.registry, &input.manifest_toml)?;
+    if manifest.id != id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "manifest id '{}' does not match path provider id '{}'",
+                manifest.id, id
+            ),
+        ));
+    }
+    let catalog_entry =
+        ProviderRegistry::catalog_entry_for_manifest(&manifest, ProviderSource::Custom);
+
+    let _guard = state.profile_write.lock().await;
+    let existing = state
+        .store
+        .list_custom_providers()
+        .await
+        .map_err(store_error)?;
+    if !existing.iter().any(|cp| cp.id == id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("custom provider '{}' not found", id),
+        ));
+    }
+
+    let mut candidate_map = build_valid_custom_map(&state.registry, &existing);
+    candidate_map.insert(id.clone(), input.manifest_toml.clone());
+
+    let (stored_profiles, next_profiles) =
+        preview_and_resolve_profiles(&state, &candidate_map).await?;
+    let used_by_profiles = build_used_by_index(&stored_profiles)
+        .remove(&id)
+        .unwrap_or_default();
+
+    let Some(stored) = state
+        .store
+        .update_custom_provider(&id, &input.manifest_toml, &principal.user.email)
+        .await
+        .map_err(store_error)?
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("custom provider '{}' not found", id),
+        ));
+    };
+
+    commit_custom_providers(&state, &candidate_map, next_profiles)?;
+
+    Ok(Json(build_custom_provider_detail(
+        stored,
+        catalog_entry,
+        used_by_profiles,
+    )))
+}
+
+async fn delete_custom_provider(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = require_admin(&state, &headers).await?;
+    if state.registry.is_protected_provider_id(&id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "provider '{}' is a protected built-in or file provider",
+                id
+            ),
+        ));
+    }
+
+    let _guard = state.profile_write.lock().await;
+    let existing = state
+        .store
+        .list_custom_providers()
+        .await
+        .map_err(store_error)?;
+    if !existing.iter().any(|cp| cp.id == id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("custom provider '{}' not found", id),
+        ));
+    }
+
+    let stored_profiles = state.store.list_profiles().await.map_err(store_error)?;
+    let blocking_profiles: Vec<String> = stored_profiles
+        .iter()
+        .filter(|prof| prof.spec.platforms.iter().any(|plat| plat.provider_id == id))
+        .map(|prof| prof.spec.name.clone())
+        .collect();
+    if !blocking_profiles.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "custom provider '{}' is attached to profile(s): {}",
+                id,
+                blocking_profiles.join(", ")
+            ),
+        ));
+    }
+
+    let mut candidate_map = build_valid_custom_map(&state.registry, &existing);
+    candidate_map.remove(&id);
+
+    let (_, next_profiles) = preview_and_resolve_profiles(&state, &candidate_map).await?;
+
+    let deleted = state
+        .store
+        .delete_custom_provider(&id)
+        .await
+        .map_err(store_error)?;
+    if !deleted {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("custom provider '{}' not found", id),
+        ));
+    }
+
+    commit_custom_providers(&state, &candidate_map, next_profiles)?;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1375,5 +1833,716 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             .await
             .unwrap();
         assert_eq!(after_logout.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    struct CustomProviderTestEnv {
+        base_url: String,
+        admin_token: String,
+        member_token: String,
+        scoped_admin_token: String,
+        state: Arc<ControlPlaneState>,
+    }
+
+    async fn spawn_custom_provider_test_server(
+        providers_dir: Option<std::path::PathBuf>,
+    ) -> CustomProviderTestEnv {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let external_url = format!("http://{addr}");
+
+        let cipher = EnvelopeCipher::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([5u8; 32]),
+        )
+        .unwrap();
+        let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(Some(cipher)));
+        let registry = ProviderRegistry::new(
+            providers_dir,
+            true,
+            HostPatternValidator {
+                allow_private_targets: false,
+                allow_apex_wildcard: false,
+            },
+        )
+        .unwrap();
+
+        let admin = store
+            .upsert_user(
+                "https://idp.example.com",
+                "admin-sub",
+                "admin@example.com",
+                "Admin User",
+                None,
+                &["cx-admins".into(), "eng".into()],
+            )
+            .await
+            .unwrap();
+        let member = store
+            .upsert_user(
+                "https://idp.example.com",
+                "member-sub",
+                "member@example.com",
+                "Member User",
+                None,
+                &["eng".into()],
+            )
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let admin_token = "cx_at_custom_admin".to_string();
+        let member_token = "cx_at_custom_member".to_string();
+        let scoped_admin_token = "cx_pat_custom_scoped_admin".to_string();
+        store
+            .insert_access_token(&admin.id, "admin-cli", &admin_token, None, now + 3600)
+            .await
+            .unwrap();
+        store
+            .insert_access_token(&member.id, "member-cli", &member_token, None, now + 3600)
+            .await
+            .unwrap();
+        store
+            .insert_access_token(
+                &admin.id,
+                "admin-scoped-pat",
+                &scoped_admin_token,
+                Some(&["dev".into()]),
+                now + 3600,
+            )
+            .await
+            .unwrap();
+
+        let state = Arc::new(ControlPlaneState {
+            external_url: external_url.clone(),
+            quic_public_addr: "127.0.0.1:8443".into(),
+            quic_server_name: "localhost".into(),
+            session_ttl_secs: 600,
+            trusted_proxies: vec![],
+            admin_groups: vec!["cx-admins".into()],
+            signer: SessionSigner::generate(),
+            store,
+            oidc: None,
+            profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            registry,
+            profile_write: tokio::sync::Mutex::new(()),
+        });
+
+        let app = build_router(Arc::clone(&state));
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        CustomProviderTestEnv {
+            base_url: external_url,
+            admin_token,
+            member_token,
+            scoped_admin_token,
+            state,
+        }
+    }
+
+    fn custom_git_manifest(
+        id: &str,
+        version: &str,
+        description: &str,
+        extra_passthrough: Option<&str>,
+        include_readonly: bool,
+    ) -> String {
+        let passthrough_block = match extra_passthrough {
+            Some(host) => format!("[passthrough]\nhosts = [\"{host}\"]\nports = [443]\n"),
+            None => String::new(),
+        };
+        let readonly_block = if include_readonly {
+            r#"
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/api/v1/**"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = ["/*/*/info/refs", "/*/*/git-upload-pack"]
+"#
+        } else {
+            ""
+        };
+        format!(
+            r#"id = "{id}"
+name = "Custom Git"
+icon = "code"
+version = "{version}"
+description = "{description}"
+allow_multiple = true
+
+[virtual_key]
+format = "random"
+prefix = "cg_cx_"
+length = 32
+charset = "alnum"
+
+[params]
+host = {{ required = true, label = "Host" }}
+env_var = {{ default = "CUSTOM_GIT_TOKEN", label = "Env Var" }}
+
+[env]
+"{{{{env_var}}}}" = "{{{{virtual_key}}}}"
+
+[[git]]
+host = "{{{{host}}}}"
+rewrite_from = ["git@{{{{host}}}}:", "ssh://git@{{{{host}}}}/"]
+username = "x-access-token"
+
+[[inject]]
+id = "api-bearer"
+hosts = ["{{{{host}}}}"]
+mode = "bearer"
+accept_schemes = ["Bearer", "token"]
+inject_scheme = "Bearer"
+secret = "token"
+
+[[inject]]
+id = "git-basic"
+hosts = ["{{{{host}}}}"]
+mode = "basic"
+username = "x-access-token"
+secret = "token"
+
+{passthrough_block}
+{readonly_block}
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{{{host}}}}"]
+paths = ["/**"]
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn custom_provider_authz_validation_and_protected_ids() {
+        let providers_dir =
+            std::env::temp_dir().join(format!("cx-file-prov-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&providers_dir).unwrap();
+        std::fs::write(
+            providers_dir.join("file-only.toml"),
+            r#"id = "file-only"
+name = "File Provider"
+version = "1.0.0"
+
+[virtual_key]
+format = "random"
+prefix = "fo_cx_"
+length = 32
+charset = "alnum"
+
+[[inject]]
+id = "hdr"
+hosts = ["api.fileonly.example.com"]
+mode = "bearer"
+secret = "token"
+"#,
+        )
+        .unwrap();
+
+        let env = spawn_custom_provider_test_server(Some(providers_dir.clone())).await;
+        let client = reqwest::Client::new();
+        let valid_toml = custom_git_manifest("custom-forge", "1.0.0", "Custom Forge", None, true);
+
+        // 1. Unauthenticated -> 401
+        let unauth = client
+            .get(format!("{}/v1/console/providers", env.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Non-admin & scoped PAT -> 403 on every custom provider endpoint
+        for tok in [&env.member_token, &env.scoped_admin_token] {
+            let list_resp = client
+                .get(format!("{}/v1/console/providers", env.base_url))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(list_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let val_resp = client
+                .post(format!("{}/v1/console/providers/validate", env.base_url))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "manifest_toml": valid_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(val_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let create_resp = client
+                .post(format!("{}/v1/console/providers", env.base_url))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "manifest_toml": valid_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let update_resp = client
+                .put(format!("{}/v1/console/providers/custom-forge", env.base_url))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "manifest_toml": valid_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(update_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let delete_resp = client
+                .delete(format!("{}/v1/console/providers/custom-forge", env.base_url))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(delete_resp.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+
+        // 3. Protected built-in and file provider IDs -> 409 Conflict
+        for protected_id in ["github", "forgejo", "huggingface", "generic-http", "file-only"] {
+            let protected_toml =
+                custom_git_manifest(protected_id, "1.0.0", "Hijack attempt", None, true);
+
+            let val_resp = client
+                .post(format!("{}/v1/console/providers/validate", env.base_url))
+                .bearer_auth(&env.admin_token)
+                .json(&serde_json::json!({ "manifest_toml": protected_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                val_resp.status(),
+                reqwest::StatusCode::CONFLICT,
+                "validate should 409 for protected id {protected_id}"
+            );
+
+            let post_resp = client
+                .post(format!("{}/v1/console/providers", env.base_url))
+                .bearer_auth(&env.admin_token)
+                .json(&serde_json::json!({ "manifest_toml": protected_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                post_resp.status(),
+                reqwest::StatusCode::CONFLICT,
+                "create should 409 for protected id {protected_id}"
+            );
+
+            let put_resp = client
+                .put(format!(
+                    "{}/v1/console/providers/{protected_id}",
+                    env.base_url
+                ))
+                .bearer_auth(&env.admin_token)
+                .json(&serde_json::json!({ "manifest_toml": protected_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                put_resp.status(),
+                reqwest::StatusCode::CONFLICT,
+                "update should 409 for protected id {protected_id}"
+            );
+
+            let del_resp = client
+                .delete(format!(
+                    "{}/v1/console/providers/{protected_id}",
+                    env.base_url
+                ))
+                .bearer_auth(&env.admin_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                del_resp.status(),
+                reqwest::StatusCode::CONFLICT,
+                "delete should 409 for protected id {protected_id}"
+            );
+        }
+
+        // 4. Size cap (> 64 KiB) & manifest security validation -> 400 Bad Request
+        let oversized = format!("{valid_toml}\n# {}", "a".repeat(65 * 1024));
+        let bad_cases = [
+            ("oversized", oversized),
+            (
+                "svg_icon",
+                valid_toml.replace(
+                    "icon = \"code\"",
+                    "icon = \"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\"",
+                ),
+            ),
+            (
+                "plaintext_http",
+                valid_toml.replace("mode = \"bearer\"", "schemes = [\"http\"]\nmode = \"bearer\""),
+            ),
+            (
+                "bad_env_var",
+                valid_toml.replace("\"{{env_var}}\" = \"{{virtual_key}}\"", "\"123BAD\" = \"{{virtual_key}}\""),
+            ),
+            (
+                "bad_header",
+                valid_toml.replace(
+                    "mode = \"bearer\"",
+                    "mode = \"header\"\nheader = \"Bad Header:\"",
+                ),
+            ),
+            (
+                "private_ip_host",
+                valid_toml.replace("hosts = [\"{{host}}\"]", "hosts = [\"127.0.0.1\"]"),
+            ),
+        ];
+        for (label, bad_toml) in bad_cases {
+            let resp = client
+                .post(format!("{}/v1/console/providers/validate", env.base_url))
+                .bearer_auth(&env.admin_token)
+                .json(&serde_json::json!({ "manifest_toml": bad_toml }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "validate should reject {label} with 400"
+            );
+        }
+
+        // 5. Valid /validate returns 200 with ProviderCatalogEntry (source = "custom")
+        let ok_val = client
+            .post(format!("{}/v1/console/providers/validate", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": valid_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_val.status(), reqwest::StatusCode::OK);
+        let val_body: serde_json::Value = ok_val.json().await.unwrap();
+        assert_eq!(val_body["catalog_entry"]["id"], "custom-forge");
+        assert_eq!(val_body["catalog_entry"]["source"], "custom");
+        assert_eq!(val_body["catalog_entry"]["allow_multiple"], true);
+        assert_eq!(
+            val_body["catalog_entry"]["secret_fields"],
+            serde_json::json!(["token"])
+        );
+
+        let _ = std::fs::remove_dir_all(&providers_dir);
+    }
+
+    #[tokio::test]
+    async fn custom_provider_lifecycle_multi_mount_hot_reload_and_delete_guard() {
+        let env = spawn_custom_provider_test_server(None).await;
+        let client = reqwest::Client::new();
+        let initial_toml =
+            custom_git_manifest("custom-forge", "1.0.0", "Initial Forge", None, true);
+
+        // 1. Create custom provider -> 201 Created
+        let create_resp = client
+            .post(format!("{}/v1/console/providers", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": initial_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+        let created: serde_json::Value = create_resp.json().await.unwrap();
+        assert_eq!(created["id"], "custom-forge");
+        assert_eq!(created["name"], "Custom Git");
+        assert_eq!(created["allow_multiple"], true);
+        assert_eq!(created["used_by_profiles"], serde_json::json!([]));
+        assert_eq!(created["catalog_entry"]["source"], "custom");
+        let created_at = created["created_at"].as_i64().unwrap();
+
+        // Duplicate create -> 409 Conflict
+        let dup_resp = client
+            .post(format!("{}/v1/console/providers", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": initial_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+
+        // Verify GET /v1/console and GET /v1/console/providers expose custom-forge
+        let console_ctx: serde_json::Value = client
+            .get(format!("{}/v1/console", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ctx_providers = console_ctx["providers"].as_array().unwrap();
+        let custom_in_ctx = ctx_providers
+            .iter()
+            .find(|p| p["id"] == "custom-forge")
+            .expect("custom-forge should be in console catalog");
+        assert_eq!(custom_in_ctx["source"], "custom");
+        assert!(ctx_providers.iter().any(|p| p["id"] == "forgejo" && p["source"] == "builtin"));
+        assert!(ctx_providers.iter().any(|p| p["id"] == "huggingface" && p["source"] == "builtin"));
+
+        // 2. Mount TWO instances of custom-forge in a single profile
+        let prof_resp = client
+            .post(format!("{}/v1/console/profiles", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "name": "multi-custom",
+                "description": "Two custom instances",
+                "allowed_groups": ["eng", "cx-admins"],
+                "fallback": "client_passthrough",
+                "platforms": [
+                    {
+                        "id": "forge-alpha",
+                        "provider_id": "custom-forge",
+                        "params": { "host": "alpha.git.example.com", "env_var": "ALPHA_GIT_TOKEN" },
+                        "preset": "readonly"
+                    },
+                    {
+                        "id": "forge-beta",
+                        "provider_id": "custom-forge",
+                        "params": { "host": "beta.git.example.com", "env_var": "BETA_GIT_TOKEN" },
+                        "preset": "full"
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prof_resp.status(), reqwest::StatusCode::CREATED);
+        let prof_json: serde_json::Value = prof_resp.json().await.unwrap();
+        let rev1 = prof_json["revision"].as_str().unwrap().to_string();
+
+        // GET /v1/console/providers reports deduplicated used_by_profiles
+        let list_resp: serde_json::Value = client
+            .get(format!("{}/v1/console/providers", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.as_array().unwrap().len(), 1);
+        assert_eq!(
+            list_resp[0]["used_by_profiles"],
+            serde_json::json!(["multi-custom"])
+        );
+
+        // Session launch includes both custom instances' env vars
+        let sess_resp: cx_protocol::CreateSessionResponse = client
+            .post(format!("{}/v1/sessions", env.base_url))
+            .bearer_auth(&env.member_token)
+            .json(&cx_protocol::CreateSessionRequest {
+                profile: "multi-custom".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sess_resp.client.env_inject.contains_key("ALPHA_GIT_TOKEN"));
+        assert!(sess_resp.client.env_inject.contains_key("BETA_GIT_TOKEN"));
+        assert!(sess_resp.routing.server_tunnel_hosts.is_empty());
+
+        // 3. PUT edge cases: mismatch -> 400, not found -> 404, breaking update -> 400 + atomic abort
+        let mismatch_resp = client
+            .put(format!("{}/v1/console/providers/other-id", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": initial_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let missing_toml = custom_git_manifest("missing-id", "1.0.0", "Missing", None, true);
+        let not_found_resp = client
+            .put(format!("{}/v1/console/providers/missing-id", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": missing_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Breaking update: remove `readonly` preset while `forge-alpha` uses `preset = "readonly"`
+        let breaking_toml =
+            custom_git_manifest("custom-forge", "1.1.0", "Breaking", None, false);
+        let break_resp = client
+            .put(format!(
+                "{}/v1/console/providers/custom-forge",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": breaking_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(break_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Verify store & live registry remained at version 1.0.0
+        let stored_after_fail = env
+            .state
+            .store
+            .get_custom_provider("custom-forge")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_after_fail.manifest_toml, initial_toml);
+
+        // 4. Valid live hot-reload update -> 200 OK & immediately visible in live sessions
+        let updated_toml = custom_git_manifest(
+            "custom-forge",
+            "1.1.0",
+            "Updated Forge",
+            Some("lfs.custom.example.com"),
+            true,
+        );
+        let update_resp = client
+            .put(format!(
+                "{}/v1/console/providers/custom-forge",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({ "manifest_toml": updated_toml }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update_resp.status(), reqwest::StatusCode::OK);
+        let updated: serde_json::Value = update_resp.json().await.unwrap();
+        assert_eq!(updated["version"], "1.1.0");
+        assert_eq!(updated["description"], "Updated Forge");
+        assert_eq!(updated["created_at"], created_at);
+        assert_eq!(
+            updated["used_by_profiles"],
+            serde_json::json!(["multi-custom"])
+        );
+
+        let sess_after: cx_protocol::CreateSessionResponse = client
+            .post(format!("{}/v1/sessions", env.base_url))
+            .bearer_auth(&env.member_token)
+            .json(&cx_protocol::CreateSessionRequest {
+                profile: "multi-custom".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            sess_after
+                .routing
+                .server_tunnel_hosts
+                .contains(&"lfs.custom.example.com".to_string())
+        );
+
+        // 5. Block DELETE while attached -> 409 Conflict naming blocking profile
+        let blocked_del = client
+            .delete(format!(
+                "{}/v1/console/providers/custom-forge",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_del.status(), reqwest::StatusCode::CONFLICT);
+        let blocked_msg = blocked_del.text().await.unwrap();
+        assert!(
+            blocked_msg.contains("multi-custom"),
+            "expected blocking profile name in 409 message, got: {blocked_msg}"
+        );
+
+        // 6. Detach custom-forge from profile, then DELETE -> 204 No Content
+        let detach_resp = client
+            .put(format!(
+                "{}/v1/console/profiles/multi-custom",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "revision": rev1,
+                "description": "Detached",
+                "allowed_groups": ["eng", "cx-admins"],
+                "platforms": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(detach_resp.status(), reqwest::StatusCode::OK);
+
+        let del_resp = client
+            .delete(format!(
+                "{}/v1/console/providers/custom-forge",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let del_again = client
+            .delete(format!(
+                "{}/v1/console/providers/custom-forge",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_again.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let final_list: Vec<serde_json::Value> = client
+            .get(format!("{}/v1/console/providers", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(final_list.is_empty());
+
+        let final_ctx: serde_json::Value = client
+            .get(format!("{}/v1/console", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !final_ctx["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == "custom-forge")
+        );
     }
 }

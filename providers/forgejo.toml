@@ -1,0 +1,61 @@
+id = "forgejo"
+name = "Forgejo"
+icon = "forgejo"
+version = "1.0.0"
+description = "Forgejo API & Git over HTTPS"
+allow_multiple = true
+
+[virtual_key]
+format = "random"
+prefix = "fj_cx_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { required = true, label = "服务域名", description = "Forgejo 实例域名（不含协议和端口），例如 git.nokiy.net" }
+
+[env]
+FORGEJO_TOKEN = "{{virtual_key}}"
+
+[[git]]
+host = "{{host}}"
+rewrite_from = [
+    "git@{{host}}:",
+    "ssh://git@{{host}}/",
+]
+username = "x-access-token"
+
+# Tier 1: 自动汇总为服务端可注入域名白名单
+[[inject]]
+id = "forgejo-api-bearer"
+hosts = ["{{host}}"]
+mode = "bearer"
+accept_schemes = ["Bearer", "token"]
+inject_scheme = "Bearer"
+secret = "token"
+
+[[inject]]
+id = "forgejo-git-basic"
+hosts = ["{{host}}"]
+mode = "basic"
+username = "x-access-token"
+secret = "token"
+
+# 内置 L7 权限策略预设
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/api/v1/**"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = ["/*/*/info/refs", "/*/*/git-upload-pack"]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/**"]

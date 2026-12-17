@@ -65,6 +65,24 @@ methods = ["GET", "POST"]
 hosts = ["{{web_host}}"]
 paths = ["/*/*/info/refs", "/*/*/git-upload-pack"]
 
+[[presets.readonly_graphql]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{api_host}}"]
+paths = ["/**"]
+
+[[presets.readonly_graphql]]
+effect = "allow"
+methods = ["POST"]
+hosts = ["{{api_host}}"]
+paths = ["/graphql"]
+
+[[presets.readonly_graphql]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{web_host}}"]
+paths = ["/*/*/info/refs", "/*/*/git-upload-pack"]
+
 [[presets.full]]
 effect = "allow"
 methods = ["*"]

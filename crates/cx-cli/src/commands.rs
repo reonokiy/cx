@@ -14,7 +14,7 @@ use cx_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::netns::diagnose_netns;
-use crate::runner::{InterceptMode, execute_command};
+use crate::runner::{InterceptMode, execute_command_with_options};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientCredentials {
@@ -883,6 +883,7 @@ pub async fn cmd_token_revoke(id: String) -> anyhow::Result<()> {
 pub async fn cmd_exec(
     profile_opt: Option<String>,
     mode: InterceptMode,
+    allow_host_keyring: bool,
     cmd: Vec<String>,
 ) -> anyhow::Result<i32> {
     let creds = ClientCredentials::load()?;
@@ -950,7 +951,7 @@ pub async fn cmd_exec(
         None => None,
     };
 
-    let code = execute_command(&session, quic_ca_pem, mode, &cmd).await?;
+    let code = execute_command_with_options(&session, quic_ca_pem, mode, allow_host_keyring, &cmd).await?;
 
     // Best-effort immediate session revocation on exit
     let _ = http
@@ -1024,6 +1025,7 @@ pub async fn cmd_doctor() -> anyhow::Result<()> {
         if diag.unshare_works { "OK" } else { "BLOCKED" },
         diag.details
     );
+    println!("  Host Keyring / D-Bus isolation: OK (isolated by default; pass --allow-host-keyring to share)");
 
     if !diag.unshare_works && diag.apparmor_restrict_userns {
         let exe = std::env::current_exe()

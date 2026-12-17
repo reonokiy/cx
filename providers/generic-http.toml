@@ -3,6 +3,7 @@ name = "自定义 HTTP"
 icon = "globe"
 version = "1.0.0"
 description = "Parameterized generic HTTP header/bearer credential injector"
+allow_multiple = true
 
 [virtual_key]
 format = "random"

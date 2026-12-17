@@ -85,6 +85,15 @@ pub struct StoredProfile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct StoredCustomProvider {
+    pub id: String,
+    pub manifest_toml: String,
+    pub updated_by: String,
+    pub updated_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SecretMeta {
     pub name: String,
     pub scope: SecretScope,
@@ -258,6 +267,24 @@ pub trait ServerStore: Send + Sync {
         actor: &str,
     ) -> Result<Option<StoredProfile>, StoreError>;
     async fn delete_profile(&self, name: &str) -> Result<bool, StoreError>;
+
+    // --- Custom Provider CRUD ---
+    async fn list_custom_providers(&self) -> Result<Vec<StoredCustomProvider>, StoreError>;
+    async fn get_custom_provider(&self, id: &str)
+    -> Result<Option<StoredCustomProvider>, StoreError>;
+    async fn create_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError>;
+    async fn update_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError>;
+    async fn delete_custom_provider(&self, id: &str) -> Result<bool, StoreError>;
 }
 
 fn fallback_to_str(action: DefaultRouteAction) -> &'static str {
@@ -272,6 +299,18 @@ fn fallback_from_str(s: &str) -> DefaultRouteAction {
         "deny" => DefaultRouteAction::Deny,
         _ => DefaultRouteAction::ClientPassthrough,
     }
+}
+
+fn row_to_stored_custom_provider(
+    r: sqlx::postgres::PgRow,
+) -> Result<StoredCustomProvider, StoreError> {
+    Ok(StoredCustomProvider {
+        id: r.try_get("id")?,
+        manifest_toml: r.try_get("manifest_toml")?,
+        updated_by: r.try_get("updated_by")?,
+        updated_at: r.try_get("updated_at")?,
+        created_at: r.try_get("created_at")?,
+    })
 }
 
 // ============================ POSTGRESQL STORE ============================
@@ -1282,6 +1321,98 @@ impl ServerStore for PostgresStore {
             .await?;
         Ok(res.rows_affected() == 1)
     }
+
+    async fn list_custom_providers(&self) -> Result<Vec<StoredCustomProvider>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, manifest_toml, updated_by, updated_at, created_at
+            FROM custom_providers
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(row_to_stored_custom_provider).collect()
+    }
+
+    async fn get_custom_provider(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, manifest_toml, updated_by, updated_at, created_at
+            FROM custom_providers
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_stored_custom_provider).transpose()
+    }
+
+    async fn create_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        let now = Utc::now().timestamp();
+        let row = sqlx::query(
+            r#"
+            INSERT INTO custom_providers (id, manifest_toml, updated_by, updated_at, created_at)
+            VALUES ($1, $2, $3, $4, $4)
+            ON CONFLICT (id) DO NOTHING
+            RETURNING id, manifest_toml, updated_by, updated_at, created_at
+            "#,
+        )
+        .bind(id)
+        .bind(manifest_toml)
+        .bind(actor)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_stored_custom_provider).transpose()
+    }
+
+    async fn update_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        let now = Utc::now().timestamp();
+        let row = sqlx::query(
+            r#"
+            UPDATE custom_providers
+            SET manifest_toml = $2,
+                updated_by = $3,
+                updated_at = $4
+            WHERE id = $1
+            RETURNING id, manifest_toml, updated_by, updated_at, created_at
+            "#,
+        )
+        .bind(id)
+        .bind(manifest_toml)
+        .bind(actor)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(row_to_stored_custom_provider).transpose()
+    }
+
+    async fn delete_custom_provider(&self, id: &str) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM custom_providers WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
 }
 
 // ============================ IN-MEMORY STORE (FOR UNIT/OFFLINE TESTS ONLY) ============================
@@ -1323,6 +1454,7 @@ struct MemInner {
     revoked_sessions: HashSet<String>,
     audits: Vec<AuditEvent>,
     profiles: BTreeMap<String, StoredProfile>,
+    custom_providers: BTreeMap<String, StoredCustomProvider>,
     next_seq: u64,
 }
 
@@ -1896,5 +2028,78 @@ impl ServerStore for MemoryStore {
 
     async fn delete_profile(&self, name: &str) -> Result<bool, StoreError> {
         Ok(self.inner.lock().unwrap().profiles.remove(name).is_some())
+    }
+
+    async fn list_custom_providers(&self) -> Result<Vec<StoredCustomProvider>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .custom_providers
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn get_custom_provider(
+        &self,
+        id: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .custom_providers
+            .get(id)
+            .cloned())
+    }
+
+    async fn create_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.custom_providers.contains_key(id) {
+            return Ok(None);
+        }
+        let now = Utc::now().timestamp();
+        let stored = StoredCustomProvider {
+            id: id.to_string(),
+            manifest_toml: manifest_toml.to_string(),
+            updated_by: actor.to_string(),
+            updated_at: now,
+            created_at: now,
+        };
+        inner.custom_providers.insert(id.to_string(), stored.clone());
+        Ok(Some(stored))
+    }
+
+    async fn update_custom_provider(
+        &self,
+        id: &str,
+        manifest_toml: &str,
+        actor: &str,
+    ) -> Result<Option<StoredCustomProvider>, StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(existing) = inner.custom_providers.get_mut(id) else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp();
+        existing.manifest_toml = manifest_toml.to_string();
+        existing.updated_by = actor.to_string();
+        existing.updated_at = now;
+        Ok(Some(existing.clone()))
+    }
+
+    async fn delete_custom_provider(&self, id: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .custom_providers
+            .remove(id)
+            .is_some())
     }
 }

@@ -196,6 +196,7 @@ pub async fn start_server_with_store(
         cfg.dirs.enable_builtin_providers,
         validator,
     )?;
+    load_custom_providers_into_registry(store.as_ref(), &registry).await?;
 
     let stored_profiles = store.list_profiles().await?;
     let mut resolved_profiles: BTreeMap<String, Arc<ResolvedProfile>> = BTreeMap::new();
@@ -340,6 +341,50 @@ pub async fn start_server_with_store(
     })
 }
 
+async fn load_custom_providers_into_registry(
+    store: &dyn ServerStore,
+    registry: &ProviderRegistry,
+) -> anyhow::Result<()> {
+    let stored_custom = store.list_custom_providers().await?;
+    let mut custom_manifests = BTreeMap::new();
+    for cp in stored_custom {
+        if registry.is_protected_provider_id(&cp.id) {
+            tracing::error!(
+                provider_id = %cp.id,
+                "skipping stored custom provider that conflicts with built-in or file provider"
+            );
+            continue;
+        }
+        match registry.validate_custom_manifest(&cp.manifest_toml) {
+            Ok(manifest) if manifest.id == cp.id => {
+                custom_manifests.insert(cp.id, cp.manifest_toml);
+            }
+            Ok(manifest) => {
+                tracing::error!(
+                    stored_id = %cp.id,
+                    manifest_id = %manifest.id,
+                    "skipping stored custom provider with mismatched manifest id"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    provider_id = %cp.id,
+                    %error,
+                    "skipping invalid stored custom provider during startup"
+                );
+            }
+        }
+    }
+    if !custom_manifests.is_empty() {
+        registry.replace_custom_providers(&custom_manifests)?;
+        info!(
+            custom_provider_count = custom_manifests.len(),
+            "loaded custom providers from store"
+        );
+    }
+    Ok(())
+}
+
 /// Resolve optional AES-256-GCM master key (KEK) from `[security].master_key_inline`
 /// or `[security].master_key_env` (default `CX_MASTER_KEY`).
 pub fn resolve_cipher(cfg: &ServerFileConfig) -> anyhow::Result<Option<EnvelopeCipher>> {
@@ -462,6 +507,174 @@ mod tests {
             matches!(err, crate::store::StoreError::MasterKeyNotConfigured),
             "unexpected error: {err:#}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_loads_valid_custom_providers_skips_invalid_and_resolves_profiles() {
+        let dir = std::env::temp_dir().join(format!("cx-custom-boot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_pem, key_pem) =
+            cx_crypto::EphemeralCa::generate_dev_server_cert(&["localhost", "127.0.0.1"]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
+
+        let boot_token = "cx_at_boot_admin_custom";
+        let cfg = ServerFileConfig {
+            http: HttpConfig {
+                listen: "127.0.0.1:0".into(),
+                external_url: "http://127.0.0.1".into(),
+                trusted_proxies: vec![],
+            },
+            quic: QuicConfig {
+                listen: "127.0.0.1:0".into(),
+                public_addr: "127.0.0.1:0".into(),
+                server_name: Some("localhost".into()),
+                cert: cert_path,
+                key: key_path,
+                cert_reload_secs: 0,
+                keep_alive_secs: 15,
+                max_idle_timeout_secs: 60,
+                max_concurrent_bidi_streams: 64,
+            },
+            oidc: None,
+            postgres: PostgresConfig::default(),
+            security: SecurityConfig {
+                master_key_env: "CX_TEST_UNSET_MASTER_KEY_999".into(),
+                ..SecurityConfig::default()
+            },
+            dirs: DirsConfig {
+                providers: None,
+                enable_builtin_providers: true,
+            },
+            bootstrap_users: vec![crate::config::BootstrapUserConfig {
+                email: "boot-admin@example.com".into(),
+                display_name: Some("Boot Admin".into()),
+                groups: vec!["cx-admins".into(), "eng".into()],
+                token: Some(boot_token.into()),
+                token_env: None,
+            }],
+        };
+
+        let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(None));
+        store
+            .create_custom_provider(
+                "custom-saas",
+                r#"id = "custom-saas"
+name = "Custom SaaS"
+icon = "cloud"
+version = "1.0.0"
+description = "Custom SaaS template"
+allow_multiple = true
+
+[virtual_key]
+format = "random"
+prefix = "cs_cx_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { required = true }
+env_var = { default = "SAAS_TOKEN" }
+
+[env]
+"{{env_var}}" = "{{virtual_key}}"
+
+[[inject]]
+id = "saas-bearer"
+hosts = ["{{host}}"]
+mode = "bearer"
+secret = "token"
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/**"]
+"#,
+                "boot-admin@example.com",
+            )
+            .await
+            .unwrap();
+        // Invalid custom provider should be skipped without blocking startup
+        store
+            .create_custom_provider(
+                "broken-custom",
+                "this is not valid toml ::::",
+                "boot-admin@example.com",
+            )
+            .await
+            .unwrap();
+        store
+            .create_profile(
+                &ProfileSpec {
+                    name: "team-dev".into(),
+                    description: String::new(),
+                    allowed_groups: vec!["eng".into(), "cx-admins".into()],
+                    allowed_users: vec![],
+                    deny_hosts: vec![],
+                    fallback: DefaultRouteAction::ClientPassthrough,
+                    platforms: vec![
+                        PlatformSpec {
+                            id: "saas-a".into(),
+                            provider_id: "custom-saas".into(),
+                            params: BTreeMap::from([
+                                ("host".into(), "a.saas.example.com".into()),
+                                ("env_var".into(), "SAAS_A_TOKEN".into()),
+                            ]),
+                            secrets: BTreeMap::new(),
+                            virtual_key_override: None,
+                            preset: Some("full".into()),
+                            rules: vec![],
+                            routing: PlatformRoutingOverride::default(),
+                            allow_insecure_http: false,
+                        },
+                        PlatformSpec {
+                            id: "saas-b".into(),
+                            provider_id: "custom-saas".into(),
+                            params: BTreeMap::from([
+                                ("host".into(), "b.saas.example.com".into()),
+                                ("env_var".into(), "SAAS_B_TOKEN".into()),
+                            ]),
+                            secrets: BTreeMap::new(),
+                            virtual_key_override: None,
+                            preset: Some("full".into()),
+                            rules: vec![],
+                            routing: PlatformRoutingOverride::default(),
+                            allow_insecure_http: false,
+                        },
+                    ],
+                },
+                "rev-1",
+                "boot-admin@example.com",
+            )
+            .await
+            .unwrap();
+
+        let running = start_server_with_store(cfg, Arc::clone(&store))
+            .await
+            .expect("server should load valid custom providers and skip invalid rows");
+
+        let client = reqwest::Client::new();
+        let ctx: serde_json::Value = client
+            .get(format!("http://{}/v1/console", running.http_addr))
+            .bearer_auth(boot_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let providers = ctx["providers"].as_array().unwrap();
+        assert!(providers.iter().any(|p| p["id"] == "custom-saas" && p["source"] == "custom"));
+        assert!(!providers.iter().any(|p| p["id"] == "broken-custom"));
+        assert_eq!(ctx["profiles"][0]["name"], "team-dev");
+        assert_eq!(ctx["profiles"][0]["platforms"].as_array().unwrap().len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

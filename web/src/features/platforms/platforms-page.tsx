@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Save,
   Shield,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
@@ -137,6 +138,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
+import { CustomProviderDialog } from "@/features/platforms/custom-provider-dialog"
 import { PlatformSimulator } from "@/features/platforms/platform-simulator"
 import { RuleEditorDialog } from "@/features/policies/rule-editor-dialog"
 import {
@@ -769,8 +771,10 @@ function AddPlatformDialog({
   existingPlatformIds,
   sharedSecrets,
   initialProviderId,
+  isAdmin,
   submitting,
   onAddPlatform,
+  onOpenCustomProviders,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -780,8 +784,10 @@ function AddPlatformDialog({
   existingPlatformIds: string[]
   sharedSecrets: SecretMeta[]
   initialProviderId?: string
+  isAdmin: boolean
   submitting: boolean
   onAddPlatform: (spec: PlatformSpec) => Promise<void>
+  onOpenCustomProviders?: () => void
 }) {
   const { locale, t } = useI18n()
   const hasCatalog = unmountedNamedProviders.length > 0
@@ -800,6 +806,12 @@ function AddPlatformDialog({
   const [secretName, setSecretName] = useState("")
   const [error, setError] = useState("")
 
+  function getDefaultCustomId(provider: ProviderCatalogEntry | null): string {
+    if (!provider || !provider.allow_multiple) return ""
+    if (provider.id === "generic-http") return ""
+    return existingPlatformIds.includes(provider.id) ? "" : provider.id
+  }
+
   function initializeForProvider(
     provider: ProviderCatalogEntry | null,
     nextCustomId = ""
@@ -813,7 +825,11 @@ function AddPlatformDialog({
       return
     }
     const nextParams = getInitialParams(provider)
-    if (provider.allow_multiple && nextCustomId) {
+    if (
+      provider.allow_multiple &&
+      nextCustomId &&
+      provider.params.some((p) => p.name === "env_var")
+    ) {
       nextParams.env_var = suggestEnvVar(nextCustomId)
     }
     setParams(nextParams)
@@ -830,7 +846,6 @@ function AddPlatformDialog({
 
   useEffect(() => {
     if (!open) return
-    setCustomId("")
     if (hasCatalog) {
       const preferred =
         initialProviderId &&
@@ -841,12 +856,16 @@ function AddPlatformDialog({
       setSelectedCatalogId(preferred)
       const prov =
         unmountedNamedProviders.find((p) => p.id === preferred) ?? null
-      initializeForProvider(prov)
+      const defaultId = getDefaultCustomId(prov)
+      setCustomId(defaultId)
+      initializeForProvider(prov, defaultId)
     } else if (genericProvider) {
       setMode("custom")
       setSelectedCatalogId("")
+      setCustomId("")
       initializeForProvider(genericProvider, "")
     } else {
+      setCustomId("")
       initializeForProvider(null)
     }
   }, [open, initialProviderId, hasCatalog, profileName])
@@ -868,6 +887,7 @@ function AddPlatformDialog({
   }, [effectiveMode, genericProvider, unmountedNamedProviders, selectedCatalogId])
 
   const isCustomHttp = Boolean(activeProvider?.allow_multiple)
+  const isGenericHttp = activeProvider?.id === "generic-http"
   const localizedName = activeProvider
     ? displayProviderName(activeProvider.id, activeProvider.name, locale)
     : ""
@@ -879,8 +899,8 @@ function AddPlatformDialog({
 
   function handleModeChange(nextMode: "catalog" | "custom") {
     setMode(nextMode)
-    setCustomId("")
     if (nextMode === "custom") {
+      setCustomId("")
       initializeForProvider(genericProvider, "")
     } else {
       const nextProv =
@@ -888,20 +908,26 @@ function AddPlatformDialog({
         unmountedNamedProviders[0] ??
         null
       if (nextProv) setSelectedCatalogId(nextProv.id)
-      initializeForProvider(nextProv)
+      const defaultId = getDefaultCustomId(nextProv)
+      setCustomId(defaultId)
+      initializeForProvider(nextProv, defaultId)
     }
   }
 
   function handleSelectCatalogProvider(provider: ProviderCatalogEntry) {
     setSelectedCatalogId(provider.id)
-    initializeForProvider(provider)
+    const defaultId = getDefaultCustomId(provider)
+    setCustomId(defaultId)
+    initializeForProvider(provider, defaultId)
   }
 
   function handleCustomIdChange(val: string) {
     const clean = val.toLowerCase()
     setCustomId(clean)
     if (isCustomHttp) {
-      setParams((prev) => ({ ...prev, env_var: suggestEnvVar(clean) }))
+      if (activeProvider?.params.some((p) => p.name === "env_var")) {
+        setParams((prev) => ({ ...prev, env_var: suggestEnvVar(clean) }))
+      }
       setSecretName(
         secretScope === "shared"
           ? clean
@@ -1003,6 +1029,19 @@ function AddPlatformDialog({
               </EmptyMedia>
               <EmptyDescription>{t("platforms.catalogEmpty")}</EmptyDescription>
             </EmptyHeader>
+            {isAdmin && onOpenCustomProviders && (
+              <EmptyContent>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onOpenCustomProviders}
+                >
+                  <Plus data-icon="inline-start" />
+                  {t("platforms.manageCustomTemplates")}
+                </Button>
+              </EmptyContent>
+            )}
           </Empty>
         ) : (
           <form
@@ -1030,55 +1069,77 @@ function AddPlatformDialog({
                 )}
 
                 {effectiveMode === "catalog" && (
-                  <ItemGroup className="grid gap-2 sm:grid-cols-2">
-                    {unmountedNamedProviders.map((prov) => {
-                      const provName = displayProviderName(
-                        prov.id,
-                        prov.name,
-                        locale
-                      )
-                      const selected = activeProvider?.id === prov.id
-                      return (
-                        <Item
-                          key={prov.id}
-                          variant={selected ? "muted" : "outline"}
-                          size="sm"
-                          asChild
-                          className={cn(
-                            "cursor-pointer flex-nowrap text-left hover:bg-muted/60",
-                            selected && "border-primary/50"
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleSelectCatalogProvider(prov)}
-                          >
-                            <ItemMedia>
-                              <ProviderAvatar
-                                icon={prov.icon}
-                                providerId={prov.id}
-                                name={provName}
-                                size="sm"
-                              />
-                            </ItemMedia>
-                            <ItemContent className="min-w-0">
-                              <ItemTitle className="truncate">
-                                {provName}
-                              </ItemTitle>
-                              <ItemDescription className="line-clamp-1 text-xs">
-                                {prov.description}
-                              </ItemDescription>
-                            </ItemContent>
-                            {selected && (
-                              <ItemActions className="shrink-0">
-                                <Check className="size-4 text-primary" />
-                              </ItemActions>
+                  <div className="flex flex-col gap-2">
+                    <ItemGroup className="grid gap-2 sm:grid-cols-2">
+                      {unmountedNamedProviders.map((prov) => {
+                        const provName = displayProviderName(
+                          prov.id,
+                          prov.name,
+                          locale
+                        )
+                        const selected = activeProvider?.id === prov.id
+                        return (
+                          <Item
+                            key={prov.id}
+                            variant={selected ? "muted" : "outline"}
+                            size="sm"
+                            asChild
+                            className={cn(
+                              "cursor-pointer flex-nowrap text-left hover:bg-muted/60",
+                              selected && "border-primary/50"
                             )}
-                          </button>
-                        </Item>
-                      )
-                    })}
-                  </ItemGroup>
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleSelectCatalogProvider(prov)}
+                            >
+                              <ItemMedia>
+                                <ProviderAvatar
+                                  icon={prov.icon}
+                                  providerId={prov.id}
+                                  name={provName}
+                                  size="sm"
+                                />
+                              </ItemMedia>
+                              <ItemContent className="min-w-0">
+                                <ItemTitle className="w-full min-w-0 flex-wrap gap-1.5">
+                                  <span className="truncate">{provName}</span>
+                                  {prov.source === "custom" && (
+                                    <Badge variant="secondary" className="shrink-0">
+                                      {t("platforms.customBadge")}
+                                    </Badge>
+                                  )}
+                                </ItemTitle>
+                                <ItemDescription className="line-clamp-1 text-xs">
+                                  {prov.description}
+                                </ItemDescription>
+                              </ItemContent>
+                              {selected && (
+                                <ItemActions className="shrink-0">
+                                  <Check className="size-4 text-primary" />
+                                </ItemActions>
+                              )}
+                            </button>
+                          </Item>
+                        )
+                      })}
+                    </ItemGroup>
+
+                    {isAdmin && onOpenCustomProviders && (
+                      <div className="flex items-center justify-end">
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="sm"
+                          className="h-auto px-0 text-xs text-muted-foreground hover:text-foreground"
+                          onClick={onOpenCustomProviders}
+                        >
+                          <Plus data-icon="inline-start" />
+                          {t("platforms.createMissingTemplate")}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {activeProvider && (
@@ -1087,7 +1148,7 @@ function AddPlatformDialog({
 
                     <FieldGroup className="gap-4">
                       {activeProvider.default_inject_hosts.length > 0 &&
-                        !isCustomHttp &&
+                        !isGenericHttp &&
                         activeProvider.params.length === 0 && (
                           <Field>
                             <FieldTitle>{t("platforms.defaultHosts")}</FieldTitle>
@@ -1114,7 +1175,13 @@ function AddPlatformDialog({
                           </FieldLabel>
                           <Input
                             id="add-custom-id"
-                            placeholder={t("platforms.customIdPlaceholder")}
+                            placeholder={
+                              isGenericHttp
+                                ? t("platforms.customIdPlaceholder")
+                                : t("platforms.customIdInstancePlaceholder", {
+                                    id: activeProvider.id,
+                                  })
+                            }
                             value={customId}
                             onChange={(e) =>
                               handleCustomIdChange(e.target.value)
@@ -1282,7 +1349,7 @@ function AddPlatformDialog({
                 )}
                 {submitting
                   ? t("common.saving")
-                  : isCustomHttp
+                  : isGenericHttp
                     ? t("platforms.addCustomTo", { profile: profileName })
                     : t("platforms.enableNamed", { name: localizedName })}
               </Button>
@@ -2327,11 +2394,11 @@ export function PlatformsPage({
   const updateProfile = useUpdateProfileMutation(activeProfile)
 
   const namedProviders = useMemo(
-    () => providers.filter((p) => !p.allow_multiple),
+    () => providers.filter((p) => p.id !== "generic-http"),
     [providers]
   )
   const genericProvider = useMemo(
-    () => providers.find((p) => p.allow_multiple) ?? null,
+    () => providers.find((p) => p.id === "generic-http") ?? null,
     [providers]
   )
 
@@ -2342,8 +2409,13 @@ export function PlatformsPage({
     [mountedPlatforms]
   )
   const unmountedNamedProviders = useMemo(
-    () => namedProviders.filter((p) => !mountedById.has(p.id)),
-    [namedProviders, mountedById]
+    () =>
+      namedProviders.filter(
+        (p) =>
+          p.allow_multiple ||
+          !mountedPlatforms.some((m) => m.spec.provider_id === p.id)
+      ),
+    [namedProviders, mountedPlatforms]
   )
 
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(
@@ -2353,6 +2425,11 @@ export function PlatformsPage({
   const [addInitialProviderId, setAddInitialProviderId] = useState<
     string | undefined
   >(undefined)
+  const [customProvidersOpen, setCustomProvidersOpen] = useState(false)
+  const [customProvidersMode, setCustomProvidersMode] = useState<
+    "list" | "create"
+  >("list")
+  const [returnToAddAfterCustom, setReturnToAddAfterCustom] = useState(false)
   const [removeTarget, setRemoveTarget] = useState<PlatformDetail | null>(null)
   const [autoSecretsFor, setAutoSecretsFor] = useState<string | null>(null)
   const handledUnmountedRef = useRef<string | null>(null)
@@ -2387,6 +2464,27 @@ export function PlatformsPage({
 
   if (!session) return null
 
+  const customProviderDialogEl = isAdmin ? (
+    <CustomProviderDialog
+      open={customProvidersOpen}
+      initialMode={customProvidersMode}
+      onOpenChange={(nextOpen) => {
+        setCustomProvidersOpen(nextOpen)
+        if (!nextOpen && returnToAddAfterCustom) {
+          setReturnToAddAfterCustom(false)
+          setAddDialogOpen(true)
+        }
+      }}
+      onProviderCreated={(created) => {
+        if (returnToAddAfterCustom) {
+          setAddInitialProviderId(created.id)
+          setReturnToAddAfterCustom(false)
+          setAddDialogOpen(true)
+        }
+      }}
+    />
+  ) : null
+
   if (!activeProfile) {
     return (
       <div className="flex flex-col gap-6">
@@ -2396,6 +2494,23 @@ export function PlatformsPage({
               {t("nav.platforms")}
             </ItemTitle>
           </ItemContent>
+          {isAdmin && (
+            <ItemActions>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setReturnToAddAfterCustom(false)
+                  setCustomProvidersMode("list")
+                  setCustomProvidersOpen(true)
+                }}
+              >
+                <SlidersHorizontal data-icon="inline-start" />
+                {t("platforms.customProviders")}
+              </Button>
+            </ItemActions>
+          )}
         </Item>
 
         <Empty className="border py-14">
@@ -2414,6 +2529,7 @@ export function PlatformsPage({
             </EmptyContent>
           )}
         </Empty>
+        {customProviderDialogEl}
       </div>
     )
   }
@@ -2600,6 +2716,21 @@ export function PlatformsPage({
             </TooltipTrigger>
             <TooltipContent>{t("common.refresh")}</TooltipContent>
           </Tooltip>
+          {isAdmin && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setReturnToAddAfterCustom(false)
+                setCustomProvidersMode("list")
+                setCustomProvidersOpen(true)
+              }}
+            >
+              <SlidersHorizontal data-icon="inline-start" />
+              {t("platforms.customProviders")}
+            </Button>
+          )}
           {canAddPlatform && (
             <Button
               type="button"
@@ -2689,9 +2820,13 @@ export function PlatformsPage({
               locale
             )
             const isNamed = plat.spec.id === plat.spec.provider_id
+            const platMeta = providers.find(
+              (p) => p.id === plat.spec.provider_id
+            )
             const isCustomHttp = Boolean(
               genericProvider && plat.spec.provider_id === genericProvider.id
             )
+            const isCustomProvider = platMeta?.source === "custom"
             const primaryTitle = isNamed ? localizedName : plat.spec.id
             const missingSecret = plat.secrets.some((s) => !s.configured)
             const primaryHost = plat.inject_hosts[0] ?? plat.spec.provider_id
@@ -2726,6 +2861,11 @@ export function PlatformsPage({
                           {t("platforms.customHttpTab")}
                         </Badge>
                       )}
+                      {isCustomProvider && (
+                        <Badge variant="secondary">
+                          {t("platforms.customBadge")}
+                        </Badge>
+                      )}
                       {missingSecret && (
                         <Badge variant="outline" className="ml-auto shrink-0">
                           {t("overview.secretPending")}
@@ -2756,10 +2896,19 @@ export function PlatformsPage({
           existingPlatformIds={detail.platforms.map((p) => p.spec.id)}
           sharedSecrets={sharedSecrets}
           initialProviderId={addInitialProviderId}
+          isAdmin={isAdmin}
           submitting={updateProfile.isPending}
           onAddPlatform={handleAddOrEnablePlatform}
+          onOpenCustomProviders={() => {
+            setAddDialogOpen(false)
+            setReturnToAddAfterCustom(true)
+            setCustomProvidersMode("create")
+            setCustomProvidersOpen(true)
+          }}
         />
       )}
+
+      {customProviderDialogEl}
 
       <AlertDialog
         open={Boolean(removeTarget)}

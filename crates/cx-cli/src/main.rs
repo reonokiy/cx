@@ -16,10 +16,19 @@ fn main() {
         sock_fd,
         resolv,
         nsswitch,
+        mask_file,
+        mask_dir,
         cmd,
     } = cli.command
     {
-        if let Err(e) = run_netns_init(sock_fd, &resolv, &nsswitch, &cmd) {
+        if let Err(e) = run_netns_init(
+            sock_fd,
+            &resolv,
+            &nsswitch,
+            mask_file.as_deref(),
+            mask_dir.as_deref(),
+            &cmd,
+        ) {
             eprintln!("cx error: {e:#}");
             std::process::exit(126);
         }
@@ -133,7 +142,12 @@ fn main() {
                 cmd_token_revoke(id).await?;
                 Ok(0)
             }
-            Commands::Exec { profile, mode, cmd } => cmd_exec(profile, mode.into(), cmd).await,
+            Commands::Exec {
+                profile,
+                mode,
+                allow_host_keyring,
+                cmd,
+            } => cmd_exec(profile, mode.into(), allow_host_keyring, cmd).await,
             Commands::Doctor => {
                 cmd_doctor().await?;
                 Ok(0)

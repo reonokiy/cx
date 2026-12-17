@@ -5,6 +5,7 @@ import {
   type CreateProfileInput,
   type CreateScopedTokenRequest,
   type CreateVirtualKeyRequest,
+  type CustomProviderManifestPayload,
   type UpdateProfileInput,
   type UpsertSecretRequest,
 } from "@/lib/api"
@@ -12,6 +13,8 @@ import { useAuth } from "@/lib/auth"
 
 export const queryKeys = {
   health: ["gateway", "health"] as const,
+  consoleContext: ["console", "context"] as const,
+  customProviders: ["console", "custom-providers"] as const,
   profileDetail: (profile: string) => ["console", "profile", profile] as const,
   audit: (params: AuditQueryParams) => ["console", "audit", params] as const,
   auditRecent: (profile?: string) =>
@@ -190,5 +193,76 @@ export function useRevokeSessionMutation() {
   const { api } = useAuth()
   return useMutation({
     mutationFn: (sessionId: string) => api!.revokeSession(sessionId),
+  })
+}
+
+export function useCustomProvidersQuery(enabled = true) {
+  const { api } = useAuth()
+  return useQuery({
+    queryKey: queryKeys.customProviders,
+    queryFn: ({ signal }) => api!.listCustomProviders(signal),
+    enabled: !!api && enabled,
+    staleTime: 10_000,
+  })
+}
+
+export function useValidateCustomProviderMutation() {
+  const { api } = useAuth()
+  return useMutation({
+    mutationFn: (payload: CustomProviderManifestPayload) =>
+      api!.validateCustomProvider(payload),
+  })
+}
+
+export function useCreateCustomProviderMutation() {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: CustomProviderManifestPayload) =>
+      api!.createCustomProvider(payload),
+    onSuccess: async () => {
+      await refreshContext()
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.consoleContext }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.customProviders }),
+      ])
+    },
+  })
+}
+
+export function useUpdateCustomProviderMutation() {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      id,
+      manifest_toml,
+    }: {
+      id: string
+      manifest_toml: string
+    }) => api!.updateCustomProvider(id, { manifest_toml }),
+    onSuccess: async () => {
+      await refreshContext()
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.consoleContext }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.customProviders }),
+        queryClient.invalidateQueries({ queryKey: ["console", "profile"] }),
+      ])
+    },
+  })
+}
+
+export function useDeleteCustomProviderMutation() {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api!.deleteCustomProvider(id),
+    onSuccess: async () => {
+      await refreshContext()
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.consoleContext }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.customProviders }),
+      ])
+    },
   })
 }

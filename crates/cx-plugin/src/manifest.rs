@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_GITHUB_TOML: &str = include_str!("../../../providers/github.toml");
 pub const BUILTIN_OPENAI_TOML: &str = include_str!("../../../providers/openai.toml");
+pub const BUILTIN_FORGEJO_TOML: &str = include_str!("../../../providers/forgejo.toml");
+pub const BUILTIN_HUGGINGFACE_TOML: &str = include_str!("../../../providers/huggingface.toml");
 pub const BUILTIN_GENERIC_HTTP_TOML: &str = include_str!("../../../providers/generic-http.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
@@ -23,6 +25,9 @@ pub struct ProviderManifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// Whether a single profile may attach multiple instances of this provider with distinct IDs.
+    #[serde(default)]
+    pub allow_multiple: bool,
     /// Dedicated section controlling how virtual placeholder keys are generated.
     #[serde(default)]
     pub virtual_key: VirtualKeySpec,
@@ -70,7 +75,7 @@ impl ProviderManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ParamSpec {
     Default(String),
     Detailed {
@@ -124,6 +129,7 @@ impl ParamSpec {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PassthroughTemplate {
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -136,6 +142,7 @@ fn default_https_ports() -> Vec<u16> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitRuleTemplate {
     pub host: String,
     #[serde(default)]
@@ -157,6 +164,7 @@ pub enum InjectMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InjectRuleConfig {
     #[serde(default)]
     pub id: String,
@@ -203,6 +211,7 @@ pub enum PolicyEffect {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRuleConfig {
     pub effect: PolicyEffect,
     #[serde(default = "default_wildcard_methods")]

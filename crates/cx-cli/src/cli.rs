@@ -115,6 +115,9 @@ pub enum Commands {
         /// Traffic interception mode
         #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
         mode: ModeArg,
+        /// Allow child processes to access the host D-Bus session bus and desktop keyring (isolated by default)
+        #[arg(long)]
+        allow_host_keyring: bool,
         /// Command and arguments to execute inside the cx session
         #[arg(
             trailing_var_arg = true,
@@ -151,6 +154,10 @@ pub enum Commands {
         resolv: PathBuf,
         #[arg(long)]
         nsswitch: PathBuf,
+        #[arg(long)]
+        mask_file: Option<PathBuf>,
+        #[arg(long)]
+        mask_dir: Option<PathBuf>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -243,14 +250,26 @@ mod tests {
     use super::*;
     use clap::{CommandFactory, error::ErrorKind};
 
-    fn parse_exec(args: &[&str]) -> Result<(Option<String>, ModeArg, Vec<String>), clap::Error> {
+    fn parse_exec_full(
+        args: &[&str],
+    ) -> Result<(Option<String>, ModeArg, bool, Vec<String>), clap::Error> {
         let mut full = vec!["cx", "exec"];
         full.extend_from_slice(args);
         let cli = Cli::try_parse_from(full)?;
         match cli.command {
-            Commands::Exec { profile, mode, cmd } => Ok((profile, mode, cmd)),
+            Commands::Exec {
+                profile,
+                mode,
+                allow_host_keyring,
+                cmd,
+            } => Ok((profile, mode, allow_host_keyring, cmd)),
             other => panic!("expected Exec, got {other:?}"),
         }
+    }
+
+    fn parse_exec(args: &[&str]) -> Result<(Option<String>, ModeArg, Vec<String>), clap::Error> {
+        let (profile, mode, _, cmd) = parse_exec_full(args)?;
+        Ok((profile, mode, cmd))
     }
 
     #[test]
@@ -480,5 +499,16 @@ mod tests {
                 shell: ShellArg::Fish
             }
         ));
+    }
+
+    #[test]
+    fn exec_allow_host_keyring_flag_before_and_after_command() {
+        let (_, _, allow, cmd) = parse_exec_full(&["--allow-host-keyring", "gh", "auth", "status"]).unwrap();
+        assert!(allow);
+        assert_eq!(cmd, vec!["gh", "auth", "status"]);
+
+        let (_, _, allow, cmd) = parse_exec_full(&["gh", "auth", "status", "--allow-host-keyring"]).unwrap();
+        assert!(!allow);
+        assert_eq!(cmd, vec!["gh", "auth", "status", "--allow-host-keyring"]);
     }
 }

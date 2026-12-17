@@ -12,7 +12,7 @@ pub use manifest::{InjectMode, InjectRuleConfig, ParamSpec, PolicyEffect, Policy
 pub use policy::{CompiledPolicy, PolicyCompileError, PolicyDecision};
 pub use registry::{
     GENERIC_HTTP_PROVIDER_ID, PlatformRoutingOverride, PlatformSpec, PluginError, ProfileSpec,
-    ProviderCatalogEntry, ProviderParamInfo, ProviderRegistry, ResolvedPlatform, ResolvedProfile,
-    SecretBinding, SecretScope, validate_identifier,
+    ProviderCatalogEntry, ProviderParamInfo, ProviderRegistry, ProviderSource, ResolvedPlatform,
+    ResolvedProfile, SecretBinding, SecretScope, validate_identifier,
 };
 pub use validator::{HostPatternValidator, ValidationError};

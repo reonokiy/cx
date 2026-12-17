@@ -57,6 +57,22 @@ impl TempRuntimeDir {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         Ok(path)
     }
+
+    fn create_private_dir(&self, dirname: &str) -> anyhow::Result<PathBuf> {
+        let path = self.dir.join(dirname);
+        fs::create_dir_all(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
+        Ok(path)
+    }
+}
+
+pub fn env_allow_host_keyring() -> bool {
+    std::env::var("CX_ALLOW_HOST_KEYRING").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
 }
 
 impl Drop for TempRuntimeDir {
@@ -69,6 +85,16 @@ pub async fn execute_command(
     session: &CreateSessionResponse,
     quic_ca_pem: Option<String>,
     mode: InterceptMode,
+    cmd: &[String],
+) -> anyhow::Result<i32> {
+    execute_command_with_options(session, quic_ca_pem, mode, false, cmd).await
+}
+
+pub async fn execute_command_with_options(
+    session: &CreateSessionResponse,
+    quic_ca_pem: Option<String>,
+    mode: InterceptMode,
+    allow_host_keyring: bool,
     cmd: &[String],
 ) -> anyhow::Result<i32> {
     if cmd.is_empty() {
@@ -131,23 +157,28 @@ pub async fn execute_command(
     });
 
     // 3. Prepare base sanitized child environment
-    let mut child_env = build_child_env(
+    let isolate_host_keyring = !(allow_host_keyring || env_allow_host_keyring());
+    let child_env = build_child_env(
         &merged_ca_path,
         &extra_ca_path,
         &session.client.env_inject,
         &session.client.git_rewrites,
+        isolate_host_keyring,
     );
 
     let exit_code = match effective_mode {
-        InterceptMode::Netns => run_with_netns(router, &runtime_dir, &child_env, cmd)
-            .await
-            .map_err(|e| {
-                let detail = format_error_chain_dedup(&e);
-                anyhow::anyhow!(
-                    "Rootless NetNS execution failed ({detail})\n  hint: run `cx doctor` for AppArmor/userns setup instructions, or retry with `cx exec --mode proxy -- <command>`"
-                )
-            })?,
+        InterceptMode::Netns => {
+            run_with_netns(router, &runtime_dir, &child_env, isolate_host_keyring, cmd)
+                .await
+                .map_err(|e| {
+                    let detail = format_error_chain_dedup(&e);
+                    anyhow::anyhow!(
+                        "Rootless NetNS execution failed ({detail})\n  hint: run `cx doctor` for AppArmor/userns setup instructions, or retry with `cx exec --mode proxy -- <command>`"
+                    )
+                })?
+        }
         InterceptMode::Proxy => {
+            let mut proxy_env = child_env;
             let nonce = generate_random_token("", 24);
             let proxy = LocalFallbackProxy::start(router, &nonce).await?;
             let proxy_url = format!("http://cx:{nonce}@{}", proxy.addr);
@@ -159,12 +190,12 @@ pub async fn execute_command(
                 "ALL_PROXY",
                 "all_proxy",
             ] {
-                child_env.insert(k.into(), proxy_url.clone());
+                proxy_env.insert(k.into(), proxy_url.clone());
             }
-            child_env.insert("NO_PROXY".into(), "127.0.0.1,::1,localhost".into());
-            child_env.insert("no_proxy".into(), "127.0.0.1,::1,localhost".into());
+            proxy_env.insert("NO_PROXY".into(), "127.0.0.1,::1,localhost".into());
+            proxy_env.insert("no_proxy".into(), "127.0.0.1,::1,localhost".into());
 
-            run_child_process(&cmd[0], &cmd[1..], &child_env).await?
+            run_child_process(&cmd[0], &cmd[1..], &proxy_env).await?
         }
         InterceptMode::Auto => unreachable!(),
     };
@@ -177,6 +208,7 @@ async fn run_with_netns(
     router: Arc<TrafficRouter>,
     runtime_dir: &TempRuntimeDir,
     child_env: &BTreeMap<String, String>,
+    isolate_host_keyring: bool,
     cmd: &[String],
 ) -> anyhow::Result<i32> {
     let resolv_path = runtime_dir.write_private(
@@ -185,6 +217,14 @@ async fn run_with_netns(
     )?;
     let nsswitch_content = build_clean_nsswitch();
     let nsswitch_path = runtime_dir.write_private("nsswitch.conf", &nsswitch_content)?;
+    let mask_paths = if isolate_host_keyring {
+        Some((
+            runtime_dir.write_private("mask-bus", "")?,
+            runtime_dir.create_private_dir("mask-keyring")?,
+        ))
+    } else {
+        None
+    };
 
     let (parent_sock, child_sock) = create_bootstrap_socketpair()?;
     let child_sock_raw = child_sock.as_raw_fd();
@@ -203,8 +243,14 @@ async fn run_with_netns(
         .arg("--resolv")
         .arg(&resolv_path)
         .arg("--nsswitch")
-        .arg(&nsswitch_path)
-        .arg("--")
+        .arg(&nsswitch_path);
+    if let Some((ref mask_file, ref mask_dir)) = mask_paths {
+        c.arg("--mask-file")
+            .arg(mask_file)
+            .arg("--mask-dir")
+            .arg(mask_dir);
+    }
+    c.arg("--")
         .args(cmd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -302,16 +348,62 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Sanitize parent environment (stripping `CX_*` auth vars!) and inject CA + virtual key + git rewrite.
 fn build_child_env(
     merged_ca_path: &Path,
     extra_ca_path: &Path,
     env_inject: &BTreeMap<String, String>,
     git_rewrites: &[GitRewriteRule],
+    isolate_host_keyring: bool,
 ) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars()
+    let self_exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "cx".into());
+    build_child_env_from(
+        std::env::vars(),
+        merged_ca_path,
+        extra_ca_path,
+        env_inject,
+        git_rewrites,
+        &self_exe,
+        isolate_host_keyring,
+    )
+}
+
+fn build_child_env_from<I>(
+    base_vars: I,
+    merged_ca_path: &Path,
+    extra_ca_path: &Path,
+    env_inject: &BTreeMap<String, String>,
+    git_rewrites: &[GitRewriteRule],
+    self_exe: &str,
+    isolate_host_keyring: bool,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env: BTreeMap<String, String> = base_vars
+        .into_iter()
         .filter(|(k, _)| !is_sensitive_cx_env(k))
         .collect();
+
+    if isolate_host_keyring {
+        for key in [
+            "GNOME_KEYRING_CONTROL",
+            "GNOME_KEYRING_PID",
+            "KWALLET5_SOCKET",
+            "SECRET_SERVICE_BUS_NAME",
+        ] {
+            env.remove(key);
+        }
+        // Explicitly point D-Bus at an unusable path rather than clearing it,
+        // preventing godbus/libdbus from falling back to `$XDG_RUNTIME_DIR/bus`.
+        env.insert("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/dev/null".into());
+    }
 
     let ca_str = merged_ca_path.display().to_string();
     for k in [
@@ -342,10 +434,7 @@ fn build_child_env(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let self_exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "cx".into());
-
+        let quoted_exe = shell_single_quote(self_exe);
         let mut git_cred_map = BTreeMap::new();
         for rule in git_rewrites {
             for from_prefix in &rule.from {
@@ -356,13 +445,16 @@ fn build_child_env(
                 env.insert(format!("GIT_CONFIG_VALUE_{count}"), from_prefix.clone());
                 count += 1;
             }
-            env.insert(
-                format!("GIT_CONFIG_KEY_{count}"),
-                format!("credential.https://{}.helper", rule.host),
-            );
+            // Empty value clears inherited system/global/local helpers for this URL before setting ours.
+            let helper_key = format!("credential.https://{}.helper", rule.host);
+            env.insert(format!("GIT_CONFIG_KEY_{count}"), helper_key.clone());
+            env.insert(format!("GIT_CONFIG_VALUE_{count}"), String::new());
+            count += 1;
+
+            env.insert(format!("GIT_CONFIG_KEY_{count}"), helper_key);
             env.insert(
                 format!("GIT_CONFIG_VALUE_{count}"),
-                format!("!{self_exe} git-credential"),
+                format!("!{quoted_exe} git-credential"),
             );
             count += 1;
 
@@ -533,5 +625,118 @@ mod tests {
         let err = anyhow::anyhow!("timed out");
         let msg = format_quic_connect_error("127.0.0.1:4433", "localhost", false, &err).to_string();
         assert!(msg.contains("UDP") && msg.contains("cx doctor"), "got: {msg}");
+    }
+
+    #[test]
+    fn child_env_isolates_host_keyring_by_default_and_allows_opt_out() {
+        let base = vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("CX_SERVER".into(), "https://cx.example.com".into()),
+            ("DBUS_SESSION_BUS_ADDRESS".into(), "unix:path=/run/user/1000/bus".into()),
+            ("GNOME_KEYRING_CONTROL".into(), "/run/user/1000/keyring".into()),
+            ("GNOME_KEYRING_PID".into(), "3755".into()),
+            ("KWALLET5_SOCKET".into(), "/run/user/1000/kwallet5.socket".into()),
+            ("SECRET_SERVICE_BUS_NAME".into(), "org.freedesktop.secrets".into()),
+        ];
+
+        let isolated = build_child_env_from(
+            base.clone(),
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &BTreeMap::new(),
+            &[],
+            "/usr/local/bin/cx",
+            true,
+        );
+        assert!(!isolated.contains_key("CX_SERVER"));
+        assert_eq!(
+            isolated.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/dev/null")
+        );
+        for removed in [
+            "GNOME_KEYRING_CONTROL",
+            "GNOME_KEYRING_PID",
+            "KWALLET5_SOCKET",
+            "SECRET_SERVICE_BUS_NAME",
+        ] {
+            assert!(!isolated.contains_key(removed), "expected {removed} to be stripped");
+        }
+
+        let shared = build_child_env_from(
+            base,
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &BTreeMap::new(),
+            &[],
+            "/usr/local/bin/cx",
+            false,
+        );
+        assert_eq!(
+            shared.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/run/user/1000/bus")
+        );
+        assert_eq!(
+            shared.get("GNOME_KEYRING_CONTROL").map(String::as_str),
+            Some("/run/user/1000/keyring")
+        );
+        assert_eq!(shared.get("GNOME_KEYRING_PID").map(String::as_str), Some("3755"));
+        assert_eq!(
+            shared.get("KWALLET5_SOCKET").map(String::as_str),
+            Some("/run/user/1000/kwallet5.socket")
+        );
+        assert_eq!(
+            shared.get("SECRET_SERVICE_BUS_NAME").map(String::as_str),
+            Some("org.freedesktop.secrets")
+        );
+    }
+
+    #[test]
+    fn child_env_resets_git_credential_helper_and_quotes_exe_preserving_existing_entries() {
+        let base = vec![
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "Tester".into()),
+        ];
+        let rewrites = vec![GitRewriteRule {
+            host: "git.nokiy.net".into(),
+            from: vec!["git@git.nokiy.net:".into()],
+            credential_username: "x-access-token".into(),
+            virtual_key: "fj_cx_test".into(),
+        }];
+
+        let env = build_child_env_from(
+            base,
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &BTreeMap::new(),
+            &rewrites,
+            "/opt/my's tools/cx",
+            true,
+        );
+
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("4"));
+        assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("user.name"));
+        assert_eq!(env.get("GIT_CONFIG_VALUE_0").map(String::as_str), Some("Tester"));
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").map(String::as_str),
+            Some("url.https://git.nokiy.net/.insteadOf")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+            Some("git@git.nokiy.net:")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_2").map(String::as_str),
+            Some("credential.https://git.nokiy.net.helper")
+        );
+        assert_eq!(env.get("GIT_CONFIG_VALUE_2").map(String::as_str), Some(""));
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_3").map(String::as_str),
+            Some("credential.https://git.nokiy.net.helper")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_3").map(String::as_str),
+            Some("!'/opt/my'\\''s tools/cx' git-credential")
+        );
     }
 }

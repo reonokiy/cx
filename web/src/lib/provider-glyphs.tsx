@@ -129,12 +129,69 @@ function StripeSvg({
   )
 }
 
+function ForgejoSvg({
+  className,
+  "aria-hidden": ariaHidden = true,
+  ...props
+}: GlyphSvgProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden={ariaHidden}
+      className={className}
+      {...props}
+    >
+      <circle cx="7" cy="19.5" r="2.2" />
+      <circle cx="17" cy="4.5" r="2.2" />
+      <circle cx="17" cy="12" r="2.2" />
+      <path d="M7 17.3V8a3.5 3.5 0 0 1 3.5-3.5h4.3" />
+      <path d="M7 15.5A3.5 3.5 0 0 1 10.5 12h4.3" />
+    </svg>
+  )
+}
+
+function HuggingFaceSvg({
+  className,
+  "aria-hidden": ariaHidden = true,
+  ...props
+}: GlyphSvgProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden={ariaHidden}
+      className={className}
+      {...props}
+    >
+      <path d="M5 13.2a7.5 7.5 0 1 1 14 0" />
+      <path d="M9.5 17.6a7.5 7.5 0 0 0 5 0" />
+      <path d="M8.1 9.6a1.1 1.1 0 0 1 2 0" />
+      <path d="M13.9 9.6a1.1 1.1 0 0 1 2 0" />
+      <path d="M8.8 12.4h6.4a3.2 3.2 0 0 1-6.4 0Z" />
+      <path d="M4.2 14.4c-1.1.6-1.5 2.1-.8 3.8.7 1.6 2.4 2.4 4.1 1.9 1.2-.4 1.6-1.5 1-2.5-.6-1-1.7-1.1-1.7-2.4 0-1-1.4-1.4-2.6-.8Z" />
+      <path d="M19.8 14.4c1.1.6 1.5 2.1.8 3.8-.7 1.6-2.4 2.4-4.1 1.9-1.2-.4-1.6-1.5-1-2.5.6-1 1.7-1.1 1.7-2.4 0-1 1.4-1.4 2.6-.8Z" />
+    </svg>
+  )
+}
+
 const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   github: GitHubSvg,
   openai: OpenAISvg,
   anthropic: AnthropicSvg,
   claude: AnthropicSvg,
   gitlab: GitLabSvg,
+  forgejo: ForgejoSvg,
+  huggingface: HuggingFaceSvg,
+  hf: HuggingFaceSvg,
   cloudflare: CloudflareSvg,
   stripe: StripeSvg,
   globe: Globe,
@@ -157,7 +214,7 @@ const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   cpu: Cpu,
 }
 
-const CUSTOM_IMAGE_ICON_RE = /^data:image\/(png|webp|jpeg|svg\+xml);base64,/i
+const CUSTOM_IMAGE_ICON_RE = /^data:image\/(png|webp|jpeg);base64,/i
 
 export function isCustomImageIcon(
   icon?: string | null

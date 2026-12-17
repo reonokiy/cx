@@ -1,0 +1,83 @@
+id = "huggingface"
+name = "Hugging Face"
+icon = "huggingface"
+version = "1.0.0"
+description = "Hugging Face Hub API, Inference & Git/LFS over HTTPS"
+
+[virtual_key]
+format = "random"
+prefix = "hf_cx_"
+length = 34
+charset = "alnum"
+
+[params]
+host = { default = "huggingface.co", label = "Hub 域名", description = "Hugging Face Hub API 与 Git/LFS 域名，可改为企业私有域名或镜像站" }
+inference_host = { default = "router.huggingface.co", label = "推理网关域名", description = "Hugging Face Inference Providers 路由域名" }
+
+[env]
+HF_TOKEN = "{{virtual_key}}"
+HUGGING_FACE_HUB_TOKEN = "{{virtual_key}}"
+
+[[git]]
+host = "{{host}}"
+rewrite_from = [
+    "git@{{host}}:",
+    "ssh://git@{{host}}/",
+    "git@hf.co:",
+    "ssh://git@hf.co/",
+]
+username = "user"
+
+# Tier 1: 自动汇总为服务端可注入域名白名单
+[[inject]]
+id = "huggingface-api-bearer"
+hosts = ["{{host}}", "{{inference_host}}"]
+mode = "bearer"
+accept_schemes = ["Bearer"]
+inject_scheme = "Bearer"
+secret = "token"
+
+[[inject]]
+id = "huggingface-git-basic"
+hosts = ["{{host}}"]
+mode = "basic"
+username = "user"
+secret = "token"
+
+# Tier 2: 伴生域名走服务端 L4 透传（不解密 TLS、不注入密钥）
+[passthrough]
+hosts = [
+    "hf.co",
+    "*.hf.co",
+    "*.huggingface.co",
+]
+ports = [443]
+
+# 内置 L7 权限策略预设
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/**"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = [
+    "/*/*/info/refs",
+    "/*/*/git-upload-pack",
+    "/datasets/*/*/info/refs",
+    "/datasets/*/*/git-upload-pack",
+    "/spaces/*/*/info/refs",
+    "/spaces/*/*/git-upload-pack",
+    "/*/*/info/lfs/objects/batch",
+    "/datasets/*/*/info/lfs/objects/batch",
+    "/spaces/*/*/info/lfs/objects/batch",
+]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}", "{{inference_host}}"]
+paths = ["/**"]
