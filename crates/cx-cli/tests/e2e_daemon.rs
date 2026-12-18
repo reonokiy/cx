@@ -374,6 +374,7 @@ test -n "$HTTPS_PROXY"
 test -f "$SSL_CERT_FILE"
 test -n "${{CX_ACTIVE_SHIM_DIR:-}}"
 test -x "$CX_ACTIVE_SHIM_DIR/fj"
+test -x "$CX_ACTIVE_SHIM_DIR/gh"
 echo "$PATH" | grep -Fq "$CX_ACTIVE_SHIM_DIR"
 
 # Declarative client file sync must populate forgejo-cli/keys.json under isolated XDG_DATA_HOME

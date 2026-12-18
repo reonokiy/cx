@@ -519,16 +519,17 @@ fn parse_valid_fallback_host(raw: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-fn render_fj_shim_script() -> &'static str {
-    r#"#!/bin/sh
+fn render_posix_unwrap_header(cmd_name: &str) -> String {
+    format!(
+        r#"#!/bin/sh
 _cx_shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-_cx_p_rem="${PATH:-}"
+_cx_p_rem="${{PATH:-}}"
 _cx_new_path=""
 while [ -n "$_cx_p_rem" ]; do
   case "$_cx_p_rem" in
     *:*)
-      _cx_entry="${_cx_p_rem%%:*}"
-      _cx_p_rem="${_cx_p_rem#*:}"
+      _cx_entry="${{_cx_p_rem%%:*}}"
+      _cx_p_rem="${{_cx_p_rem#*:}}"
       ;;
     *)
       _cx_entry="$_cx_p_rem"
@@ -541,27 +542,34 @@ while [ -n "$_cx_p_rem" ]; do
       _cx_entry_phys=$(CDPATH= cd -- "$_cx_entry" 2>/dev/null && pwd -P || printf '%s' "$_cx_entry")
     fi
     if [ "$_cx_entry_phys" != "$_cx_shim_dir" ]; then
-      _cx_new_path="${_cx_new_path:+$_cx_new_path:}$_cx_entry"
+      _cx_new_path="${{_cx_new_path:+$_cx_new_path:}}$_cx_entry"
     fi
   fi
 done
 PATH="$_cx_new_path"
 export PATH
 
-_cx_real_fj=$(command -v fj 2>/dev/null || true)
-if [ -z "$_cx_real_fj" ]; then
-  printf '%s\n' "cx fj shim: could not find real 'fj' binary in PATH" >&2
+_cx_real_cmd=$(command -v {cmd_name} 2>/dev/null || true)
+if [ -z "$_cx_real_cmd" ]; then
+  printf '%s\n' "cx {cmd_name} shim: could not find real '{cmd_name}' binary in PATH" >&2
   exit 127
 fi
+"#
+    )
+}
 
+fn render_fj_shim_script() -> String {
+    let mut s = render_posix_unwrap_header("fj");
+    s.push_str(
+        r#"
 if [ "$#" -eq 0 ]; then
-  exec "$_cx_real_fj"
+  exec "$_cx_real_cmd"
 fi
 
 for _cx_arg in "$@"; do
   case "$_cx_arg" in
     -H|--host|--host=*|-C|--cwd|--cwd=*|-h|--help|help|version|completion|*.*/*/*)
-      exec "$_cx_real_fj" "$@"
+      exec "$_cx_real_cmd" "$@"
       ;;
   esac
 done
@@ -576,36 +584,121 @@ if [ -n "$_cx_fj_host" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1;
   if [ -n "$_cx_remotes" ]; then
     case "$_cx_remotes" in
       *"$_cx_fj_host"*) ;;
-      *) exec "$_cx_real_fj" --host "$_cx_fj_host" "$@" ;;
+      *) exec "$_cx_real_cmd" --host "$_cx_fj_host" "$@" ;;
     esac
   fi
 fi
 
-exec "$_cx_real_fj" "$@"
-"#
+exec "$_cx_real_cmd" "$@"
+"#,
+    );
+    s
 }
 
-/// Generate runtime CLI shims in `bin_dir` (e.g. `fj` non-Forgejo-repo fallback wrapper)
-/// when signaled by injected launch env vars (`FJ_FALLBACK_HOST`).
-pub fn write_client_shims(bin_dir: &Path, client: &ClientLaunchSpec) -> anyhow::Result<bool> {
-    let valid_host = client
-        .env_inject
-        .get("FJ_FALLBACK_HOST")
-        .and_then(|v| parse_valid_fallback_host(v));
-    let shim_path = bin_dir.join("fj");
-    if valid_host.is_none() {
-        let _ = fs::remove_file(&shim_path);
-        return Ok(false);
-    }
+fn render_gh_shim_script() -> String {
+    let mut s = render_posix_unwrap_header("gh");
+    s.push_str(
+        r#"
+case "${CX_ALLOW_HOST_KEYRING:-}" in
+  1|true|TRUE|yes|YES)
+    ;;
+  *)
+    unset GNOME_KEYRING_CONTROL GNOME_KEYRING_PID KWALLET5_SOCKET SECRET_SERVICE_BUS_NAME
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null"
+    export DBUS_SESSION_BUS_ADDRESS
+    if [ -z "${GH_CONFIG_DIR:-}" ]; then
+      _cx_gh_cfg="$(CDPATH= cd -- "$_cx_shim_dir/.." && pwd -P)/gh-config"
+      if [ -d "$_cx_gh_cfg" ]; then
+        GH_CONFIG_DIR="$_cx_gh_cfg"
+        export GH_CONFIG_DIR
+      fi
+    fi
+    ;;
+esac
 
-    verify_private_owned_dir(bin_dir)?;
+exec "$_cx_real_cmd" "$@"
+"#,
+    );
+    s
+}
+
+fn write_shim_file(bin_dir: &Path, name: &str, script: &str) -> anyhow::Result<()> {
+    let shim_path = bin_dir.join(name);
     if let Ok(meta) = fs::symlink_metadata(&shim_path)
         && meta.is_symlink()
     {
         let _ = fs::remove_file(&shim_path);
     }
-    write_private_file_with_mode_atomic(&shim_path, render_fj_shim_script().as_bytes(), 0o700)?;
-    Ok(true)
+    write_private_file_with_mode_atomic(&shim_path, script.as_bytes(), 0o700)
+}
+
+fn prepare_isolated_gh_config_dir(
+    bin_dir: &Path,
+    xdg_config_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let gh_cfg_dir = bin_dir.parent().unwrap_or(bin_dir).join("gh-config");
+    verify_private_owned_dir(&gh_cfg_dir)?;
+    let _ = fs::remove_file(gh_cfg_dir.join("hosts.yml"));
+
+    let dst_cfg = gh_cfg_dir.join("config.yml");
+    let _ = fs::remove_file(&dst_cfg);
+    if let Some(xdg_cfg) = xdg_config_dir {
+        let src_cfg = xdg_cfg.join("gh").join("config.yml");
+        if fs::symlink_metadata(&src_cfg).is_ok() {
+            let _ = std::os::unix::fs::symlink(&src_cfg, &dst_cfg);
+        }
+    }
+    Ok(())
+}
+
+/// Generate runtime CLI shims in `bin_dir` (`fj` non-Forgejo-repo fallback wrapper and
+/// `gh` isolated D-Bus keyring / `gh-config` wrapper) when enabled by launch env vars.
+pub fn write_client_shims(bin_dir: &Path, client: &ClientLaunchSpec) -> anyhow::Result<bool> {
+    let xdg_cfg = resolve_root_dir(ClientFileRoot::XdgConfig).ok();
+    write_client_shims_with_xdg_config(bin_dir, client, xdg_cfg.as_deref())
+}
+
+pub(crate) fn write_client_shims_with_xdg_config(
+    bin_dir: &Path,
+    client: &ClientLaunchSpec,
+    xdg_config_dir: Option<&Path>,
+) -> anyhow::Result<bool> {
+    let valid_fj = client
+        .env_inject
+        .get("FJ_FALLBACK_HOST")
+        .and_then(|v| parse_valid_fallback_host(v))
+        .is_some();
+    let has_gh = client
+        .env_inject
+        .get("GH_TOKEN")
+        .is_some_and(|v| !v.is_empty())
+        || client
+            .env_inject
+            .get("GITHUB_TOKEN")
+            .is_some_and(|v| !v.is_empty());
+
+    if !valid_fj && !has_gh {
+        let _ = fs::remove_file(bin_dir.join("fj"));
+        let _ = fs::remove_file(bin_dir.join("gh"));
+        return Ok(false);
+    }
+
+    verify_private_owned_dir(bin_dir)?;
+
+    if valid_fj {
+        write_shim_file(bin_dir, "fj", &render_fj_shim_script())?;
+    } else {
+        let _ = fs::remove_file(bin_dir.join("fj"));
+    }
+
+    if has_gh {
+        prepare_isolated_gh_config_dir(bin_dir, xdg_config_dir)?;
+        write_shim_file(bin_dir, "gh", &render_gh_shim_script())?;
+    } else {
+        let _ = fs::remove_file(bin_dir.join("gh"));
+    }
+
+    Ok(valid_fj || has_gh)
 }
 
 /// Strip `remove_dir` entries from a colon-separated `PATH` value.
@@ -882,6 +975,64 @@ mod tests {
             strip_dir_from_path(&format!("{}:/usr/bin:/bin", shim_bin.display()), &shim_bin.display().to_string()),
             "/usr/bin:/bin"
         );
+
+        // Verify bin/gh shim isolates DBUS + GH_CONFIG_DIR cleanly while respecting CX_ALLOW_HOST_KEYRING
+        let xdg_cfg = base.join("xdg-cfg");
+        fs::create_dir_all(xdg_cfg.join("gh")).unwrap();
+        fs::write(xdg_cfg.join("gh/config.yml"), "git_protocol: https\n").unwrap();
+        fs::write(xdg_cfg.join("gh/hosts.yml"), "github.com:\n  oauth_token: old\n").unwrap();
+
+        let fake_gh = real_bin.join("gh");
+        fs::write(
+            &fake_gh,
+            "#!/bin/sh\nprintf 'DBUS=%s CFG=%s HOST_YML=%d CFG_YML=%d PATH=%s ARGS=%s\\n' \\\n  \"${DBUS_SESSION_BUS_ADDRESS:-<unset>}\" \\\n  \"${GH_CONFIG_DIR:-<unset>}\" \\\n  \"$([ -e \"${GH_CONFIG_DIR:-/nonexistent}/hosts.yml\" ] && echo 1 || echo 0)\" \\\n  \"$([ -e \"${GH_CONFIG_DIR:-/nonexistent}/config.yml\" ] && echo 1 || echo 0)\" \\\n  \"$PATH\" \\\n  \"$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh_client = ClientLaunchSpec {
+            env_inject: BTreeMap::from([
+                ("GH_TOKEN".into(), "gho_cx_test123".into()),
+                ("FJ_FALLBACK_HOST".into(), "https://git.nokiy.net".into()),
+            ]),
+            git_rewrites: vec![],
+            files: vec![],
+        };
+        assert!(write_client_shims_with_xdg_config(&shim_bin, &gh_client, Some(&xdg_cfg)).unwrap());
+        let shim_gh = shim_bin.join("gh");
+        assert!(shim_gh.exists());
+        assert!(Command::new("sh").args(["-n", shim_gh.to_str().unwrap()]).status().unwrap().success());
+
+        let out_gh_isolated = Command::new(&shim_gh)
+            .args(["auth", "status"])
+            .env("PATH", &combined_path)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+            .env("GNOME_KEYRING_CONTROL", "/tmp/keyring")
+            .env_remove("GH_CONFIG_DIR")
+            .env_remove("CX_ALLOW_HOST_KEYRING")
+            .output()
+            .unwrap();
+        assert!(out_gh_isolated.status.success());
+        let out_str = String::from_utf8_lossy(&out_gh_isolated.stdout);
+        assert!(out_str.contains("DBUS=unix:path=/dev/null"), "got:\n{out_str}");
+        assert!(out_str.contains(&format!("CFG={}", base.join("gh-config").display())), "got:\n{out_str}");
+        assert!(out_str.contains("HOST_YML=0"), "got:\n{out_str}");
+        assert!(out_str.contains("CFG_YML=1"), "got:\n{out_str}");
+        assert!(!out_str.contains(&shim_bin.display().to_string()), "got:\n{out_str}");
+        assert!(out_str.contains("ARGS=auth status"), "got:\n{out_str}");
+
+        // With CX_ALLOW_HOST_KEYRING=1, host D-Bus and default GH_CONFIG_DIR stay untouched
+        let out_gh_allowed = Command::new(&shim_gh)
+            .args(["auth", "status"])
+            .env("PATH", &combined_path)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+            .env("CX_ALLOW_HOST_KEYRING", "1")
+            .env_remove("GH_CONFIG_DIR")
+            .output()
+            .unwrap();
+        let allowed_str = String::from_utf8_lossy(&out_gh_allowed.stdout);
+        assert!(allowed_str.contains("DBUS=unix:path=/run/user/1000/bus"), "got:\n{allowed_str}");
+        assert!(allowed_str.contains("CFG=<unset>"), "got:\n{allowed_str}");
 
         let _ = fs::remove_dir_all(&base);
     }
