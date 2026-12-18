@@ -215,12 +215,67 @@ pub struct AuditQueryParams {
 // Credential Resolution & Shared HTTP Client
 // ============================================================================
 
-pub fn build_http_client() -> reqwest::Client {
+pub fn extract_url_host(server_url: &str) -> Option<String> {
+    let trimmed = server_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next()?.trim();
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    let host = host.trim().trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn env_points_at_active_proxy() -> bool {
+    let Ok(proxy_addr) = std::env::var("CX_ACTIVE_PROXY") else {
+        return false;
+    };
+    let proxy_addr = proxy_addr.trim();
+    if proxy_addr.is_empty() {
+        return false;
+    }
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|var| {
+        std::env::var(var)
+            .ok()
+            .is_some_and(|val| val.contains(proxy_addr))
+    })
+}
+
+pub fn build_direct_http_client(connect_timeout: Duration, timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub fn build_http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    if env_points_at_active_proxy() {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub fn validate_server_url(raw: &str) -> anyhow::Result<String> {

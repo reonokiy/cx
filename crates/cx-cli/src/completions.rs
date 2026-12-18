@@ -841,7 +841,12 @@ mod tests {
                     "{shell:?} completion missing `{expected}`"
                 );
             }
-            for hidden in ["__netns-init", "__netns-probe", "git-credential"] {
+            for hidden in [
+                "__netns-init",
+                "__netns-probe",
+                "__daemon-serve",
+                "git-credential",
+            ] {
                 assert!(
                     !script.contains(hidden),
                     "{shell:?} completion leaked hidden command `{hidden}`"

@@ -348,8 +348,15 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
-fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_activated_proxy_val(val: &str, active_proxy: Option<&str>) -> bool {
+    active_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|addr| val.contains(addr))
 }
 
 /// Sanitize parent environment (stripping `CX_*` auth vars!) and inject CA + virtual key + git rewrite.
@@ -390,6 +397,50 @@ where
         .into_iter()
         .filter(|(k, _)| !is_sensitive_cx_env(k))
         .collect();
+
+    // If invoked from inside a `cx activate` shell, clear its host-loopback proxy variables
+    // (unreachable inside NetNS) and rewind appended GIT_CONFIG_* entries before injecting ours.
+    let active_proxy = env.remove("CX_ACTIVE_PROXY");
+    env.remove("CX_ACTIVE_PROFILE");
+    if active_proxy.is_some() {
+        for key in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            if env
+                .get(key)
+                .is_some_and(|v| is_activated_proxy_val(v, active_proxy.as_deref()))
+            {
+                env.remove(key);
+            }
+        }
+        env.remove("CX_GIT_CRED_MAP");
+    }
+    if let Some(orig_raw) = env.remove("CX_ORIG_GIT_CONFIG_COUNT") {
+        let total = env
+            .get("GIT_CONFIG_COUNT")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let orig_trimmed = orig_raw.trim();
+        let orig_count = if orig_trimmed.is_empty() {
+            env.remove("GIT_CONFIG_COUNT");
+            0
+        } else if let Ok(n) = orig_trimmed.parse::<usize>() {
+            env.insert("GIT_CONFIG_COUNT".into(), n.to_string());
+            n
+        } else {
+            env.remove("GIT_CONFIG_COUNT");
+            0
+        };
+        for idx in orig_count..total {
+            env.remove(&format!("GIT_CONFIG_KEY_{idx}"));
+            env.remove(&format!("GIT_CONFIG_VALUE_{idx}"));
+        }
+    }
 
     if isolate_host_keyring {
         for key in [
@@ -477,7 +528,12 @@ where
 
 fn is_sensitive_cx_env(key: &str) -> bool {
     let up = key.to_ascii_uppercase();
-    up.starts_with("CX_") && !up.starts_with("CX_GIT_CRED_")
+    up.starts_with("CX_")
+        && !up.starts_with("CX_GIT_CRED_")
+        && !matches!(
+            up.as_str(),
+            "CX_ACTIVE_PROXY" | "CX_ACTIVE_PROFILE" | "CX_ORIG_GIT_CONFIG_COUNT"
+        )
 }
 
 fn build_clean_nsswitch() -> String {
@@ -500,7 +556,7 @@ fn build_clean_nsswitch() -> String {
     out
 }
 
-async fn resolve_socket_addr(endpoint: &str) -> anyhow::Result<SocketAddr> {
+pub(crate) async fn resolve_socket_addr(endpoint: &str) -> anyhow::Result<SocketAddr> {
     if let Ok(sa) = endpoint.parse::<SocketAddr>() {
         return Ok(sa);
     }
@@ -737,6 +793,71 @@ mod tests {
         assert_eq!(
             env.get("GIT_CONFIG_VALUE_3").map(String::as_str),
             Some("!'/opt/my'\\''s tools/cx' git-credential")
+        );
+    }
+
+    #[test]
+    fn child_env_strips_activated_daemon_proxy_and_deduplicates_git_config() {
+        let base = vec![
+            ("CX_ACTIVE_PROFILE".into(), "default".into()),
+            ("CX_ACTIVE_PROXY".into(), "127.0.0.1:43125".into()),
+            (
+                "HTTPS_PROXY".into(),
+                "http://cx:secret@127.0.0.1:43125".into(),
+            ),
+            (
+                "https_proxy".into(),
+                "http://cx:secret@127.0.0.1:43125".into(),
+            ),
+            ("CX_ORIG_GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_COUNT".into(), "4".into()),
+            ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "Tester".into()),
+            (
+                "GIT_CONFIG_KEY_1".into(),
+                "url.https://github.com/.insteadOf".into(),
+            ),
+            ("GIT_CONFIG_VALUE_1".into(), "git@github.com:".into()),
+            (
+                "GIT_CONFIG_KEY_2".into(),
+                "credential.https://github.com.helper".into(),
+            ),
+            ("GIT_CONFIG_VALUE_2".into(), "".into()),
+            (
+                "GIT_CONFIG_KEY_3".into(),
+                "credential.https://github.com.helper".into(),
+            ),
+            (
+                "GIT_CONFIG_VALUE_3".into(),
+                "!'cx' git-credential".into(),
+            ),
+        ];
+        let rewrites = vec![GitRewriteRule {
+            host: "git.nokiy.net".into(),
+            from: vec!["git@git.nokiy.net:".into()],
+            credential_username: "x-access-token".into(),
+            virtual_key: "fj_cx_new".into(),
+        }];
+
+        let env = build_child_env_from(
+            base,
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &BTreeMap::new(),
+            &rewrites,
+            "/usr/local/bin/cx",
+            true,
+        );
+        assert!(!env.contains_key("CX_ACTIVE_PROXY"));
+        assert!(!env.contains_key("CX_ACTIVE_PROFILE"));
+        assert!(!env.contains_key("CX_ORIG_GIT_CONFIG_COUNT"));
+        assert!(!env.contains_key("HTTPS_PROXY"));
+        assert!(!env.contains_key("https_proxy"));
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("4"));
+        assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("user.name"));
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").map(String::as_str),
+            Some("url.https://git.nokiy.net/.insteadOf")
         );
     }
 }

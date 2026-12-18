@@ -1,8 +1,8 @@
 use clap::Parser;
 use cx_cli::cli::{
-    AuditAction, Cli, Commands, KeyAction, PlatformAction, ProfileAction, ProviderAction,
-    RuleAction, SecretAction, SessionAction, TokenAction, resolve_manifest_file_arg,
-    resolve_provider_update_args, split_brace_aware_csv,
+    AuditAction, Cli, Commands, DaemonAction, KeyAction, PlatformAction, ProfileAction,
+    ProviderAction, RuleAction, SecretAction, SessionAction, TokenAction,
+    resolve_manifest_file_arg, resolve_provider_update_args, split_brace_aware_csv,
 };
 use cx_cli::commands::{
     cmd_doctor, cmd_exec, cmd_git_credential, cmd_key_create, cmd_key_list, cmd_key_revoke,
@@ -10,6 +10,10 @@ use cx_cli::commands::{
     cmd_token_revoke, cmd_whoami,
 };
 use cx_cli::completions::generate_completions;
+use cx_cli::daemon::{
+    cmd_activate, cmd_daemon_restart, cmd_daemon_start, cmd_daemon_status, cmd_daemon_stop,
+    run_daemon_serve,
+};
 use cx_cli::manage_ops::{
     AuditListOpts, SecretSetOpts, cmd_audit_list, cmd_audit_show, cmd_secret_delete,
     cmd_secret_list, cmd_secret_set, cmd_session_revoke, cmd_status,
@@ -156,6 +160,24 @@ async fn dispatch_command(command: Commands) -> anyhow::Result<i32> {
             action: SessionAction::Revoke { session_id },
         } => {
             cmd_session_revoke(session_id).await?;
+            Ok(0)
+        }
+        Commands::Activate {
+            shell,
+            profile,
+            soft,
+            timeout_secs,
+        } => cmd_activate(shell, profile, soft, timeout_secs).await,
+        Commands::Daemon { action } => {
+            dispatch_daemon(action).await?;
+            Ok(0)
+        }
+        Commands::DaemonServe {
+            dir,
+            profile,
+            connect_timeout_secs,
+        } => {
+            run_daemon_serve(dir, profile, connect_timeout_secs).await?;
             Ok(0)
         }
         Commands::Exec {
@@ -551,5 +573,14 @@ async fn dispatch_audit(action: AuditAction) -> anyhow::Result<()> {
             .await
         }
         AuditAction::Show { event_id, json } => cmd_audit_show(event_id, json).await,
+    }
+}
+
+async fn dispatch_daemon(action: DaemonAction) -> anyhow::Result<()> {
+    match action {
+        DaemonAction::Status { profile, json } => cmd_daemon_status(profile, json).await,
+        DaemonAction::Start { profile, json } => cmd_daemon_start(profile, json).await,
+        DaemonAction::Stop { profile, all } => cmd_daemon_stop(profile, all).await,
+        DaemonAction::Restart { profile, json } => cmd_daemon_restart(profile, json).await,
     }
 }

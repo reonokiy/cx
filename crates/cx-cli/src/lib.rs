@@ -2,6 +2,7 @@ pub mod cli;
 pub mod commands;
 pub mod completions;
 pub mod console_api;
+pub mod daemon;
 pub mod dns;
 pub mod manage_ops;
 pub mod manage_platform;

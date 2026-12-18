@@ -192,6 +192,33 @@ cx audit show 42 --json
 cx session revoke sess_0123456789abcdef
 ```
 
+### 8. Shell 初始化自动监听（`cx activate` 与用户态后台守护进程 `cx daemon`）
+
+如果希望在交互式终端中像 `mise activate` 一样初始化后直接运行 `gh`、`hf`、`git`、`curl`、`python` 等工具（无需每次显式加 `cx exec` 或逐个命令做别名），可以激活用户态后台监听守护进程：
+
+```bash
+# 当前终端立即启用默认 Profile
+eval "$(cx activate bash)"
+
+# 写入 ~/.bashrc（离线或连不上服务端时仅警告并保持 exit 0）
+eval "$(cx activate bash --soft)"
+
+# Zsh / Fish
+eval "$(cx activate zsh -p dev)"
+cx activate fish | source
+
+# 退出当前 Shell 的代理注入并恢复原有环境变量
+cx_deactivate
+```
+
+- **单实例复用与自动续期**：守护进程按 `(server_url, profile)` 复用 `$XDG_RUNTIME_DIR/cx/daemons` 下的单实例（首个终端拉起，后续终端毫秒级复用），后台在 Session 过期前自动续期并在本地透明映射虚拟密钥。
+- **日常管理**：
+  - `cx daemon status [--profile <name>] [--json]`
+  - `cx daemon start [-p <name>] [--json]`
+  - `cx daemon stop [-p <name> | --all]`
+  - `cx daemon restart [-p <name>] [--json]`
+- 对于不遵守 `HTTPS_PROXY` 环境变量的极少数程序，仍可随时使用 `cx exec -- <command>` 走内核级 Rootless NetNS 透明劫持。
+
 ## Server Deployment (Docker / GHCR)
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every `v*` release:

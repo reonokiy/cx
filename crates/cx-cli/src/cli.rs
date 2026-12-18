@@ -225,6 +225,34 @@ pub enum Commands {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// Emit shell hook to activate background proxy listening (e.g. `eval "$(cx activate bash)"`)
+    #[command(
+        after_help = "Examples:\n  \
+            eval \"$(cx activate bash)\"\n  \
+            eval \"$(cx activate bash --soft)\"   # safe for ~/.bashrc\n  \
+            eval \"$(cx activate zsh -p dev)\"\n  \
+            cx activate fish | source\n\n\
+        Deactivate inside the shell with: cx_deactivate"
+    )]
+    Activate {
+        /// Target shell syntax
+        #[arg(value_enum)]
+        shell: ShellArg,
+        /// Profile name to activate (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Warn and exit 0 instead of failing if cx-server is unreachable (recommended in ~/.bashrc)
+        #[arg(long)]
+        soft: bool,
+        /// Daemon connect timeout in seconds (defaults to 3 with --soft, 10 otherwise)
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
+    },
+    /// Manage persistent user-space background proxy daemons used by `cx activate`
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
     /// Execute a command with transparent secretless credential injection
     #[command(
         after_help = "Examples:\n  \
@@ -288,6 +316,16 @@ pub enum Commands {
     /// Internal single-threaded Rootless NetNS capability probe
     #[command(name = "__netns-probe", hide = true)]
     NetnsProbe,
+    /// Internal persistent background proxy daemon process
+    #[command(name = "__daemon-serve", hide = true)]
+    DaemonServe {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        profile: String,
+        #[arg(long, default_value_t = 10)]
+        connect_timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -910,6 +948,46 @@ pub enum SessionAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Show status of background cx proxy daemons
+    Status {
+        /// Filter to a specific profile
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start or ensure the background proxy daemon is running for a profile
+    Start {
+        /// Profile name (defaults to active/default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one or all background cx proxy daemons
+    Stop {
+        /// Profile name (defaults to active/default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME", conflicts_with = "all")]
+        profile: Option<String>,
+        /// Stop all running cx daemons for this user
+        #[arg(long, conflicts_with = "profile")]
+        all: bool,
+    },
+    /// Restart the background proxy daemon for a profile
+    Restart {
+        /// Profile name (defaults to active/default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 pub fn resolve_manifest_file_arg(
     file: Option<PathBuf>,
     positional: Option<PathBuf>,
@@ -1367,5 +1445,17 @@ mod tests {
             cli.command,
             Commands::Audit { action: AuditAction::List { all_profiles: true, decision: Some(DecisionArg::Deny), limit: 100, csv: true, .. } }
         ));
+
+        // Activate & Daemon subcommands
+        let cli = Cli::try_parse_from([
+            "cx", "activate", "bash", "-p", "dev", "--soft", "--timeout-secs", "4",
+        ]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Activate { shell: ShellArg::Bash, profile: Some(_), soft: true, timeout_secs: Some(4) }
+        ));
+        assert!(Cli::try_parse_from(["cx", "daemon", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cx", "daemon", "stop", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["cx", "daemon", "stop", "-p", "dev", "--all"]).is_err());
     }
 }

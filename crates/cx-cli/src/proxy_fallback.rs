@@ -21,14 +21,35 @@ pub struct LocalFallbackProxy {
     pub expected_basic_auth: String,
 }
 
+pub(crate) fn build_proxy_basic_auth(nonce: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("cx:{nonce}"))
+    )
+}
+
+pub(crate) fn check_proxy_basic_auth(req: &Request<Incoming>, expected_auth: &str) -> bool {
+    let presented = req
+        .headers()
+        .get(http::header::PROXY_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    constant_time_eq_str(presented, expected_auth)
+}
+
+pub(crate) fn proxy_auth_required_response() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        .header(http::header::PROXY_AUTHENTICATE, "Basic realm=\"cx\"")
+        .body(Full::new(Bytes::from("proxy auth required")))
+        .unwrap()
+}
+
 impl LocalFallbackProxy {
     pub async fn start(router: Arc<TrafficRouter>, nonce: &str) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let expected_basic = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("cx:{nonce}"))
-        );
+        let expected_basic = build_proxy_basic_auth(nonce);
 
         let auth_check = expected_basic.clone();
         tokio::spawn(async move {
@@ -74,17 +95,8 @@ async fn handle_proxy_request(
     expected_auth: &str,
 ) -> Response<Full<Bytes>> {
     // Enforce per-exec ephemeral Proxy-Authorization nonce (prevents local multi-user hijacking)
-    let presented = req
-        .headers()
-        .get(http::header::PROXY_AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !constant_time_eq_str(presented, expected_auth) {
-        return Response::builder()
-            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-            .header(http::header::PROXY_AUTHENTICATE, "Basic realm=\"cx\"")
-            .body(Full::new(Bytes::from("proxy auth required")))
-            .unwrap();
+    if !check_proxy_basic_auth(&req, expected_auth) {
+        return proxy_auth_required_response();
     }
 
     if req.method() == Method::CONNECT {
@@ -128,7 +140,7 @@ async fn handle_proxy_request(
     router.forward_http_via_quic(req, "http", &host, port).await
 }
 
-fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     if authority.is_empty() {
         return None;
     }

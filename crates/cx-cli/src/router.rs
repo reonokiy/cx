@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use bytes::Bytes;
 use cx_crypto::EphemeralCa;
 use cx_protocol::{
@@ -22,6 +23,58 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::sni::{PeekedProtocol, PrefixedStream, inspect_first_bytes};
+
+/// Rewrite presented local virtual keys into the active session's ephemeral virtual keys
+/// across Authorization (Bearer / token / Basic / raw) and custom header slots (e.g. X-API-Key).
+pub fn translate_virtual_key_headers(
+    headers: &mut [(String, Vec<u8>)],
+    vk_map: &BTreeMap<String, String>,
+) {
+    if vk_map.is_empty() {
+        return;
+    }
+    for (name, val) in headers {
+        let Ok(val_str) = std::str::from_utf8(val) else {
+            continue;
+        };
+        let trimmed = val_str.trim();
+        if name.eq_ignore_ascii_case("authorization")
+            && let Some(b64) = trimmed
+                .strip_prefix("Basic ")
+                .or_else(|| trimmed.strip_prefix("basic "))
+        {
+            let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+                continue;
+            };
+            let Ok(pair) = String::from_utf8(decoded) else {
+                continue;
+            };
+            let Some((user, pass)) = pair.split_once(':') else {
+                continue;
+            };
+            if let Some(new_vk) = vk_map.get(pass) {
+                let encoded = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{user}:{new_vk}").as_bytes());
+                *val = format!("Basic {encoded}").into_bytes();
+            } else if pass.is_empty()
+                && let Some(new_vk) = vk_map.get(user)
+            {
+                let encoded = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{new_vk}:").as_bytes());
+                *val = format!("Basic {encoded}").into_bytes();
+            }
+            continue;
+        }
+
+        if let Some(new_vk) = vk_map.get(trimmed) {
+            *val = new_vk.as_bytes().to_vec();
+        } else if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace)
+            && let Some(new_vk) = vk_map.get(rest.trim())
+        {
+            *val = format!("{scheme} {new_vk}").into_bytes();
+        }
+    }
+}
 
 /// Unified 3-Tier Router shared by both Rootless NetNS (`smoltcp`) and `--mode proxy` fallback.
 #[derive(Clone)]
@@ -275,64 +328,120 @@ impl TrafficRouter {
             profile_hint: Some(self.profile.clone()),
         };
 
-        let (mut q_send, mut q_recv) = match self.tunnel.open_l7_stream(&meta).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("failed opening QUIC L7 stream: {e}"),
-                );
-            }
-        };
-
-        if let Err(e) = q_send.write_all(&body_bytes).await {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("failed writing body to QUIC stream: {e}"),
-            );
-        }
-        let _ = q_send.finish();
-
-        let resp_meta: ResponseMeta = match read_frame(&mut q_recv).await {
-            Ok(m) => m,
-            Err(e) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("failed reading ResponseMeta from cx-server: {e}"),
-                );
-            }
-        };
-
-        let resp_body = match q_recv.read_to_end(64 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(e) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("failed reading response body from cx-server: {e}"),
-                );
-            }
-        };
-
-        let status = StatusCode::from_u16(resp_meta.status).unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut builder = Response::builder().status(status);
-        for (k, v) in resp_meta.headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_bytes(&v),
-            ) {
-                builder = builder.header(hn, hv);
-            }
-        }
-        builder
-            .body(Full::new(Bytes::from(resp_body)))
-            .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "response build error"))
+        forward_meta_over_tunnel(&self.tunnel, &meta, &body_bytes).await
     }
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+pub(crate) async fn forward_meta_over_tunnel(
+    tunnel: &QuicTunnelClient,
+    meta: &RequestMeta,
+    body_bytes: &[u8],
+) -> Response<Full<Bytes>> {
+    let (mut q_send, q_recv) = match tunnel.open_l7_stream(meta).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("failed opening QUIC L7 stream: {e}"),
+            );
+        }
+    };
+
+    if let Err(e) = q_send.write_all(body_bytes).await {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!("failed writing body to QUIC stream: {e}"),
+        );
+    }
+    let _ = q_send.finish();
+
+    read_l7_response(q_recv).await
+}
+
+pub(crate) async fn read_l7_response(mut q_recv: quinn::RecvStream) -> Response<Full<Bytes>> {
+    let resp_meta: ResponseMeta = match read_frame(&mut q_recv).await {
+        Ok(m) => m,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("failed reading ResponseMeta from cx-server: {e}"),
+            );
+        }
+    };
+
+    let resp_body = match q_recv.read_to_end(64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("failed reading response body from cx-server: {e}"),
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(resp_meta.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for (k, v) in resp_meta.headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_bytes(&v),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    builder
+        .body(Full::new(Bytes::from(resp_body)))
+        .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "response build error"))
+}
+
+pub(crate) fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Full::new(Bytes::from(format!("cx gateway error: {msg}\n"))))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_bearer_token_basic_and_raw_virtual_keys() {
+        let map = BTreeMap::from([
+            ("gh_init".to_string(), "gh_rotated".to_string()),
+            ("fj_init".to_string(), "fj_rotated".to_string()),
+            ("oa_init".to_string(), "oa_rotated".to_string()),
+        ]);
+
+        let basic_pw = base64::engine::general_purpose::STANDARD.encode("x-access-token:fj_init");
+        let basic_user = base64::engine::general_purpose::STANDARD.encode("fj_init:");
+        let mut headers = vec![
+            ("authorization".into(), b"Bearer gh_init".to_vec()),
+            ("x-alt-token".into(), b"token gh_init".to_vec()),
+            ("x-api-key".into(), b"oa_init".to_vec()),
+            ("x-unchanged".into(), b"keep-me".to_vec()),
+        ];
+        translate_virtual_key_headers(&mut headers, &map);
+        assert_eq!(headers[0].1, b"Bearer gh_rotated");
+        assert_eq!(headers[1].1, b"token gh_rotated");
+        assert_eq!(headers[2].1, b"oa_rotated");
+        assert_eq!(headers[3].1, b"keep-me");
+
+        let mut basic_headers = vec![
+            ("Authorization".into(), format!("Basic {basic_pw}").into_bytes()),
+        ];
+        translate_virtual_key_headers(&mut basic_headers, &map);
+        let expected_pw =
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("x-access-token:fj_rotated"));
+        assert_eq!(basic_headers[0].1, expected_pw.as_bytes());
+
+        let mut basic_user_headers = vec![
+            ("Authorization".into(), format!("Basic {basic_user}").into_bytes()),
+        ];
+        translate_virtual_key_headers(&mut basic_user_headers, &map);
+        let expected_user =
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("fj_rotated:"));
+        assert_eq!(basic_user_headers[0].1, expected_user.as_bytes());
+    }
 }
