@@ -212,6 +212,7 @@ cx_deactivate
 ```
 
 - **单实例复用与自动续期**：守护进程按 `(server_url, profile)` 复用 `$XDG_RUNTIME_DIR/cx/daemons` 下的单实例（首个终端拉起，后续终端毫秒级复用），后台在 Session 过期前自动续期并在本地透明映射虚拟密钥。
+- **跨机器无感客户端托管（`[[files]]` 与运行时 Shim）**：针对读取本地凭据文件而非环境变量的工具（如 `fj` 的 `$XDG_DATA_HOME/forgejo-cli/keys.json`），服务端 `[[files]]` 模板会以 `0600` 权限原子合并当前主机条目并自动备份已有真实凭据；当注入 `FJ_FALLBACK_HOST` 时，还会自动把轻量 `fj` shim 置于运行时 `PATH`（退出时 `cx_deactivate` 自动恢复），确保跨机器及非 Forgejo 仓库下直接可用。
 - **日常管理**：
   - `cx daemon status [--profile <name>] [--json]`
   - `cx daemon start [-p <name>] [--json]`

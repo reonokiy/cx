@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cx_crypto::VirtualKeySpec;
-use cx_protocol::DefaultRouteAction;
+use cx_protocol::{ClientFileFormat, ClientFileRoot, DefaultRouteAction};
 use serde::{Deserialize, Serialize};
 
 pub const BUILTIN_GITHUB_TOML: &str = include_str!("../../../providers/github.toml");
@@ -41,6 +41,9 @@ pub struct ProviderManifest {
     /// Optional declarative Git SSH->HTTPS rewrite rules for the client.
     #[serde(default)]
     pub git: Vec<GitRuleTemplate>,
+    /// Optional declarative client config/credential file merge rules (e.g. `$XDG_DATA_HOME/forgejo-cli/keys.json`).
+    #[serde(default)]
+    pub files: Vec<FileRuleTemplate>,
     /// Tier 1 credential injection rules. Their hosts are automatically aggregated
     /// as the provider's Tier 1 `inject_hosts` (single source of truth).
     #[serde(default)]
@@ -153,6 +156,24 @@ pub struct GitRuleTemplate {
 
 fn default_git_user() -> String {
     "x-access-token".to_string()
+}
+
+/// Declarative client-side file merge template (rendered per-session with virtual key & params).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRuleTemplate {
+    pub root: ClientFileRoot,
+    pub path: String,
+    #[serde(default = "default_file_format")]
+    pub format: ClientFileFormat,
+    pub key_path: Vec<String>,
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub defaults: Option<serde_json::Value>,
+}
+
+fn default_file_format() -> ClientFileFormat {
+    ClientFileFormat::JsonMerge
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -274,10 +274,44 @@ pub struct GitRewriteRule {
     pub virtual_key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFileRoot {
+    /// `$XDG_DATA_HOME` (fallback `~/.local/share`)
+    XdgData,
+    /// `$XDG_CONFIG_HOME` (fallback `~/.config`)
+    XdgConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFileFormat {
+    JsonMerge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFileSpec {
+    pub root: ClientFileRoot,
+    pub rel_path: String,
+    pub format: ClientFileFormat,
+    pub key_path: Vec<String>,
+    pub value: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<serde_json::Value>,
+    #[serde(default)]
+    pub virtual_key: String,
+    #[serde(default)]
+    pub virtual_key_prefix: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientLaunchSpec {
+    #[serde(default)]
     pub env_inject: BTreeMap<String, String>,
+    #[serde(default)]
     pub git_rewrites: Vec<GitRewriteRule>,
+    #[serde(default)]
+    pub files: Vec<ClientFileSpec>,
 }
 
 // --- Control Plane REST DTOs ---

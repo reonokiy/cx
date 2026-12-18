@@ -16,6 +16,7 @@ use tokio::net::lookup_host;
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use crate::client_env::{ScopedClientFilesGuard, strip_dir_from_path, write_client_shims};
 use crate::netns::{create_bootstrap_socketpair, diagnose_netns, recv_tun_fd, send_ready_ack};
 use crate::netstack::{LinuxTunIo, run_netstack};
 use crate::proxy_fallback::LocalFallbackProxy;
@@ -156,13 +157,22 @@ pub async fn execute_command_with_options(
         direct_overrides: Arc::new(BTreeMap::new()),
     });
 
-    // 3. Prepare base sanitized child environment
+    // 3. Prepare runtime client shims, declarative credential files, and sanitized child environment
+    let bin_dir = runtime_dir.dir.join("bin");
+    let shim_dir_opt = if write_client_shims(&bin_dir, &session.client)? {
+        Some(bin_dir.as_path())
+    } else {
+        None
+    };
+    let mut files_guard = ScopedClientFilesGuard::apply(&session.client.files)?;
+
     let isolate_host_keyring = !(allow_host_keyring || env_allow_host_keyring());
     let child_env = build_child_env(
         &merged_ca_path,
         &extra_ca_path,
         &session.client.env_inject,
         &session.client.git_rewrites,
+        shim_dir_opt,
         isolate_host_keyring,
     );
 
@@ -200,6 +210,7 @@ pub async fn execute_command_with_options(
         InterceptMode::Auto => unreachable!(),
     };
 
+    files_guard.restore();
     tunnel.close();
     Ok(exit_code)
 }
@@ -365,6 +376,7 @@ fn build_child_env(
     extra_ca_path: &Path,
     env_inject: &BTreeMap<String, String>,
     git_rewrites: &[GitRewriteRule],
+    shim_bin_dir: Option<&Path>,
     isolate_host_keyring: bool,
 ) -> BTreeMap<String, String> {
     let self_exe = std::env::current_exe()
@@ -376,17 +388,20 @@ fn build_child_env(
         extra_ca_path,
         env_inject,
         git_rewrites,
+        shim_bin_dir,
         &self_exe,
         isolate_host_keyring,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_child_env_from<I>(
     base_vars: I,
     merged_ca_path: &Path,
     extra_ca_path: &Path,
     env_inject: &BTreeMap<String, String>,
     git_rewrites: &[GitRewriteRule],
+    shim_bin_dir: Option<&Path>,
     self_exe: &str,
     isolate_host_keyring: bool,
 ) -> BTreeMap<String, String>
@@ -397,6 +412,12 @@ where
         .into_iter()
         .filter(|(k, _)| !is_sensitive_cx_env(k))
         .collect();
+
+    if let Some(old_shim_dir) = env.remove("CX_ACTIVE_SHIM_DIR")
+        && let Some(path_val) = env.get("PATH").cloned()
+    {
+        env.insert("PATH".into(), strip_dir_from_path(&path_val, &old_shim_dir));
+    }
 
     // If invoked from inside a `cx activate` shell, clear its host-loopback proxy variables
     // (unreachable inside NetNS) and rewind appended GIT_CONFIG_* entries before injecting ours.
@@ -478,6 +499,15 @@ where
         env.insert(k.clone(), v.clone());
     }
 
+    if let Some(dir) = shim_bin_dir {
+        let dir_str = dir.display().to_string();
+        let updated = match env.get("PATH").map(String::as_str) {
+            Some(p) if !p.is_empty() => format!("{dir_str}:{p}"),
+            _ => dir_str,
+        };
+        env.insert("PATH".into(), updated);
+    }
+
     // Declarative git HTTPS rewrite + host-indexed virtual credential helper via GIT_CONFIG_COUNT
     if !git_rewrites.is_empty() {
         let mut count: usize = env
@@ -532,7 +562,10 @@ fn is_sensitive_cx_env(key: &str) -> bool {
         && !up.starts_with("CX_GIT_CRED_")
         && !matches!(
             up.as_str(),
-            "CX_ACTIVE_PROXY" | "CX_ACTIVE_PROFILE" | "CX_ORIG_GIT_CONFIG_COUNT"
+            "CX_ACTIVE_PROXY"
+                | "CX_ACTIVE_PROFILE"
+                | "CX_ACTIVE_SHIM_DIR"
+                | "CX_ORIG_GIT_CONFIG_COUNT"
         )
 }
 
@@ -701,6 +734,7 @@ mod tests {
             Path::new("/tmp/extra.pem"),
             &BTreeMap::new(),
             &[],
+            None,
             "/usr/local/bin/cx",
             true,
         );
@@ -724,6 +758,7 @@ mod tests {
             Path::new("/tmp/extra.pem"),
             &BTreeMap::new(),
             &[],
+            None,
             "/usr/local/bin/cx",
             false,
         );
@@ -766,6 +801,7 @@ mod tests {
             Path::new("/tmp/extra.pem"),
             &BTreeMap::new(),
             &rewrites,
+            None,
             "/opt/my's tools/cx",
             true,
         );
@@ -799,8 +835,10 @@ mod tests {
     #[test]
     fn child_env_strips_activated_daemon_proxy_and_deduplicates_git_config() {
         let base = vec![
+            ("PATH".into(), "/tmp/daemon-shim:/usr/local/bin:/usr/bin".into()),
             ("CX_ACTIVE_PROFILE".into(), "default".into()),
             ("CX_ACTIVE_PROXY".into(), "127.0.0.1:43125".into()),
+            ("CX_ACTIVE_SHIM_DIR".into(), "/tmp/daemon-shim".into()),
             (
                 "HTTPS_PROXY".into(),
                 "http://cx:secret@127.0.0.1:43125".into(),
@@ -845,14 +883,20 @@ mod tests {
             Path::new("/tmp/extra.pem"),
             &BTreeMap::new(),
             &rewrites,
+            Some(Path::new("/tmp/exec-shim")),
             "/usr/local/bin/cx",
             true,
         );
         assert!(!env.contains_key("CX_ACTIVE_PROXY"));
         assert!(!env.contains_key("CX_ACTIVE_PROFILE"));
+        assert!(!env.contains_key("CX_ACTIVE_SHIM_DIR"));
         assert!(!env.contains_key("CX_ORIG_GIT_CONFIG_COUNT"));
         assert!(!env.contains_key("HTTPS_PROXY"));
         assert!(!env.contains_key("https_proxy"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/tmp/exec-shim:/usr/local/bin:/usr/bin")
+        );
         assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("4"));
         assert_eq!(env.get("GIT_CONFIG_KEY_0").map(String::as_str), Some("user.name"));
         assert_eq!(

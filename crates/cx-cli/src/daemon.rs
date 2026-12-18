@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cli::ShellArg;
+use crate::client_env::{
+    FlockGuard, sync_client_files, verify_private_owned_dir, write_client_shims,
+    write_private_file_atomic,
+};
 use crate::commands::{ClientCredentials, format_table, format_unix_ts};
 use crate::console_api::{
     build_direct_http_client, ensure_ok, extract_url_host, print_json, send_control_request,
@@ -80,6 +84,8 @@ pub struct DaemonStateFile {
     pub started_at: i64,
     pub initial_session_id: String,
     pub client: ClientLaunchSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_bin_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,56 +130,6 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn verify_private_owned_dir(dir: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create runtime directory `{}`", dir.display()))?;
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("failed to inspect directory `{}`", dir.display()))?;
-    if meta.is_symlink() || !meta.is_dir() {
-        bail!(
-            "runtime path `{}` is not a regular directory",
-            dir.display()
-        );
-    }
-    let current_uid = nix::unistd::getuid().as_raw();
-    if meta.uid() != current_uid {
-        bail!(
-            "runtime directory `{}` is owned by uid {}, expected {current_uid}",
-            dir.display(),
-            meta.uid()
-        );
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("failed to set mode 0700 on `{}`", dir.display()))?;
-    Ok(())
-}
-
-fn write_private_file_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing parent for `{}`", path.display()))?;
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .with_context(|| format!("failed to open `{}` for writing", tmp_path.display()))?;
-    f.write_all(content)?;
-    f.sync_all()?;
-    drop(f);
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to move `{}` into `{}`", tmp_path.display(), path.display()))?;
-    Ok(())
-}
-
 pub fn runtime_daemons_base_dir() -> anyhow::Result<PathBuf> {
     let root = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -210,55 +166,6 @@ pub fn daemon_dir_for(server_url: &str, profile: &str) -> anyhow::Result<PathBuf
     Ok(dir)
 }
 
-struct FlockGuard {
-    file: File,
-}
-
-impl FlockGuard {
-    fn lock_blocking(path: &Path) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("failed to open lock file `{}`", path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to acquire flock on `{}`", path.display()));
-        }
-        Ok(Self { file })
-    }
-
-    fn try_lock_nonblocking(path: &Path) -> anyhow::Result<Option<Self>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("failed to open lock file `{}`", path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(err).with_context(|| format!("flock failed on `{}`", path.display()));
-        }
-        Ok(Some(Self { file }))
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
 pub fn build_vk_translation_map(
     initial: &ClientLaunchSpec,
     current: &ClientLaunchSpec,
@@ -285,6 +192,18 @@ pub fn build_vk_translation_map(
             && init_git.virtual_key != curr_git.virtual_key
         {
             map.insert(init_git.virtual_key.clone(), curr_git.virtual_key.clone());
+        }
+    }
+    for init_f in &initial.files {
+        if init_f.virtual_key.is_empty() {
+            continue;
+        }
+        if let Some(curr_f) = current.files.iter().find(|f| {
+            f.root == init_f.root && f.rel_path == init_f.rel_path && f.key_path == init_f.key_path
+        }) && !curr_f.virtual_key.is_empty()
+            && init_f.virtual_key != curr_f.virtual_key
+        {
+            map.insert(init_f.virtual_key.clone(), curr_f.virtual_key.clone());
         }
     }
     map
@@ -537,6 +456,19 @@ pub async fn start_daemon_proxy_with_creds(
     write_private_file_atomic(&ca_bundle_path, ca.build_merged_system_ca_bundle().as_bytes())?;
     write_private_file_atomic(&ca_extra_path, ca.ca_pem().as_bytes())?;
 
+    if let Err(e) = sync_client_files(&session.client.files) {
+        warn!(error = %e, "failed to sync client credential files");
+    }
+    let bin_dir = dir.join("bin");
+    let shim_bin_dir = match write_client_shims(&bin_dir, &session.client) {
+        Ok(true) => Some(bin_dir),
+        Ok(false) => None,
+        Err(e) => {
+            warn!(error = %e, "failed to write client shims");
+            None
+        }
+    };
+
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = listener.local_addr()?;
     let proxy_nonce = generate_random_token("", 24);
@@ -652,6 +584,7 @@ pub async fn start_daemon_proxy_with_creds(
         started_at,
         initial_session_id: session.session_id,
         client: session.client,
+        shim_bin_dir,
     };
     let state_path = dir.join("state.json");
     write_private_file_atomic(&state_path, &serde_json::to_vec_pretty(&state)?)?;
@@ -1023,13 +956,22 @@ pub async fn ensure_daemon_running(
     let _lock = tokio::task::spawn_blocking(move || FlockGuard::lock_blocking(&lock_path))
         .await??;
 
-    if let Some(existing) = read_state_file(&dir)
+    if let Some(mut existing) = read_state_file(&dir)
         && existing.server_url == creds.server_url
         && existing.profile == profile
         && existing.ca_bundle_path.exists()
         && existing.ca_extra_path.exists()
         && let Some(health) = probe_daemon_health(&existing).await
     {
+        if let Err(e) = sync_client_files(&existing.client.files) {
+            warn!(error = %e, "failed to sync client credential files");
+        }
+        let bin_dir = dir.join("bin");
+        match write_client_shims(&bin_dir, &existing.client) {
+            Ok(true) => existing.shim_bin_dir = Some(bin_dir),
+            Ok(false) => existing.shim_bin_dir = None,
+            Err(e) => warn!(error = %e, "failed to refresh client shims"),
+        }
         return Ok((existing, health, false));
     }
 
@@ -1177,14 +1119,30 @@ async fn stop_daemon_dir(dir: &Path) -> anyhow::Result<Option<(String, u32)>> {
         nix::sys::signal::Signal::SIGTERM,
     );
 
-    let state_path = dir.join("state.json");
-    for _ in 0..25 {
-        if !state_path.exists() {
+    let pid_lock_path = dir.join("daemon.pid.lock");
+    let mut lock_released = false;
+    for _ in 0..70 {
+        if let Ok(Some(guard)) = FlockGuard::try_lock_nonblocking(&pid_lock_path) {
+            drop(guard);
+            lock_released = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let _ = fs::remove_file(&state_path);
+    if !lock_released && pid_looks_like_cx_daemon(live_pid) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid_i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        for _ in 0..20 {
+            if let Ok(Some(guard)) = FlockGuard::try_lock_nonblocking(&pid_lock_path) {
+                drop(guard);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let _ = fs::remove_file(dir.join("state.json"));
     Ok(Some((state.profile, live_pid)))
 }
 
@@ -1318,6 +1276,14 @@ pub fn render_activate_script(
     kv_exports.push(("NODE_EXTRA_CA_CERTS".to_string(), extra_str));
     kv_exports.push(("CX_ACTIVE_PROFILE".to_string(), state.profile.clone()));
     kv_exports.push(("CX_ACTIVE_PROXY".to_string(), state.proxy_addr.clone()));
+    let shim_dir_str = state
+        .shim_bin_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref shim_dir) = shim_dir_str {
+        kv_exports.push(("CX_ACTIVE_SHIM_DIR".to_string(), shim_dir.clone()));
+    }
     for (k, v) in &state.client.env_inject {
         if is_valid_shell_var_name(k) {
             kv_exports.push((k.clone(), v.clone()));
@@ -1353,12 +1319,14 @@ pub fn render_activate_script(
             shell,
             &kv_exports,
             &no_proxy_prefix,
+            shim_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
         ),
         ShellArg::Fish => render_fish_activate(
             &kv_exports,
             &no_proxy_prefix,
+            shim_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
         ),
@@ -1369,6 +1337,7 @@ fn render_posix_activate(
     shell: ShellArg,
     kv_exports: &[(String, String)],
     no_proxy_prefix: &str,
+    shim_bin_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
 ) -> String {
@@ -1417,6 +1386,15 @@ fn render_posix_activate(
     writeln!(out, "export no_proxy=\"$NO_PROXY\"").unwrap();
     writeln!(out, "unset _cx_np_orig").unwrap();
 
+    if let Some(shim_dir) = shim_bin_dir {
+        writeln!(
+            out,
+            "export PATH={}\"${{PATH:+:$PATH}}\"",
+            shell_single_quote(shim_dir)
+        )
+        .unwrap();
+    }
+
     if !git_pairs.is_empty() {
         writeln!(out, "_cx_git_base=\"${{GIT_CONFIG_COUNT:-0}}\"").unwrap();
         writeln!(
@@ -1452,6 +1430,39 @@ fn render_posix_activate(
     }
 
     writeln!(out, "cx_deactivate() {{").unwrap();
+    if shim_bin_dir.is_some() {
+        writeln!(out, "  if [ -n \"${{CX_ACTIVE_SHIM_DIR:-}}\" ]; then").unwrap();
+        writeln!(out, "    _cx_p_rem=\"${{PATH:-}}\"").unwrap();
+        writeln!(out, "    _cx_p_new=\"\"").unwrap();
+        writeln!(out, "    while [ -n \"$_cx_p_rem\" ]; do").unwrap();
+        writeln!(out, "      case \"$_cx_p_rem\" in").unwrap();
+        writeln!(
+            out,
+            "        *:*) _cx_p_one=\"${{_cx_p_rem%%:*}}\"; _cx_p_rem=\"${{_cx_p_rem#*:}}\" ;;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        *) _cx_p_one=\"$_cx_p_rem\"; _cx_p_rem=\"\" ;;"
+        )
+        .unwrap();
+        writeln!(out, "      esac").unwrap();
+        writeln!(
+            out,
+            "      if [ -n \"$_cx_p_one\" ] && [ \"$_cx_p_one\" != \"$CX_ACTIVE_SHIM_DIR\" ]; then"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        _cx_p_new=\"${{_cx_p_new:+$_cx_p_new:}}$_cx_p_one\""
+        )
+        .unwrap();
+        writeln!(out, "      fi").unwrap();
+        writeln!(out, "    done").unwrap();
+        writeln!(out, "    export PATH=\"$_cx_p_new\"").unwrap();
+        writeln!(out, "    unset _cx_p_rem _cx_p_new _cx_p_one").unwrap();
+        writeln!(out, "  fi").unwrap();
+    }
     if !git_pairs.is_empty() {
         writeln!(out, "  _cx_i=\"${{_cx_git_base:-0}}\"").unwrap();
         writeln!(
@@ -1485,6 +1496,7 @@ fn render_posix_activate(
 fn render_fish_activate(
     kv_exports: &[(String, String)],
     no_proxy_prefix: &str,
+    shim_bin_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
 ) -> String {
@@ -1517,6 +1529,10 @@ fn render_fish_activate(
     .unwrap();
     writeln!(out, "set -gx no_proxy \"$NO_PROXY\"").unwrap();
 
+    if let Some(shim_dir) = shim_bin_dir {
+        writeln!(out, "set -gx PATH {} $PATH", fish_quote(shim_dir)).unwrap();
+    }
+
     if !git_pairs.is_empty() {
         writeln!(out, "set -g _cx_git_base 0").unwrap();
         writeln!(
@@ -1542,6 +1558,13 @@ fn render_fish_activate(
     }
 
     writeln!(out, "function cx_deactivate").unwrap();
+    if shim_bin_dir.is_some() {
+        writeln!(
+            out,
+            "  if set -q CX_ACTIVE_SHIM_DIR; set -gx PATH (string match -v -- \"$CX_ACTIVE_SHIM_DIR\" $PATH); end"
+        )
+        .unwrap();
+    }
     if !git_pairs.is_empty() {
         writeln!(
             out,
@@ -1785,10 +1808,12 @@ mod tests {
 
     #[test]
     fn vk_translation_map_pairs_env_and_git_rewrites() {
+        use cx_protocol::{ClientFileFormat, ClientFileRoot, ClientFileSpec};
+
         let init = ClientLaunchSpec {
             env_inject: BTreeMap::from([
                 ("GH_TOKEN".into(), "gho_init_1".into()),
-                ("FORGEJO_TOKEN".into(), "fj_init_1".into()),
+                ("FORGEJO_API_TOKEN".into(), "fj_init_1".into()),
             ]),
             git_rewrites: vec![GitRewriteRule {
                 host: "git.nokiy.net".into(),
@@ -1796,11 +1821,21 @@ mod tests {
                 credential_username: "x-access-token".into(),
                 virtual_key: "fj_init_1".into(),
             }],
+            files: vec![ClientFileSpec {
+                root: ClientFileRoot::XdgData,
+                rel_path: "forgejo-cli/keys.json".into(),
+                format: ClientFileFormat::JsonMerge,
+                key_path: vec!["hosts".into(), "git.nokiy.net".into()],
+                value: serde_json::json!({"type": "Application", "token": "fj_file_1"}),
+                defaults: None,
+                virtual_key: "fj_file_1".into(),
+                virtual_key_prefix: "fj_cx_".into(),
+            }],
         };
         let rotated = ClientLaunchSpec {
             env_inject: BTreeMap::from([
                 ("GH_TOKEN".into(), "gho_rot_2".into()),
-                ("FORGEJO_TOKEN".into(), "fj_rot_2".into()),
+                ("FORGEJO_API_TOKEN".into(), "fj_rot_2".into()),
             ]),
             git_rewrites: vec![GitRewriteRule {
                 host: "git.nokiy.net".into(),
@@ -1808,10 +1843,21 @@ mod tests {
                 credential_username: "x-access-token".into(),
                 virtual_key: "fj_rot_2".into(),
             }],
+            files: vec![ClientFileSpec {
+                root: ClientFileRoot::XdgData,
+                rel_path: "forgejo-cli/keys.json".into(),
+                format: ClientFileFormat::JsonMerge,
+                key_path: vec!["hosts".into(), "git.nokiy.net".into()],
+                value: serde_json::json!({"type": "Application", "token": "fj_file_2"}),
+                defaults: None,
+                virtual_key: "fj_file_2".into(),
+                virtual_key_prefix: "fj_cx_".into(),
+            }],
         };
         let map = build_vk_translation_map(&init, &rotated);
         assert_eq!(map.get("gho_init_1").map(String::as_str), Some("gho_rot_2"));
         assert_eq!(map.get("fj_init_1").map(String::as_str), Some("fj_rot_2"));
+        assert_eq!(map.get("fj_file_1").map(String::as_str), Some("fj_file_2"));
     }
 
     #[test]
@@ -1841,7 +1887,9 @@ mod tests {
                     credential_username: "x-access-token".into(),
                     virtual_key: "fj_cx_test456".into(),
                 }],
+                files: vec![],
             },
+            shim_bin_dir: Some(PathBuf::from("/tmp/cx-test/bin")),
         }
     }
 
@@ -1851,6 +1899,7 @@ mod tests {
         let script = render_activate_script(ShellArg::Bash, &state, "/opt/cx");
 
         let driver = "set -euo pipefail\n\
+             export PATH='/usr/local/bin:/usr/bin'\n\
              export HTTPS_PROXY='http://corp.proxy:8080'\n\
              export NO_PROXY='corp.local'\n\
              export GIT_CONFIG_COUNT=1\n\
@@ -1860,19 +1909,25 @@ mod tests {
              printf 'ACTIVE_GH=%s\\n' \"$GH_TOKEN\"\n\
              printf 'ACTIVE_PROXY=%s\\n' \"$HTTPS_PROXY\"\n\
              printf 'ACTIVE_NOPROXY=%s\\n' \"$NO_PROXY\"\n\
+             printf 'ACTIVE_SHIM=%s\\n' \"$CX_ACTIVE_SHIM_DIR\"\n\
+             printf 'ACTIVE_PATH=%s\\n' \"$PATH\"\n\
              printf 'ACTIVE_GCC=%s\\n' \"$GIT_CONFIG_COUNT\"\n\
              eval \"$1\"\n\
              printf 'RE_ACTIVE_GCC=%s\\n' \"$GIT_CONFIG_COUNT\"\n\
+             printf 'RE_ACTIVE_PATH=%s\\n' \"$PATH\"\n\
              cx_deactivate\n\
              printf 'REST_GH=%s\\n' \"${GH_TOKEN:-<unset>}\"\n\
              printf 'REST_PROXY=%s\\n' \"$HTTPS_PROXY\"\n\
              printf 'REST_NOPROXY=%s\\n' \"$NO_PROXY\"\n\
+             printf 'REST_SHIM=%s\\n' \"${CX_ACTIVE_SHIM_DIR:-<unset>}\"\n\
+             printf 'REST_PATH=%s\\n' \"$PATH\"\n\
              printf 'REST_GCC=%s\\n' \"$GIT_CONFIG_COUNT\"\n\
              printf 'REST_KEY1=%s\\n' \"${GIT_CONFIG_KEY_1:-<unset>}\"\n";
 
         let output = Command::new("bash")
             .args(["-c", driver, "bash", &script])
             .env_remove("GH_TOKEN")
+            .env_remove("CX_ACTIVE_SHIM_DIR")
             .output()
             .expect("bash must run");
         assert!(
@@ -1890,11 +1945,22 @@ mod tests {
             out.contains("ACTIVE_NOPROXY=127.0.0.1,::1,localhost,cx.internal.nokiy.net,corp.local\n"),
             "got:\n{out}"
         );
+        assert!(out.contains("ACTIVE_SHIM=/tmp/cx-test/bin\n"), "got:\n{out}");
+        assert!(
+            out.contains("ACTIVE_PATH=/tmp/cx-test/bin:/usr/local/bin:/usr/bin\n"),
+            "got:\n{out}"
+        );
         assert!(out.contains("ACTIVE_GCC=4\n"), "got:\n{out}");
         assert!(out.contains("RE_ACTIVE_GCC=4\n"), "got:\n{out}");
+        assert!(
+            out.contains("RE_ACTIVE_PATH=/tmp/cx-test/bin:/usr/local/bin:/usr/bin\n"),
+            "got:\n{out}"
+        );
         assert!(out.contains("REST_GH=<unset>\n"), "got:\n{out}");
         assert!(out.contains("REST_PROXY=http://corp.proxy:8080\n"), "got:\n{out}");
         assert!(out.contains("REST_NOPROXY=corp.local\n"), "got:\n{out}");
+        assert!(out.contains("REST_SHIM=<unset>\n"), "got:\n{out}");
+        assert!(out.contains("REST_PATH=/usr/local/bin:/usr/bin\n"), "got:\n{out}");
         assert!(out.contains("REST_GCC=1\n"), "got:\n{out}");
         assert!(out.contains("REST_KEY1=<unset>\n"), "got:\n{out}");
     }

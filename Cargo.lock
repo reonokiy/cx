@@ -616,6 +616,7 @@ dependencies = [
  "psl",
  "secrecy",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "toml",

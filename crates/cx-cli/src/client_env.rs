@@ -1,0 +1,888 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, bail};
+use cx_protocol::{ClientFileFormat, ClientFileRoot, ClientFileSpec, ClientLaunchSpec};
+
+/// Verify `dir` is a regular directory owned by the current user, creating it `0700` if needed.
+pub(crate) fn verify_private_owned_dir(dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create private directory `{}`", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to inspect directory `{}`", dir.display()))?;
+    if meta.is_symlink() || !meta.is_dir() {
+        bail!("path `{}` is not a regular directory", dir.display());
+    }
+    let current_uid = nix::unistd::getuid().as_raw();
+    if meta.uid() != current_uid {
+        bail!(
+            "directory `{}` is owned by uid {}, expected {current_uid}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to set mode 0700 on `{}`", dir.display()))?;
+    Ok(())
+}
+
+/// Atomically write `content` to `path` with strict Unix file `mode` via a sibling temp file.
+pub(crate) fn write_private_file_with_mode_atomic(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing parent for `{}`", path.display()))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(mode)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to open `{}` for writing", tmp_path.display()))?;
+    f.write_all(content)?;
+    f.sync_all()?;
+    drop(f);
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+    fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to move `{}` into `{}`",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub(crate) fn write_private_file_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    write_private_file_with_mode_atomic(path, content, 0o600)
+}
+
+/// Advisory `flock(2)` guard automatically unlocked on drop.
+pub(crate) struct FlockGuard {
+    file: File,
+}
+
+impl FlockGuard {
+    pub(crate) fn lock_blocking(path: &Path) -> anyhow::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to open lock file `{}`", path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to acquire flock on `{}`", path.display()));
+        }
+        Ok(Self { file })
+    }
+
+    pub(crate) fn try_lock_nonblocking(path: &Path) -> anyhow::Result<Option<Self>> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to open lock file `{}`", path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| format!("flock failed on `{}`", path.display()));
+        }
+        Ok(Some(Self { file }))
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub fn validate_safe_rel_path(rel_path: &str) -> anyhow::Result<&Path> {
+    if rel_path.is_empty()
+        || rel_path.len() > 256
+        || rel_path.bytes().any(|b| b.is_ascii_control())
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.starts_with('~')
+        || rel_path.ends_with('/')
+        || rel_path.ends_with('\\')
+        || rel_path.contains('\\')
+        || rel_path.contains(':')
+    {
+        bail!("refusing unsafe client relative path `{rel_path}`");
+    }
+    let p = Path::new(rel_path);
+    let mut count = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path component in `{rel_path}`"))?;
+                if s.is_empty() || s == "." || s == ".." {
+                    bail!("refusing unsafe path segment `{s}` in `{rel_path}`");
+                }
+                count += 1;
+            }
+            _ => bail!("refusing non-normal path component in `{rel_path}`"),
+        }
+    }
+    if count == 0 {
+        bail!("client relative path `{rel_path}` is empty");
+    }
+    Ok(p)
+}
+
+fn resolve_root_dir(root: ClientFileRoot) -> anyhow::Result<PathBuf> {
+    match root {
+        ClientFileRoot::XdgData => {
+            if let Some(v) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(v));
+            }
+            let home =
+                dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine HOME directory"))?;
+            Ok(home.join(".local/share"))
+        }
+        ClientFileRoot::XdgConfig => {
+            if let Some(v) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(v));
+            }
+            let home =
+                dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine HOME directory"))?;
+            Ok(home.join(".config"))
+        }
+    }
+}
+
+fn ensure_safe_parent_dirs(root_dir: &Path, rel: &Path) -> anyhow::Result<PathBuf> {
+    let current_uid = nix::unistd::getuid().as_raw();
+    match fs::symlink_metadata(root_dir) {
+        Ok(meta) => {
+            if meta.is_symlink() || !meta.is_dir() {
+                bail!("root path `{}` is not a regular directory", root_dir.display());
+            }
+            if meta.uid() != current_uid {
+                bail!(
+                    "root directory `{}` is owned by uid {}, expected {current_uid}",
+                    root_dir.display(),
+                    meta.uid()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(root_dir).with_context(|| {
+                format!("failed to create root directory `{}`", root_dir.display())
+            })?;
+            fs::set_permissions(root_dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to inspect `{}`", root_dir.display()));
+        }
+    }
+
+    let mut cur = root_dir.to_path_buf();
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.is_symlink() || !meta.is_dir() {
+                            bail!("parent path `{}` is not a regular directory", cur.display());
+                        }
+                        if meta.uid() != current_uid {
+                            bail!(
+                                "directory `{}` is owned by uid {}, expected {current_uid}",
+                                cur.display(),
+                                meta.uid()
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur).with_context(|| {
+                            format!("failed to create directory `{}`", cur.display())
+                        })?;
+                        fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))?;
+                    }
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("failed to inspect `{}`", cur.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    let file_name = rel
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing filename in `{}`", rel.display()))?;
+    let target = cur.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (meta.is_symlink() || !meta.is_file())
+    {
+        bail!(
+            "refusing to write non-regular file or symlink `{}`",
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+fn lock_and_backup_paths(target: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing parent for `{}`", target.display()))?;
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid target filename `{}`", target.display()))?;
+    let lock_path = parent.join(format!(".{fname}.cx.lock"));
+    let bak_path = parent.join(format!("{fname}.pre-cx.bak"));
+    Ok((lock_path, bak_path))
+}
+
+fn write_backup_once_if_absent(bak_path: &Path, raw: &[u8]) -> anyhow::Result<()> {
+    match fs::symlink_metadata(bak_path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to check backup `{}`", bak_path.display()));
+        }
+    }
+    write_private_file_atomic(bak_path, raw)
+}
+
+fn json_get_at_path<'a>(
+    val: &'a serde_json::Value,
+    key_path: &[String],
+) -> Option<&'a serde_json::Value> {
+    let mut cur = val;
+    for seg in key_path {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn json_has_any_string_with_prefix(val: &serde_json::Value, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    match val {
+        serde_json::Value::String(s) => s.starts_with(prefix),
+        serde_json::Value::Array(arr) => {
+            arr.iter().any(|item| json_has_any_string_with_prefix(item, prefix))
+        }
+        serde_json::Value::Object(map) => {
+            map.values().any(|v| json_has_any_string_with_prefix(v, prefix))
+        }
+        _ => false,
+    }
+}
+
+fn json_has_any_non_empty_string(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(arr) => arr.iter().any(json_has_any_non_empty_string),
+        serde_json::Value::Object(map) => map.values().any(json_has_any_non_empty_string),
+        _ => false,
+    }
+}
+
+fn leaf_needs_backup(existing_leaf: &serde_json::Value, vk_prefix: &str) -> bool {
+    if !json_has_any_non_empty_string(existing_leaf) {
+        return false;
+    }
+    if !vk_prefix.is_empty() && json_has_any_string_with_prefix(existing_leaf, vk_prefix) {
+        return false;
+    }
+    true
+}
+
+fn json_set_at_path(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    key_path: &[String],
+    value: serde_json::Value,
+) -> anyhow::Result<()> {
+    let Some((last, parents)) = key_path.split_last() else {
+        bail!("client file key_path must be non-empty");
+    };
+    let mut cur = root;
+    for seg in parents {
+        let entry = cur
+            .entry(seg.clone())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        cur = entry
+            .as_object_mut()
+            .expect("guaranteed object after normalization");
+    }
+    cur.insert(last.clone(), value);
+    Ok(())
+}
+
+fn json_remove_at_path(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    key_path: &[String],
+) {
+    let Some((last, parents)) = key_path.split_last() else {
+        return;
+    };
+    let mut cur = root;
+    for seg in parents {
+        let Some(next) = cur.get_mut(seg).and_then(serde_json::Value::as_object_mut) else {
+            return;
+        };
+        cur = next;
+    }
+    cur.remove(last);
+}
+
+fn apply_spec_locked(
+    spec: &ClientFileSpec,
+    target: &Path,
+    bak_path: &Path,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    match spec.format {
+        ClientFileFormat::JsonMerge => {}
+    }
+
+    let orig_bytes_opt = match fs::read(target) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("failed to read `{}`", target.display())),
+    };
+
+    let mut root_map = match orig_bytes_opt.as_ref() {
+        None => serde_json::Map::new(),
+        Some(raw) => match serde_json::from_slice::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                if !raw.is_empty() {
+                    write_backup_once_if_absent(bak_path, raw)?;
+                }
+                serde_json::Map::new()
+            }
+        },
+    };
+
+    let doc_view = serde_json::Value::Object(root_map.clone());
+    let prior_leaf = json_get_at_path(&doc_view, &spec.key_path).cloned();
+    if let (Some(raw), Some(existing_leaf)) = (orig_bytes_opt.as_ref(), prior_leaf.as_ref())
+        && leaf_needs_backup(existing_leaf, &spec.virtual_key_prefix)
+    {
+        write_backup_once_if_absent(bak_path, raw)?;
+    }
+
+    if let Some(serde_json::Value::Object(def_map)) = &spec.defaults {
+        for (k, v) in def_map {
+            root_map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    json_set_at_path(&mut root_map, &spec.key_path, spec.value.clone())?;
+
+    let mut out = serde_json::to_vec_pretty(&serde_json::Value::Object(root_map))?;
+    out.push(b'\n');
+    if orig_bytes_opt.as_deref() != Some(out.as_slice()) {
+        write_private_file_atomic(target, &out)?;
+    }
+    Ok(prior_leaf)
+}
+
+fn prepare_target_with_lock(
+    spec: &ClientFileSpec,
+) -> anyhow::Result<(PathBuf, PathBuf, FlockGuard)> {
+    let rel = validate_safe_rel_path(&spec.rel_path)?;
+    let root_dir = resolve_root_dir(spec.root)?;
+    let target = ensure_safe_parent_dirs(&root_dir, rel)?;
+    let (lock_path, bak_path) = lock_and_backup_paths(&target)?;
+    let guard = FlockGuard::lock_blocking(&lock_path)?;
+    Ok((target, bak_path, guard))
+}
+
+/// Merge declarative client configuration/credential files (`[[files]]`) atomically with `0600` mode.
+pub fn sync_client_files(files: &[ClientFileSpec]) -> anyhow::Result<()> {
+    for spec in files {
+        let (target, bak_path, _lock) = prepare_target_with_lock(spec)?;
+        apply_spec_locked(spec, &target, &bak_path)?;
+    }
+    Ok(())
+}
+
+/// Guard applying `ClientFileSpec` entries for one-shot `cx exec`, restoring prior entries on drop
+/// unless another process (such as a running `cx daemon`) overwrote the target slot in the meantime.
+pub struct ScopedClientFilesGuard {
+    entries: Vec<(ClientFileSpec, PathBuf, Option<serde_json::Value>)>,
+    restored: bool,
+}
+
+impl ScopedClientFilesGuard {
+    pub fn apply(files: &[ClientFileSpec]) -> anyhow::Result<Self> {
+        let mut entries = Vec::with_capacity(files.len());
+        for spec in files {
+            let (target, bak_path, _lock) = prepare_target_with_lock(spec)?;
+            let prior_leaf = apply_spec_locked(spec, &target, &bak_path)?;
+            entries.push((spec.clone(), target, prior_leaf));
+        }
+        Ok(Self {
+            entries,
+            restored: false,
+        })
+    }
+
+    pub fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        for (spec, target, prior_leaf) in self.entries.iter().rev() {
+            let Ok((lock_path, _)) = lock_and_backup_paths(target) else {
+                continue;
+            };
+            let Ok(_lock) = FlockGuard::lock_blocking(&lock_path) else {
+                continue;
+            };
+            let Ok(raw) = fs::read(target) else {
+                continue;
+            };
+            let Ok(serde_json::Value::Object(mut root_map)) =
+                serde_json::from_slice::<serde_json::Value>(&raw)
+            else {
+                continue;
+            };
+            let view = serde_json::Value::Object(root_map.clone());
+            if json_get_at_path(&view, &spec.key_path) != Some(&spec.value) {
+                continue;
+            }
+            match prior_leaf {
+                Some(old) => {
+                    let _ = json_set_at_path(&mut root_map, &spec.key_path, old.clone());
+                }
+                None => json_remove_at_path(&mut root_map, &spec.key_path),
+            }
+            if let Ok(mut out) = serde_json::to_vec_pretty(&serde_json::Value::Object(root_map)) {
+                out.push(b'\n');
+                if out != raw {
+                    let _ = write_private_file_atomic(target, &out);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ScopedClientFilesGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn parse_valid_fallback_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = stripped.split('/').next().unwrap_or("").trim();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+fn render_fj_shim_script() -> &'static str {
+    r#"#!/bin/sh
+_cx_shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+_cx_p_rem="${PATH:-}"
+_cx_new_path=""
+while [ -n "$_cx_p_rem" ]; do
+  case "$_cx_p_rem" in
+    *:*)
+      _cx_entry="${_cx_p_rem%%:*}"
+      _cx_p_rem="${_cx_p_rem#*:}"
+      ;;
+    *)
+      _cx_entry="$_cx_p_rem"
+      _cx_p_rem=""
+      ;;
+  esac
+  if [ -n "$_cx_entry" ] && [ "$_cx_entry" != "$_cx_shim_dir" ]; then
+    _cx_entry_phys="$_cx_entry"
+    if [ -d "$_cx_entry" ]; then
+      _cx_entry_phys=$(CDPATH= cd -- "$_cx_entry" 2>/dev/null && pwd -P || printf '%s' "$_cx_entry")
+    fi
+    if [ "$_cx_entry_phys" != "$_cx_shim_dir" ]; then
+      _cx_new_path="${_cx_new_path:+$_cx_new_path:}$_cx_entry"
+    fi
+  fi
+done
+PATH="$_cx_new_path"
+export PATH
+
+_cx_real_fj=$(command -v fj 2>/dev/null || true)
+if [ -z "$_cx_real_fj" ]; then
+  printf '%s\n' "cx fj shim: could not find real 'fj' binary in PATH" >&2
+  exit 127
+fi
+
+if [ "$#" -eq 0 ]; then
+  exec "$_cx_real_fj"
+fi
+
+for _cx_arg in "$@"; do
+  case "$_cx_arg" in
+    -H|--host|--host=*|-C|--cwd|--cwd=*|-h|--help|help|version|completion|*.*/*/*)
+      exec "$_cx_real_fj" "$@"
+      ;;
+  esac
+done
+
+_cx_raw_host="${FJ_FALLBACK_HOST:-}"
+_cx_fj_host="${_cx_raw_host#http://}"
+_cx_fj_host="${_cx_fj_host#https://}"
+_cx_fj_host="${_cx_fj_host%%/*}"
+
+if [ -n "$_cx_fj_host" ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  _cx_remotes=$(git remote -v 2>/dev/null || true)
+  if [ -n "$_cx_remotes" ]; then
+    case "$_cx_remotes" in
+      *"$_cx_fj_host"*) ;;
+      *) exec "$_cx_real_fj" --host "$_cx_fj_host" "$@" ;;
+    esac
+  fi
+fi
+
+exec "$_cx_real_fj" "$@"
+"#
+}
+
+/// Generate runtime CLI shims in `bin_dir` (e.g. `fj` non-Forgejo-repo fallback wrapper)
+/// when signaled by injected launch env vars (`FJ_FALLBACK_HOST`).
+pub fn write_client_shims(bin_dir: &Path, client: &ClientLaunchSpec) -> anyhow::Result<bool> {
+    let valid_host = client
+        .env_inject
+        .get("FJ_FALLBACK_HOST")
+        .and_then(|v| parse_valid_fallback_host(v));
+    let shim_path = bin_dir.join("fj");
+    if valid_host.is_none() {
+        let _ = fs::remove_file(&shim_path);
+        return Ok(false);
+    }
+
+    verify_private_owned_dir(bin_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&shim_path)
+        && meta.is_symlink()
+    {
+        let _ = fs::remove_file(&shim_path);
+    }
+    write_private_file_with_mode_atomic(&shim_path, render_fj_shim_script().as_bytes(), 0o700)?;
+    Ok(true)
+}
+
+/// Strip `remove_dir` entries from a colon-separated `PATH` value.
+pub fn strip_dir_from_path(path_val: &str, remove_dir: &str) -> String {
+    let target = remove_dir.trim();
+    if target.is_empty() {
+        return path_val.to_string();
+    }
+    let target_canon = fs::canonicalize(target).ok();
+    let kept: Vec<&str> = path_val
+        .split(':')
+        .filter(|entry| {
+            let e = entry.trim();
+            if e.is_empty() {
+                return false;
+            }
+            if e == target {
+                return false;
+            }
+            if let (Some(tc), Ok(ec)) = (&target_canon, fs::canonicalize(e))
+                && tc == &ec
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    kept.join(":")
+}
+
+/// Helper used by `cx_deactivate` / tests to confirm whether `bin_dir` contains any active shims.
+pub fn shim_path_env_with_prefix(existing_path: Option<&str>, bin_dir: &Path) -> BTreeMap<&'static str, String> {
+    let mut map = BTreeMap::new();
+    let dir_str = bin_dir.display().to_string();
+    let new_path = match existing_path {
+        Some(p) if !p.is_empty() => format!("{dir_str}:{p}"),
+        _ => dir_str,
+    };
+    map.insert("PATH", new_path);
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            cx_crypto::generate_random_token("", 6)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sync_client_files_creates_merges_backs_up_once_and_rejects_traversal() {
+        let base = temp_test_dir("cx-client-files");
+        let xdg_data = base.join("xdg-data");
+        let target = xdg_data.join("forgejo-cli/keys.json");
+
+        // Unsafe path rejected cleanly
+        let bad = validate_safe_rel_path("../evil.json");
+        assert!(bad.is_err());
+        assert!(validate_safe_rel_path("/etc/passwd").is_err());
+
+        // Seed existing keys.json with another host + real non-cx token for git.nokiy.net
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let initial_existing = serde_json::json!({
+            "aliases": {},
+            "default_ssh": [],
+            "hosts": {
+                "codeberg.org": { "type": "Application", "token": "real_codeberg_tok" },
+                "git.nokiy.net": { "type": "Application", "token": "real_nokiy_tok" }
+            }
+        });
+        fs::write(&target, serde_json::to_vec_pretty(&initial_existing).unwrap()).unwrap();
+
+        let spec = ClientFileSpec {
+            root: ClientFileRoot::XdgData,
+            rel_path: "forgejo-cli/keys.json".into(),
+            format: ClientFileFormat::JsonMerge,
+            key_path: vec!["hosts".into(), "git.nokiy.net".into()],
+            value: serde_json::json!({ "type": "Application", "token": "fj_cx_daemon_1" }),
+            defaults: Some(serde_json::json!({
+                "aliases": {},
+                "default_ssh": [],
+                "hosts": {}
+            })),
+            virtual_key: "fj_cx_daemon_1".into(),
+            virtual_key_prefix: "fj_cx_".into(),
+        };
+
+        // Drive via apply_spec_locked / ensure_safe_parent_dirs directly to avoid mutating global process env
+        let resolved_target = ensure_safe_parent_dirs(&xdg_data, Path::new(&spec.rel_path)).unwrap();
+        assert_eq!(resolved_target, target);
+        let (lock_path, bak_path) = lock_and_backup_paths(&resolved_target).unwrap();
+        let _lock = FlockGuard::lock_blocking(&lock_path).unwrap();
+        let prior = apply_spec_locked(&spec, &resolved_target, &bak_path).unwrap();
+        assert_eq!(
+            prior.unwrap()["token"],
+            serde_json::json!("real_nokiy_tok")
+        );
+        drop(_lock);
+
+        // Verify codeberg.org preserved, git.nokiy.net updated, and .pre-cx.bak created with real_nokiy_tok & 0600
+        let updated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(updated["hosts"]["codeberg.org"]["token"], "real_codeberg_tok");
+        assert_eq!(updated["hosts"]["git.nokiy.net"]["token"], "fj_cx_daemon_1");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+
+        let bak: serde_json::Value = serde_json::from_slice(&fs::read(&bak_path).unwrap()).unwrap();
+        assert_eq!(bak["hosts"]["git.nokiy.net"]["token"], "real_nokiy_tok");
+        assert_eq!(fs::metadata(&bak_path).unwrap().mode() & 0o777, 0o600);
+
+        // Test ScopedClientFilesGuard style restore after temporary overwrite
+        let exec_spec = ClientFileSpec {
+            value: serde_json::json!({ "type": "Application", "token": "fj_cx_exec_tmp" }),
+            virtual_key: "fj_cx_exec_tmp".into(),
+            ..spec.clone()
+        };
+        let mut guard = {
+            let _lock = FlockGuard::lock_blocking(&lock_path).unwrap();
+            let prior_exec = apply_spec_locked(&exec_spec, &resolved_target, &bak_path).unwrap();
+            ScopedClientFilesGuard {
+                entries: vec![(exec_spec.clone(), resolved_target.clone(), prior_exec)],
+                restored: false,
+            }
+        };
+        let during_exec: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(during_exec["hosts"]["git.nokiy.net"]["token"], "fj_cx_exec_tmp");
+
+        guard.restore();
+        let after_restore: serde_json::Value =
+            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(after_restore["hosts"]["git.nokiy.net"]["token"], "fj_cx_daemon_1");
+        // Backup must STILL preserve original pre-cx real token!
+        let bak_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&bak_path).unwrap()).unwrap();
+        assert_eq!(bak_after["hosts"]["git.nokiy.net"]["token"], "real_nokiy_tok");
+
+        // Fresh empty file initialization from defaults
+        let fresh_target = ensure_safe_parent_dirs(&xdg_data, Path::new("fresh/keys.json")).unwrap();
+        let fresh_spec = ClientFileSpec {
+            rel_path: "fresh/keys.json".into(),
+            ..spec
+        };
+        let (fl, fb) = lock_and_backup_paths(&fresh_target).unwrap();
+        let _lk = FlockGuard::lock_blocking(&fl).unwrap();
+        assert!(apply_spec_locked(&fresh_spec, &fresh_target, &fb).unwrap().is_none());
+        let fresh_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&fresh_target).unwrap()).unwrap();
+        assert_eq!(fresh_json["aliases"], serde_json::json!({}));
+        assert_eq!(fresh_json["default_ssh"], serde_json::json!([]));
+        assert_eq!(fresh_json["hosts"]["git.nokiy.net"]["token"], "fj_cx_daemon_1");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_client_shims_routes_fj_without_recursion() {
+        let base = temp_test_dir("cx-client-shim");
+        let shim_bin = base.join("shim-bin");
+        let real_bin = base.join("real-bin");
+        let empty_dir = base.join("empty-dir");
+        let gh_repo = base.join("gh-repo");
+        let fj_repo = base.join("fj-repo");
+        fs::create_dir_all(&real_bin).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&gh_repo).unwrap();
+        fs::create_dir_all(&fj_repo).unwrap();
+
+        let fake_fj = real_bin.join("fj");
+        fs::write(&fake_fj, "#!/bin/sh\nprintf 'REAL_FJ ARGS:%s\\n' \"$*\"\n").unwrap();
+        fs::set_permissions(&fake_fj, fs::Permissions::from_mode(0o755)).unwrap();
+
+        Command::new("git").arg("init").arg("-q").arg(&gh_repo).status().unwrap();
+        Command::new("git")
+            .args(["-C", gh_repo.to_str().unwrap(), "remote", "add", "origin", "git@github.com:reonokiy/cx.git"])
+            .status()
+            .unwrap();
+
+        Command::new("git").arg("init").arg("-q").arg(&fj_repo).status().unwrap();
+        Command::new("git")
+            .args(["-C", fj_repo.to_str().unwrap(), "remote", "add", "origin", "git@git.nokiy.net:reonokiy/403.git"])
+            .status()
+            .unwrap();
+
+        let client = ClientLaunchSpec {
+            env_inject: BTreeMap::from([(
+                "FJ_FALLBACK_HOST".into(),
+                "https://git.nokiy.net".into(),
+            )]),
+            git_rewrites: vec![],
+            files: vec![],
+        };
+        assert!(write_client_shims(&shim_bin, &client).unwrap());
+        let shim_fj = shim_bin.join("fj");
+        assert!(shim_fj.exists());
+
+        let sh_check = Command::new("sh")
+            .args(["-n", shim_fj.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(sh_check.success());
+
+        let combined_path = format!(
+            "{}:{}:{}",
+            shim_bin.display(),
+            real_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // 1. Inside GitHub repo: shim injects `--host git.nokiy.net`
+        let out_gh = Command::new(&shim_fj)
+            .arg("whoami")
+            .current_dir(&gh_repo)
+            .env("PATH", &combined_path)
+            .env("FJ_FALLBACK_HOST", "https://git.nokiy.net")
+            .output()
+            .unwrap();
+        assert!(out_gh.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_gh.stdout).trim(),
+            "REAL_FJ ARGS:--host git.nokiy.net whoami"
+        );
+
+        // 2. Explicit -H other.host passes straight through untouched
+        let out_explicit = Command::new(&shim_fj)
+            .args(["-H", "codeberg.org", "whoami"])
+            .current_dir(&gh_repo)
+            .env("PATH", &combined_path)
+            .env("FJ_FALLBACK_HOST", "https://git.nokiy.net")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out_explicit.stdout).trim(),
+            "REAL_FJ ARGS:-H codeberg.org whoami"
+        );
+
+        // 3. Inside Forgejo repo: passes straight through untouched
+        let out_fj = Command::new(&shim_fj)
+            .arg("whoami")
+            .current_dir(&fj_repo)
+            .env("PATH", &combined_path)
+            .env("FJ_FALLBACK_HOST", "https://git.nokiy.net")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out_fj.stdout).trim(),
+            "REAL_FJ ARGS:whoami"
+        );
+
+        // 4. Outside git repo: passes straight through untouched (relies on FJ_FALLBACK_HOST)
+        let out_empty = Command::new(&shim_fj)
+            .arg("whoami")
+            .current_dir(&empty_dir)
+            .env("PATH", &combined_path)
+            .env("FJ_FALLBACK_HOST", "https://git.nokiy.net")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out_empty.stdout).trim(),
+            "REAL_FJ ARGS:whoami"
+        );
+
+        // Verify strip_dir_from_path cleans shim_bin out
+        assert_eq!(
+            strip_dir_from_path(&format!("{}:/usr/bin:/bin", shim_bin.display()), &shim_bin.display().to_string()),
+            "/usr/bin:/bin"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

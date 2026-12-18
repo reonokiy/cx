@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod client_env;
 pub mod commands;
 pub mod completions;
 pub mod console_api;

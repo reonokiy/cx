@@ -201,9 +201,48 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
         }],
     };
 
+    let cli_profile = ProfileSpec {
+        name: "dev-cli".into(),
+        description: "Daemon CLI zero-config E2E profile".into(),
+        allowed_groups: vec!["eng".into()],
+        allowed_users: vec![],
+        deny_hosts: vec![],
+        fallback: DefaultRouteAction::ClientPassthrough,
+        platforms: vec![
+            profile.platforms[0].clone(),
+            PlatformSpec {
+                id: "forgejo".into(),
+                provider_id: "forgejo".into(),
+                params: BTreeMap::from([("host".into(), "git.nokiy.net".into())]),
+                secrets: BTreeMap::from([(
+                    "token".into(),
+                    SecretBinding::Inline {
+                        value: "fj_REAL_DAEMON_TEST_SECRET_112233".into(),
+                    },
+                )]),
+                virtual_key_override: Some(VirtualKeySpec {
+                    format: VirtualKeyFormat::Random,
+                    prefix: "fj_cx_".into(),
+                    suffix: String::new(),
+                    length: 32,
+                    charset: VirtualKeyCharset::Alnum,
+                }),
+                preset: Some("full".into()),
+                rules: vec![],
+                routing: PlatformRoutingOverride::default(),
+                allow_insecure_http: false,
+            },
+        ],
+    };
+
     let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(None));
     store
         .create_profile(&profile, "rev-1", "alice@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .create_profile(&cli_profile, "rev-1", "alice@example.com")
         .await
         .unwrap()
         .unwrap();
@@ -264,6 +303,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
                 &cx_protocol::ClientLaunchSpec {
                     env_inject: BTreeMap::from([("GH_TOKEN".into(), "gho_other".into())]),
                     git_rewrites: vec![],
+                    files: vec![],
                 },
             );
             assert_eq!(map.get(&initial_gh_vk).map(String::as_str), Some("gho_other"));
@@ -297,7 +337,11 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
 
     // Part B: End-to-end CLI binary test (`eval "$(cx activate bash)"`, daemon reuse, `cx status`, `cx_deactivate`, `cx daemon stop`)
     let runtime_dir = tmp_dir.join("xdg-runtime");
+    let xdg_data_dir = tmp_dir.join("xdg-data");
+    let xdg_config_dir = tmp_dir.join("xdg-config");
     fs::create_dir_all(&runtime_dir).unwrap();
+    fs::create_dir_all(&xdg_data_dir).unwrap();
+    fs::create_dir_all(&xdg_config_dir).unwrap();
     let cx_bin = env!("CARGO_BIN_EXE_cx");
     let ca_arg = quic_cert_path.display().to_string();
 
@@ -306,21 +350,42 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
 set -euo pipefail
 export PATH="/usr/bin:/bin"
 export XDG_RUNTIME_DIR="{xdg}"
+export XDG_DATA_HOME="{xdg_data}"
+export XDG_CONFIG_HOME="{xdg_cfg}"
 export HOME="{home}"
 export CX_SERVER="{server}"
 export CX_TOKEN="cx_alice_daemon_token"
-export CX_PROFILE="dev"
+export CX_PROFILE="dev-cli"
+
+trap '"{cx}" daemon stop --all >/dev/null 2>&1 || true' EXIT
 
 # Save credentials with --quic-ca so detached daemon loads them cleanly
-"{cx}" login --server "$CX_SERVER" --token "$CX_TOKEN" --quic-ca "{ca}" --default-profile dev >/dev/null
+"{cx}" login --server "$CX_SERVER" --token "$CX_TOKEN" --quic-ca "{ca}" --default-profile dev-cli >/dev/null
 unset CX_SERVER CX_TOKEN CX_PROFILE
 
 eval "$("{cx}" activate bash)"
 FIRST_PID=$("{cx}" daemon status --json | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[0]["pid"])')
 FIRST_PROXY="$CX_ACTIVE_PROXY"
 test -n "$GH_TOKEN"
+test "$FJ_FALLBACK_HOST" = "https://git.nokiy.net"
+test -z "${{FORGEJO_TOKEN:-}}"
+test -n "${{FORGEJO_API_TOKEN:-}}"
 test -n "$HTTPS_PROXY"
 test -f "$SSL_CERT_FILE"
+test -n "${{CX_ACTIVE_SHIM_DIR:-}}"
+test -x "$CX_ACTIVE_SHIM_DIR/fj"
+echo "$PATH" | grep -Fq "$CX_ACTIVE_SHIM_DIR"
+
+# Declarative client file sync must populate forgejo-cli/keys.json under isolated XDG_DATA_HOME
+KEYS_FILE="$XDG_DATA_HOME/forgejo-cli/keys.json"
+test -f "$KEYS_FILE"
+/usr/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+e = d["hosts"]["git.nokiy.net"]
+assert e["type"] == "Application", e
+assert e["token"].startswith("fj_cx_"), e
+' "$KEYS_FILE"
 
 # Calling cx status inside activated shell must NOT loop back through proxy
 "{cx}" status --json >/dev/null
@@ -331,17 +396,27 @@ SECOND_PID=$("{cx}" daemon status --json | /usr/bin/python3 -c 'import json,sys;
 test "$FIRST_PID" = "$SECOND_PID"
 test "$FIRST_PROXY" = "$CX_ACTIVE_PROXY"
 
+# `cx daemon restart` must wait for lock release and cleanly swap to a new PID without lock error
+RESTART_PID=$("{cx}" daemon restart --json | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
+test "$RESTART_PID" != "$FIRST_PID"
+
+SHIM_BEFORE="$CX_ACTIVE_SHIM_DIR"
 cx_deactivate
 test -z "${{GH_TOKEN:-}}"
+test -z "${{FJ_FALLBACK_HOST:-}}"
 test -z "${{HTTPS_PROXY:-}}"
 test -z "${{CX_ACTIVE_PROXY:-}}"
+test -z "${{CX_ACTIVE_SHIM_DIR:-}}"
+! echo "$PATH" | grep -Fq "$SHIM_BEFORE"
 
 "{cx}" daemon stop
 AFTER_COUNT=$("{cx}" daemon status --json | /usr/bin/python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 test "$AFTER_COUNT" = "0"
-echo "E2E_CLI_ACTIVATE_OK pid=$FIRST_PID"
+echo "E2E_CLI_ACTIVATE_OK pid=$FIRST_PID->$RESTART_PID"
 "#,
         xdg = runtime_dir.display(),
+        xdg_data = xdg_data_dir.display(),
+        xdg_cfg = xdg_config_dir.display(),
         home = tmp_dir.join("home").display(),
         server = http_base,
         cx = cx_bin,

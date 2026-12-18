@@ -1,8 +1,8 @@
 id = "forgejo"
 name = "Forgejo"
 icon = "forgejo"
-version = "1.0.0"
-description = "Forgejo API & Git over HTTPS"
+version = "1.1.0"
+description = "Forgejo CLI (fj), API & Git over HTTPS"
 allow_multiple = true
 
 [virtual_key]
@@ -13,9 +13,20 @@ charset = "alnum"
 
 [params]
 host = { required = true, label = "服务域名", description = "Forgejo 实例域名（不含协议和端口），例如 git.nokiy.net" }
+env_var = { default = "FORGEJO_API_TOKEN", label = "Token 环境变量名", description = "注入虚拟密钥到脚本或 curl 的环境变量名（默认避开 mise 用于 codeberg.org 的 FORGEJO_TOKEN）" }
+fallback_host_env = { default = "FJ_FALLBACK_HOST", label = "默认主机环境变量名", description = "注入 https://<host> 供 forgejo-cli (fj) 作为默认实例地址的环境变量名" }
 
 [env]
-FORGEJO_TOKEN = "{{virtual_key}}"
+"{{env_var}}" = "{{virtual_key}}"
+"{{fallback_host_env}}" = "https://{{host}}"
+
+[[files]]
+root = "xdg_data"
+path = "forgejo-cli/keys.json"
+format = "json_merge"
+key_path = ["hosts", "{{host}}"]
+value = { type = "Application", token = "{{virtual_key}}" }
+defaults = { aliases = {}, default_ssh = [], hosts = {} }
 
 [[git]]
 host = "{{host}}"

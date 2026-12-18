@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use cx_crypto::{VirtualKeySpec, VirtualKeySpecError};
 use cx_protocol::{
-    ClientLaunchSpec, DefaultRouteAction, GitRewriteRule, RoutingPolicy, host_matches_pattern,
+    ClientFileRoot, ClientFileSpec, ClientLaunchSpec, DefaultRouteAction, GitRewriteRule,
+    RoutingPolicy, host_matches_pattern,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,8 +18,8 @@ use crate::injector::{
 };
 use crate::manifest::{
     BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
-    BUILTIN_HUGGINGFACE_TOML, BUILTIN_OPENAI_TOML, InjectMode, InjectRuleConfig, PolicyRuleConfig,
-    ProviderManifest, render_client_template, render_params,
+    BUILTIN_HUGGINGFACE_TOML, BUILTIN_OPENAI_TOML, FileRuleTemplate, InjectMode, InjectRuleConfig,
+    PolicyRuleConfig, ProviderManifest, render_client_template, render_params,
 };
 use crate::policy::{CompiledPolicy, PolicyCompileError};
 use crate::validator::{
@@ -59,6 +60,12 @@ pub enum PluginError {
     #[error("git host '{host}' conflicts between platforms '{first_platform}' and '{second_platform}'")]
     GitHostConflict {
         host: String,
+        first_platform: String,
+        second_platform: String,
+    },
+    #[error("file target '{target}' claimed by both platform '{first_platform}' and '{second_platform}'")]
+    FileTargetConflict {
+        target: String,
         first_platform: String,
         second_platform: String,
     },
@@ -199,6 +206,7 @@ pub struct ResolvedPlatform {
     pub server_http_passthrough_hosts: Vec<String>,
     pub env_template: BTreeMap<String, String>,
     pub git_template: Vec<(String, Vec<String>, String)>,
+    pub file_template: Vec<FileRuleTemplate>,
     pub injectors: Vec<Arc<dyn AuthInjector>>,
     pub policy: CompiledPolicy,
     pub preset: Option<String>,
@@ -258,6 +266,7 @@ impl ResolvedProfile {
     ) -> ClientLaunchSpec {
         let mut env_inject = BTreeMap::new();
         let mut git_rewrites = Vec::new();
+        let mut files = Vec::new();
 
         for (id, platform) in &self.platforms {
             let Some(vk) = virtual_keys.get(id) else {
@@ -276,11 +285,31 @@ impl ResolvedProfile {
                     virtual_key: vk.clone(),
                 });
             }
+            for tpl in &platform.file_template {
+                files.push(ClientFileSpec {
+                    root: tpl.root,
+                    rel_path: render_params(&tpl.path, &platform.resolved_params),
+                    format: tpl.format,
+                    key_path: tpl
+                        .key_path
+                        .iter()
+                        .map(|s| render_params(s, &platform.resolved_params))
+                        .collect(),
+                    value: render_json_client_template(&tpl.value, &platform.resolved_params, vk),
+                    defaults: tpl
+                        .defaults
+                        .as_ref()
+                        .map(|d| render_json_params(d, &platform.resolved_params)),
+                    virtual_key: vk.clone(),
+                    virtual_key_prefix: platform.virtual_key.prefix.clone(),
+                });
+            }
         }
 
         ClientLaunchSpec {
             env_inject,
             git_rewrites,
+            files,
         }
     }
 
@@ -565,6 +594,8 @@ impl ProviderRegistry {
             }
         }
 
+        validate_manifest_files(&manifest.files, &host_rule_params)?;
+
         for (idx, inj) in manifest.inject.iter().enumerate() {
             let inj_id = if inj.id.is_empty() {
                 format!("inject-{idx}")
@@ -725,6 +756,10 @@ impl ProviderRegistry {
                 params.insert(k.clone(), "example.internal.invalid".to_string());
             }
         }
+        for g in &manifest.git {
+            validator.validate_inject_host(&render_params(&g.host, &params))?;
+        }
+        validate_manifest_files(&manifest.files, &params)?;
         for inj in &manifest.inject {
             for h in &inj.hosts {
                 validator.validate_inject_host(&render_params(h, &params))?;
@@ -757,6 +792,8 @@ impl ProviderRegistry {
         let mut claimed_inject_hosts: Vec<(String, String)> = Vec::new(); // (host_pattern, platform_id)
         let mut claimed_env_vars: BTreeMap<String, String> = BTreeMap::new(); // env_var -> platform_id
         let mut claimed_git_hosts: BTreeMap<String, String> = BTreeMap::new(); // git_host -> platform_id
+        let mut claimed_file_targets: BTreeMap<(ClientFileRoot, String, Vec<String>), String> =
+            BTreeMap::new();
 
         // Aggregated 3-tier routing across all platforms
         let mut agg_inject_hosts = Vec::new();
@@ -832,6 +869,26 @@ impl ProviderRegistry {
                 if let Some(first_platform) = claimed_git_hosts.insert(lc, resolved.id.clone()) {
                     return Err(PluginError::GitHostConflict {
                         host: git_host.clone(),
+                        first_platform,
+                        second_platform: resolved.id.clone(),
+                    });
+                }
+            }
+
+            validate_manifest_files(&resolved.file_template, &resolved.resolved_params)?;
+            for f in &resolved.file_template {
+                let rel_path = render_params(&f.path, &resolved.resolved_params);
+                let key_path: Vec<String> = f
+                    .key_path
+                    .iter()
+                    .map(|s| render_params(s, &resolved.resolved_params))
+                    .collect();
+                if let Some(first_platform) = claimed_file_targets.insert(
+                    (f.root, rel_path.clone(), key_path.clone()),
+                    resolved.id.clone(),
+                ) {
+                    return Err(PluginError::FileTargetConflict {
+                        target: format!("{:?}:{rel_path}:{}", f.root, key_path.join(".")),
                         first_platform,
                         second_platform: resolved.id.clone(),
                     });
@@ -1041,6 +1098,7 @@ impl ProviderRegistry {
             server_http_passthrough_hosts,
             env_template: manifest.env.clone(),
             git_template,
+            file_template: manifest.files.clone(),
             injectors,
             policy,
             preset: spec.preset.clone(),
@@ -1094,6 +1152,151 @@ fn has_control_or_ws(value: &str) -> bool {
     value
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn validate_relative_client_file_path(path: &str) -> Result<(), PluginError> {
+    if path.is_empty()
+        || path.len() > 256
+        || has_newline_or_nul(path)
+        || path.bytes().any(|b| b.is_ascii_control())
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.starts_with('~')
+        || path.ends_with('/')
+        || path.ends_with('\\')
+        || path.contains('\\')
+        || path.contains(':')
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "client file path '{path}' must be a clean relative path"
+        )));
+    }
+    let mut count = 0usize;
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(PluginError::InvalidManifest(
+                        "client file path must be valid UTF-8".into(),
+                    ));
+                };
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "invalid segment '{s}' in client file path '{path}'"
+                    )));
+                }
+                count += 1;
+            }
+            _ => {
+                return Err(PluginError::InvalidManifest(format!(
+                    "disallowed path component in client file path '{path}'"
+                )));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(PluginError::InvalidManifest(
+            "client file path must contain at least one component".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn json_has_control_chars(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.bytes().any(|b| b.is_ascii_control()),
+        serde_json::Value::Array(arr) => arr.iter().any(json_has_control_chars),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| k.bytes().any(|b| b.is_ascii_control()) || json_has_control_chars(val)),
+        _ => false,
+    }
+}
+
+fn render_json_params(
+    v: &serde_json::Value,
+    params: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(render_params(s, params)),
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(|item| render_json_params(item, params)).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                out.insert(render_params(k, params), render_json_params(val, params));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn render_json_client_template(
+    v: &serde_json::Value,
+    params: &BTreeMap<String, String>,
+    vk: &str,
+) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(render_client_template(s, params, vk))
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| render_json_client_template(item, params, vk))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                out.insert(
+                    render_params(k, params),
+                    render_json_client_template(val, params, vk),
+                );
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn validate_manifest_files(
+    files: &[FileRuleTemplate],
+    params: &BTreeMap<String, String>,
+) -> Result<(), PluginError> {
+    for f in files {
+        let rendered_path = render_params(&f.path, params);
+        validate_relative_client_file_path(&rendered_path)?;
+        if f.key_path.is_empty() {
+            return Err(PluginError::InvalidManifest(
+                "file key_path must be non-empty".into(),
+            ));
+        }
+        for seg in &f.key_path {
+            let rendered_seg = render_params(seg, params);
+            if rendered_seg.is_empty() || rendered_seg.bytes().any(|b| b.is_ascii_control()) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "file key_path segment '{rendered_seg}' must be non-empty without control characters"
+                )));
+            }
+        }
+        let rendered_val = render_json_params(&f.value, params);
+        if json_has_control_chars(&rendered_val) {
+            return Err(PluginError::InvalidManifest(
+                "file value contains control characters".into(),
+            ));
+        }
+        if let Some(ref defaults) = f.defaults {
+            let rendered_defaults = render_json_params(defaults, params);
+            if !rendered_defaults.is_object() || json_has_control_chars(&rendered_defaults) {
+                return Err(PluginError::InvalidManifest(
+                    "file defaults must be a JSON object without control characters".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_param_name(name: &str) -> Result<(), PluginError> {
@@ -1780,7 +1983,17 @@ icon = "data:image/png;base64,iVBORw0KGgo="
         assert!(fj_vk.starts_with("fj_cx_"));
 
         let launch = profile.build_client_launch_spec(&vks);
-        assert_eq!(launch.env_inject["FORGEJO_TOKEN"], *fj_vk);
+        assert_eq!(launch.env_inject["FORGEJO_API_TOKEN"], *fj_vk);
+        assert_eq!(launch.env_inject["FJ_FALLBACK_HOST"], "https://git.nokiy.net");
+        assert!(!launch.env_inject.contains_key("FORGEJO_TOKEN"));
+        assert_eq!(launch.files.len(), 1);
+        assert_eq!(launch.files[0].root, cx_protocol::ClientFileRoot::XdgData);
+        assert_eq!(launch.files[0].rel_path, "forgejo-cli/keys.json");
+        assert_eq!(launch.files[0].key_path, vec!["hosts", "git.nokiy.net"]);
+        assert_eq!(launch.files[0].value["token"], serde_json::json!(*fj_vk));
+        assert_eq!(launch.files[0].value["type"], serde_json::json!("Application"));
+        assert_eq!(launch.files[0].virtual_key, *fj_vk);
+        assert_eq!(launch.files[0].virtual_key_prefix, "fj_cx_");
         let git_rule = launch
             .git_rewrites
             .iter()
@@ -1999,7 +2212,145 @@ icon = "data:image/png;base64,iVBORw0KGgo="
         });
         assert!(matches!(
             two_forgejo,
-            Err(PluginError::EnvConflict { ref env_var, .. }) if env_var == "FORGEJO_TOKEN"
+            Err(PluginError::EnvConflict { ref env_var, .. }) if env_var == "FORGEJO_API_TOKEN"
+        ));
+
+        // Two Forgejo instances with distinct hosts and env vars resolve cleanly with 2 ClientFileSpec entries
+        let two_forgejo_distinct = builtin_reg
+            .resolve_profile(&ProfileSpec {
+                name: "fj-two-ok".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![
+                    PlatformSpec {
+                        id: "fj-a".into(),
+                        provider_id: "forgejo".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "a.git.example.com".into()),
+                            ("env_var".into(), "FJ_A_TOKEN".into()),
+                            ("fallback_host_env".into(), "FJ_A_HOST".into()),
+                        ]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                    PlatformSpec {
+                        id: "fj-b".into(),
+                        provider_id: "forgejo".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "b.git.example.com".into()),
+                            ("env_var".into(), "FJ_B_TOKEN".into()),
+                            ("fallback_host_env".into(), "FJ_B_HOST".into()),
+                        ]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                ],
+            })
+            .expect("two forgejo instances with distinct params should resolve");
+        let two_vks = two_forgejo_distinct.generate_ephemeral_virtual_keys();
+        let two_launch = two_forgejo_distinct.build_client_launch_spec(&two_vks);
+        assert_eq!(two_launch.files.len(), 2);
+        assert_eq!(
+            two_launch.files[0].key_path,
+            vec!["hosts".to_string(), "a.git.example.com".to_string()]
+        );
+        assert_eq!(
+            two_launch.files[1].key_path,
+            vec!["hosts".to_string(), "b.git.example.com".to_string()]
+        );
+
+        // Two custom providers claiming identical file target collide cleanly, and traversal paths fail validation
+        for bad_path in ["../escape.json", "/abs/path.json", "~/tilde.json", "sub/../escape.json"] {
+            let bad_toml = format!(
+                r#"
+id = "bad-file-path"
+[[files]]
+root = "xdg_data"
+path = "{bad_path}"
+key_path = ["token"]
+value = "{{{{virtual_key}}}}"
+"#
+            );
+            assert!(
+                builtin_reg.validate_custom_manifest(&bad_toml).is_err(),
+                "expected invalid client file path '{bad_path}' to be rejected"
+            );
+        }
+
+        builtin_reg
+            .replace_custom_providers(&BTreeMap::from([
+                (
+                    "file-p1".into(),
+                    r#"
+id = "file-p1"
+[[files]]
+root = "xdg_config"
+path = "shared/creds.json"
+key_path = ["profiles", "default"]
+value = { token = "{{virtual_key}}" }
+"#
+                    .into(),
+                ),
+                (
+                    "file-p2".into(),
+                    r#"
+id = "file-p2"
+[[files]]
+root = "xdg_config"
+path = "shared/creds.json"
+key_path = ["profiles", "default"]
+value = { token = "{{virtual_key}}" }
+"#
+                    .into(),
+                ),
+            ]))
+            .unwrap();
+        let file_conflict = builtin_reg.resolve_profile(&ProfileSpec {
+            name: "file-conflict".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            platforms: vec![
+                PlatformSpec {
+                    id: "file-p1".into(),
+                    provider_id: "file-p1".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: None,
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                },
+                PlatformSpec {
+                    id: "file-p2".into(),
+                    provider_id: "file-p2".into(),
+                    params: BTreeMap::new(),
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    preset: None,
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                },
+            ],
+        });
+        assert!(matches!(
+            file_conflict,
+            Err(PluginError::FileTargetConflict { .. })
         ));
     }
 
