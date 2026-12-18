@@ -21,8 +21,31 @@ pub enum SsrfError {
 pub struct SsrfPolicy {
     pub block_private_ips: bool,
     pub allow_cidrs: Vec<IpNet>,
+    /// Normalized trusted DNS hostnames whose currently resolved IPs are allowed when dialing
+    /// through `block_private_ips = true` (e.g. Kubernetes split-horizon internal gateway Services).
+    pub allow_dns_targets: Vec<String>,
     /// Optional test/dev dial overrides: hostname -> "ip:port".
     pub upstream_overrides: BTreeMap<String, String>,
+}
+
+pub fn normalize_allow_dns_targets(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let normalized = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty()
+            || !normalized
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_'))
+        {
+            return Err(format!(
+                "invalid security.allow_private_dns_targets hostname `{entry}`"
+            ));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 impl SsrfPolicy {
@@ -93,11 +116,30 @@ pub async fn ssrf_safe_connect(
         return Err(SsrfError::NoAddresses(host_lc, port));
     }
 
-    // Strict check: refuse if any returned IP is private/reserved.
-    for addr in &addrs {
-        if !policy.is_ip_allowed(addr.ip()) {
-            return Err(SsrfError::BlockedIp(addr.ip()));
+    // Strict check: refuse if any returned IP is private/reserved unless it matches
+    // an explicitly trusted internal DNS target's live resolution.
+    let mut blocked_addrs: Vec<IpAddr> = addrs
+        .iter()
+        .map(SocketAddr::ip)
+        .filter(|ip| !policy.is_ip_allowed(*ip))
+        .collect();
+
+    if !blocked_addrs.is_empty() && !policy.allow_dns_targets.is_empty() {
+        let mut dynamically_allowed: Vec<IpAddr> = Vec::new();
+        for target in &policy.allow_dns_targets {
+            if let Ok(resolved) = lookup_host((target.as_str(), port)).await {
+                for sock in resolved {
+                    if !dynamically_allowed.contains(&sock.ip()) {
+                        dynamically_allowed.push(sock.ip());
+                    }
+                }
+            }
         }
+        blocked_addrs.retain(|ip| !dynamically_allowed.contains(ip));
+    }
+
+    if let Some(&blocked_ip) = blocked_addrs.first() {
+        return Err(SsrfError::BlockedIp(blocked_ip));
     }
 
     let mut last_err = None;
@@ -121,6 +163,7 @@ mod tests {
         let p = SsrfPolicy {
             block_private_ips: true,
             allow_cidrs: vec![],
+            allow_dns_targets: vec![],
             upstream_overrides: BTreeMap::new(),
         };
         assert!(!p.is_ip_allowed("127.0.0.1".parse().unwrap()));
@@ -130,5 +173,55 @@ mod tests {
         assert!(!p.is_ip_allowed("::1".parse().unwrap()));
         assert!(!p.is_ip_allowed("fc00::1".parse().unwrap()));
         assert!(p.is_ip_allowed("140.82.121.6".parse().unwrap())); // GitHub public IP
+    }
+
+    #[test]
+    fn normalize_allow_dns_targets_validates_hostnames() {
+        assert_eq!(
+            normalize_allow_dns_targets(&[
+                " Public-Internal.Envoy-Gateway-System.svc.cluster.local. ".into(),
+                "public-internal.envoy-gateway-system.svc.cluster.local".into(),
+            ])
+            .unwrap(),
+            vec!["public-internal.envoy-gateway-system.svc.cluster.local"]
+        );
+        assert!(normalize_allow_dns_targets(&["".into()]).is_err());
+        assert!(normalize_allow_dns_targets(&["10.96.0.0/12".into()]).is_err());
+        assert!(normalize_allow_dns_targets(&["svc.cluster.local:443".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn allows_private_ip_matching_trusted_dns_target_and_blocks_others() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let strict_policy = SsrfPolicy {
+            block_private_ips: true,
+            allow_cidrs: vec![],
+            allow_dns_targets: vec![],
+            upstream_overrides: BTreeMap::new(),
+        };
+        let err = ssrf_safe_connect("127.0.0.1", port, &strict_policy)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SsrfError::BlockedIp(ip) if ip == "127.0.0.1".parse::<IpAddr>().unwrap()));
+
+        let gateway_policy = SsrfPolicy {
+            block_private_ips: true,
+            allow_cidrs: vec![],
+            allow_dns_targets: vec!["127.0.0.1".into()],
+            upstream_overrides: BTreeMap::new(),
+        };
+        assert!(
+            ssrf_safe_connect("127.0.0.1", port, &gateway_policy)
+                .await
+                .is_ok()
+        );
+        let blocked_other = ssrf_safe_connect("127.0.0.2", port, &gateway_policy)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_other, SsrfError::BlockedIp(ip) if ip == "127.0.0.2".parse::<IpAddr>().unwrap())
+        );
     }
 }

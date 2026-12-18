@@ -191,6 +191,11 @@ pub struct SecurityConfig {
     pub block_private_ips: bool,
     #[serde(default)]
     pub allow_private_cidrs: Vec<String>,
+    /// Trusted internal gateway DNS hostnames (e.g. Kubernetes split-horizon ingress Services
+    /// such as `public-internal.envoy-gateway-system.svc.cluster.local`) whose currently
+    /// resolved IPs are allowed even when `block_private_ips = true`.
+    #[serde(default)]
+    pub allow_private_dns_targets: Vec<String>,
     #[serde(default)]
     pub allow_private_targets: bool,
     #[serde(default = "default_session_ttl")]
@@ -214,6 +219,7 @@ impl Default for SecurityConfig {
         Self {
             block_private_ips: true,
             allow_private_cidrs: Vec::new(),
+            allow_private_dns_targets: Vec::new(),
             allow_private_targets: false,
             session_ttl_secs: default_session_ttl(),
             master_key_env: default_master_key_env(),
@@ -328,9 +334,16 @@ username = "cx"
         assert_eq!(cfg.security.master_key_env, "CX_MASTER_KEY");
         assert!(cfg.security.master_key_inline.is_none());
 
-        let with_custom_env = format!("{raw}\n[security]\nmaster_key_env = \"CUSTOM_KEK\"\n");
+        let with_custom_env = format!(
+            "{raw}\n[security]\nmaster_key_env = \"CUSTOM_KEK\"\nallow_private_dns_targets = [\"public-internal.envoy-gateway-system.svc.cluster.local\"]\n"
+        );
         let cfg2: ServerFileConfig = toml::from_str(&with_custom_env).unwrap();
         assert_eq!(cfg2.security.master_key_env, "CUSTOM_KEK");
+        assert!(cfg.security.allow_private_dns_targets.is_empty());
+        assert_eq!(
+            cfg2.security.allow_private_dns_targets,
+            vec!["public-internal.envoy-gateway-system.svc.cluster.local"]
+        );
 
         // Legacy `[storage]` section must be rejected by deny_unknown_fields
         let legacy = format!("{raw}\n[storage]\nmaster_key_env = \"CX_MASTER_KEY\"\n");

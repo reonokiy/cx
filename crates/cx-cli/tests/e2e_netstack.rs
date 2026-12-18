@@ -519,6 +519,7 @@ async fn end_to_end_netstack_quic_3tier_and_security_controls() {
         security: SecurityConfig {
             block_private_ips: true,
             allow_private_cidrs: vec![],
+            allow_private_dns_targets: vec![],
             allow_private_targets: false,
             session_ttl_secs: 600,
             master_key_env: "UNUSED".into(),

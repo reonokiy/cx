@@ -35,6 +35,8 @@ max_connections = 16
 [security]
 block_private_ips = true
 session_ttl_secs = 900
+# 集群内 Split-Horizon DNS 指向受信任内部网关 Service 时按需放行（动态解析，无需硬编码 ClusterIP）：
+# allow_private_dns_targets = ["public-internal.envoy-gateway-system.svc.cluster.local"]
 # 仅在 Profile 使用 [secrets.*] source = "db" 或调用 POST /v1/secrets 时按需配置：
 # master_key_env = "CX_MASTER_KEY"
 

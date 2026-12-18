@@ -253,9 +253,13 @@ pub async fn start_server_with_store(
         .iter()
         .map(|s| s.parse())
         .collect::<Result<_, _>>()?;
+    let allow_dns_targets =
+        crate::ssrf::normalize_allow_dns_targets(&cfg.security.allow_private_dns_targets)
+            .map_err(anyhow::Error::msg)?;
     let ssrf_policy = Arc::new(SsrfPolicy {
         block_private_ips: cfg.security.block_private_ips,
         allow_cidrs,
+        allow_dns_targets,
         upstream_overrides: cfg.security.upstream_overrides.clone(),
     });
     let upstream_tls =

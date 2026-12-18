@@ -405,6 +405,7 @@ async fn start_test_control_plane(tmp_dir: &Path) -> (String, Arc<dyn ServerStor
         security: SecurityConfig {
             block_private_ips: true,
             allow_private_cidrs: vec![],
+            allow_private_dns_targets: vec![],
             allow_private_targets: false,
             session_ttl_secs: 600,
             master_key_env: "CX_TEST_UNUSED_MASTER_KEY".into(),
