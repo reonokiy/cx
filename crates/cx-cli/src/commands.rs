@@ -14,8 +14,9 @@ use cx_protocol::{
 use serde::{Deserialize, Serialize};
 
 use crate::console_api::{
-    ApiClient, ConsoleContext, build_http_client, ensure_ok, format_reqwest_cause, print_json,
-    resolve_credentials_from, send_control_request, validate_id_segment, validate_server_url,
+    ApiClient, ConsoleContext, build_http_client, ensure_ok, fallback_label, format_reqwest_cause,
+    print_json, resolve_credentials_from, send_control_request, validate_id_segment,
+    validate_server_url,
 };
 use crate::netns::diagnose_netns;
 use crate::runner::{InterceptMode, execute_command_with_options};
@@ -139,23 +140,184 @@ pub(crate) fn format_unix_ts_secs(secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}Z")
 }
 
-pub(crate) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+fn char_display_width(c: char) -> usize {
+    if c.is_control()
+        || matches!(
+            c as u32,
+            0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200F
+                | 0x20D0..=0x20FF
+                | 0xFE00..=0xFE0F
+                | 0xFE20..=0xFE2F
+                | 0xFEFF
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97C
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6B
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+pub(crate) fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn detect_terminal_width() -> Option<usize> {
+    if let Ok(cols_raw) = std::env::var("COLUMNS")
+        && let Ok(w) = cols_raw.trim().parse::<usize>()
+        && w > 0
+    {
+        return Some(w);
+    }
+    if unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1 {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+        {
+            return Some(ws.ws_col as usize);
+        }
+    }
+    None
+}
+
+fn hard_wrap_segment(text: &str, max_col_width: usize) -> Vec<String> {
+    if max_col_width == 0 || display_width(text) <= max_col_width {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for ch in text.chars() {
+        let cw = char_display_width(ch);
+        if !cur.is_empty() && cur_w + cw > max_col_width {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        cur.push(ch);
+        cur_w += cw;
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn wrap_table_cell(cell: &str, max_col_width: usize) -> Vec<String> {
+    if max_col_width == 0 || display_width(cell) <= max_col_width {
+        return vec![cell.to_string()];
+    }
+    if !cell.contains(", ") {
+        return hard_wrap_segment(cell, max_col_width);
+    }
+
+    let raw_parts: Vec<&str> = cell.split(", ").collect();
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for (idx, part) in raw_parts.iter().enumerate() {
+        let token = if idx + 1 < raw_parts.len() {
+            format!("{part},")
+        } else {
+            (*part).to_string()
+        };
+        let token_w = display_width(&token);
+        if token_w > max_col_width {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            lines.extend(hard_wrap_segment(&token, max_col_width));
+        } else if cur.is_empty() {
+            cur = token;
+            cur_w = token_w;
+        } else if cur_w + 1 + token_w <= max_col_width {
+            cur.push(' ');
+            cur.push_str(&token);
+            cur_w += 1 + token_w;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur = token;
+            cur_w = token_w;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        vec![cell.to_string()]
+    } else {
+        lines
+    }
+}
+
+pub(crate) fn format_table_with_width(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    max_width: Option<usize>,
+) -> String {
     let cols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    if cols == 0 {
+        return String::new();
+    }
+    let mut widths: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate().take(cols) {
-            widths[i] = widths[i].max(cell.chars().count());
+            widths[i] = widths[i].max(display_width(cell));
+        }
+    }
+
+    let min_widths: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| widths[i].min(display_width(h).max(10)))
+        .collect();
+    let gaps = 2 * cols.saturating_sub(1);
+    if let Some(limit) = max_width
+        && limit >= 40
+    {
+        while widths.iter().sum::<usize>() + gaps > limit {
+            let Some((idx, _)) = widths
+                .iter()
+                .enumerate()
+                .filter(|(i, w)| **w > min_widths[*i])
+                .max_by_key(|(_, w)| **w)
+            else {
+                break;
+            };
+            widths[idx] -= 1;
         }
     }
 
     let mut out = String::new();
-    let write_row = |buf: &mut String, cells: &[&str]| {
+    let push_cells = |buf: &mut String, cells: &[&str]| {
         let mut line = String::new();
         for (i, &cell) in cells.iter().enumerate().take(cols) {
             if i > 0 {
                 line.push_str("  ");
             }
-            let pad = widths[i].saturating_sub(cell.chars().count());
+            let pad = widths[i].saturating_sub(display_width(cell));
             line.push_str(cell);
             if i + 1 < cols {
                 for _ in 0..pad {
@@ -167,12 +329,28 @@ pub(crate) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
         buf.push('\n');
     };
 
-    write_row(&mut out, headers);
+    push_cells(&mut out, headers);
     for row in rows {
-        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
-        write_row(&mut out, &refs);
+        let wrapped: Vec<Vec<String>> = (0..cols)
+            .map(|i| {
+                let cell = row.get(i).map(String::as_str).unwrap_or("");
+                wrap_table_cell(cell, widths[i])
+            })
+            .collect();
+        let max_lines = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for line_idx in 0..max_lines {
+            let refs: Vec<&str> = wrapped
+                .iter()
+                .map(|col_lines| col_lines.get(line_idx).map(String::as_str).unwrap_or(""))
+                .collect();
+            push_cells(&mut out, &refs);
+        }
     }
     out
+}
+
+pub(crate) fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    format_table_with_width(headers, rows, detect_terminal_width())
 }
 
 pub(crate) fn render_profiles_table(
@@ -189,22 +367,31 @@ pub(crate) fn render_profiles_table(
             };
             let plats = if p.platforms.is_empty() {
                 "-".to_string()
-            } else {
+            } else if p.platforms.len() <= 4 {
                 p.platforms
                     .iter()
                     .map(|pl| pl.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            };
-            let hosts = if p.inject_hosts.is_empty() {
-                "-".to_string()
             } else {
-                p.inject_hosts.join(", ")
+                let head = p.platforms[..4]
+                    .iter()
+                    .map(|pl| pl.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{head} (+{} more)", p.platforms.len() - 4)
             };
-            vec![marker.to_string(), p.name.clone(), plats, hosts]
+            let hosts = match (p.inject_hosts.len(), p.server_tunnel_hosts.len()) {
+                (0, 0) => "-".to_string(),
+                (i, 0) => format!("{i} inject"),
+                (0, t) => format!("{t} passthrough"),
+                (i, t) => format!("{i} inject, {t} passthrough"),
+            };
+            let fallback = fallback_label(p.default_action).to_string();
+            vec![marker.to_string(), p.name.clone(), plats, hosts, fallback]
         })
         .collect();
-    format_table(&["", "PROFILE", "PLATFORMS", "INJECT HOSTS"], &rows)
+    format_table(&["", "PROFILE", "PLATFORMS", "HOSTS", "FALLBACK"], &rows)
 }
 
 pub(crate) fn render_tokens_table(tokens: &[ScopedTokenSummary], now_secs: i64) -> String {
@@ -1150,11 +1337,11 @@ mod tests {
                 platforms: vec![ProfilePlatformSummary {
                     id: "github".into(),
                     provider_id: "github".into(),
-                    inject_hosts: vec!["api.github.com".into()],
-                    server_tunnel_hosts: vec![],
+                    inject_hosts: vec!["api.github.com".into(), "github.com".into()],
+                    server_tunnel_hosts: vec!["*.githubusercontent.com".into()],
                 }],
                 inject_hosts: vec!["api.github.com".into(), "github.com".into()],
-                server_tunnel_hosts: vec![],
+                server_tunnel_hosts: vec!["*.githubusercontent.com".into()],
                 default_action: DefaultRouteAction::ClientPassthrough,
             },
             ProfileSummary {
@@ -1169,12 +1356,52 @@ mod tests {
         let table = render_profiles_table(&profiles, Some("dev"));
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "   PROFILE          PLATFORMS  INJECT HOSTS");
+        assert_eq!(
+            lines[0],
+            "   PROFILE          PLATFORMS  HOSTS                    FALLBACK"
+        );
         assert_eq!(
             lines[1],
-            "*  dev              github     api.github.com, github.com"
+            "*  dev              github     2 inject, 1 passthrough  client-passthrough"
         );
-        assert_eq!(lines[2], "   production-west  -          -");
+        assert_eq!(
+            lines[2],
+            "   production-west  -          -                        deny"
+        );
+    }
+
+    #[test]
+    fn format_table_aligns_cjk_wide_characters() {
+        let rows = vec![
+            vec!["forgejo".into(), "Forgejo".into(), "builtin".into()],
+            vec!["generic-http".into(), "自定义 HTTP".into(), "builtin".into()],
+        ];
+        let table = format_table_with_width(&["ID", "NAME", "SOURCE"], &rows, None);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let col_offset = |line: &str| {
+            let byte_idx = line.find("builtin").unwrap();
+            display_width(&line[..byte_idx])
+        };
+        assert_eq!(col_offset(lines[1]), col_offset(lines[2]));
+    }
+
+    #[test]
+    fn format_table_with_width_wraps_long_host_lists_with_hanging_indent() {
+        let rows = vec![vec![
+            "github".into(),
+            "api.github.com, uploads.github.com, github.com".into(),
+            "1/1 ready".into(),
+        ]];
+        let table = format_table_with_width(&["ID", "INJECT HOSTS", "SECRETS"], &rows, Some(48));
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines.len() >= 3, "expected wrapped continuation lines, got:\n{table}");
+        let header_hosts_col = lines[0].find("INJECT HOSTS").unwrap();
+        let header_secrets_col = lines[0].find("SECRETS").unwrap();
+        assert_eq!(lines[1].find("1/1 ready").unwrap(), header_secrets_col);
+        assert!(lines[2][..header_hosts_col].chars().all(|c| c == ' '));
+        assert!(!lines[2][header_hosts_col..].trim_start().is_empty());
+        assert!(!lines[2][header_hosts_col..].starts_with(' '));
     }
 
     #[test]
