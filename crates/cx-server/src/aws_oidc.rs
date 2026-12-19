@@ -631,7 +631,17 @@ mod tests {
         )
         .unwrap();
         let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(Some(cipher)));
-        let issuer = AwsOidcIssuer::new("https://cx.example.com/", Arc::clone(&store));
+        // Default configuration requests 4096-bit RSA keys.
+        let default_issuer =
+            AwsOidcIssuer::new("https://cx.example.com", Arc::new(MemoryStore::new(None)));
+        assert_eq!(default_issuer.rsa_bits(), 4096);
+
+        // Use 2048 here to keep this test fast; other tests cover longer key generation.
+        let issuer = AwsOidcIssuer::new_with_rsa_bits(
+            "https://cx.example.com/",
+            Arc::clone(&store),
+            2048,
+        );
         assert_eq!(issuer.issuer(), "https://cx.example.com");
         assert_eq!(issuer.rsa_bits(), 2048);
         let doc = issuer.discovery_document();
@@ -672,7 +682,8 @@ mod tests {
         assert_eq!(claims["email"], "alice@example.com");
 
         // A second issuer instance against the same store reuses the persisted key.
-        let issuer2 = AwsOidcIssuer::new("https://cx.example.com", store);
+        let issuer2 =
+            AwsOidcIssuer::new_with_rsa_bits("https://cx.example.com", store, 2048);
         let jwks2 = issuer2.jwks_document().await.unwrap();
         assert_eq!(jwks2["keys"][0]["kid"].as_str(), Some(kid.as_str()));
     }

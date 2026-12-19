@@ -248,7 +248,7 @@ cx secret set dev/aws --scope shared --field session_token=...
 
 `cx-server` 自身提供一个只读 OIDC Issuer（`{external_url}/.well-known/openid-configuration` 与 `{external_url}/.well-known/jwks.json`，RS256 签名密钥加密持久化于数据库）。平台参数填写 `role_arn` 后**无需录入任何 AWS AK/SK**：
 
-1. 确保 `server.toml` 的 `[http].external_url` 是 AWS 可访问的公网 HTTPS 地址（例如 `https://cx.example.com`），并建议配置 `CX_MASTER_KEY` 加密保存签名密钥。签名密钥默认 RSA 2048 位，可在 `[security]` 中设置 `aws_oidc_rsa_bits = 3072` 或 `4096` 使用更长的密钥（仅首次生成密钥时生效；已有部署如更换长度需先重置持久化密钥）。
+1. 确保 `server.toml` 的 `[http].external_url` 是 AWS 可访问的公网 HTTPS 地址（例如 `https://cx.example.com`），并建议配置 `CX_MASTER_KEY` 加密保存签名密钥。签名密钥默认 RSA 4096 位，也可在 `[security]` 中显式设置 `aws_oidc_rsa_bits = 2048` / `3072` / `4096`（仅首次生成密钥时生效；已有部署如更换长度需先重置持久化密钥）。
 2. 在 AWS IAM 中把 `https://cx.example.com` 添加为 **OpenID Connect Identity Provider**，Audience 填 `sts.amazonaws.com`。
 3. 创建 IAM Role，信任策略按 Profile / 用户收窄（JWT 的 `sub` 形如 `profile:<profile>:user:<email>`，`aud` 固定为 `sts.amazonaws.com`）：
 

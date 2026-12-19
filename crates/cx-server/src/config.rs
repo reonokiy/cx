@@ -213,13 +213,13 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub extra_upstream_ca_pem: Option<String>,
     /// RSA modulus size (bits) for the built-in AWS OIDC issuer signing key.
-    /// Allowed values: 2048, 3072, 4096 (default 2048). Applies when the key is first generated.
+    /// Allowed values: 2048, 3072, 4096 (default 4096). Applies when the key is first generated.
     #[serde(default = "default_aws_oidc_rsa_bits")]
     pub aws_oidc_rsa_bits: u32,
 }
 
 pub fn default_aws_oidc_rsa_bits() -> u32 {
-    2048
+    4096
 }
 
 pub fn is_valid_aws_oidc_rsa_bits(bits: u32) -> bool {
@@ -350,7 +350,7 @@ username = "cx"
         let with_custom_env = format!(
             "{raw}\n[security]\nmaster_key_env = \"CUSTOM_KEK\"\nallow_private_dns_targets = [\"public-internal.envoy-gateway-system.svc.cluster.local\"]\n"
         );
-        assert_eq!(cfg.security.aws_oidc_rsa_bits, 2048);
+        assert_eq!(cfg.security.aws_oidc_rsa_bits, 4096);
         assert!(is_valid_aws_oidc_rsa_bits(cfg.security.aws_oidc_rsa_bits));
 
         let with_rsa_bits = format!("{raw}\n[security]\naws_oidc_rsa_bits = 4096\n");
