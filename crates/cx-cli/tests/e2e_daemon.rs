@@ -188,6 +188,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
             master_key_inline: None,
             upstream_overrides,
             extra_upstream_ca_pem: Some(gh_ca_pem),
+            aws_oidc_rsa_bits: 2048,
         },
         dirs: DirsConfig {
             providers: None,

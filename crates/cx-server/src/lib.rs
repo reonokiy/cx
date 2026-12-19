@@ -168,6 +168,12 @@ pub async fn start_server_with_store(
     cfg: ServerFileConfig,
     store: Arc<dyn ServerStore>,
 ) -> anyhow::Result<RunningServer> {
+    if !crate::config::is_valid_aws_oidc_rsa_bits(cfg.security.aws_oidc_rsa_bits) {
+        anyhow::bail!(
+            "[security].aws_oidc_rsa_bits must be 2048, 3072, or 4096 (got {})",
+            cfg.security.aws_oidc_rsa_bits
+        );
+    }
     // Seed bootstrap users/tokens if configured
     for bu in &cfg.bootstrap_users {
         let user = store
@@ -274,7 +280,11 @@ pub async fn start_server_with_store(
     // Built-in OIDC issuer for AWS Web Identity (`AssumeRoleWithWebIdentity`).
     // The RSA key is generated/persisted lazily on first use, so servers that never use
     // keyless AWS platforms pay no startup cost.
-    let aws_oidc = crate::aws_oidc::AwsOidcIssuer::new(&cfg.http.external_url, Arc::clone(&store));
+    let aws_oidc = crate::aws_oidc::AwsOidcIssuer::new_with_rsa_bits(
+        &cfg.http.external_url,
+        Arc::clone(&store),
+        cfg.security.aws_oidc_rsa_bits,
+    );
     let aws_sts = crate::aws_oidc::AwsStsClient::new(
         Arc::clone(&aws_oidc),
         Arc::clone(&ssrf_policy),

@@ -46,6 +46,7 @@ struct OidcKeyMaterial {
     private_pem: SecretString,
     kid: String,
     jwk: Value,
+    bits: u32,
 }
 
 impl OidcKeyMaterial {
@@ -53,6 +54,7 @@ impl OidcKeyMaterial {
         let key = RsaPrivateKey::from_pkcs8_pem(pem.trim())
             .map_err(|e| format!("failed to parse stored AWS OIDC RSA key: {e}"))?;
         let public = key.to_public_key();
+        let bits = (public.size() as u32) * 8;
         let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
         let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
         let mut hasher = Sha256::new();
@@ -73,6 +75,7 @@ impl OidcKeyMaterial {
             private_pem: SecretString::from(pem),
             kid,
             jwk,
+            bits,
         })
     }
 
@@ -82,10 +85,10 @@ impl OidcKeyMaterial {
     }
 }
 
-fn generate_rsa_key_pem() -> Result<String, String> {
+fn generate_rsa_key_pem(rsa_bits: u32) -> Result<String, String> {
     let mut rng = rand::thread_rng();
-    let key = RsaPrivateKey::new(&mut rng, 2048)
-        .map_err(|e| format!("failed to generate AWS OIDC RSA key: {e}"))?;
+    let key = RsaPrivateKey::new(&mut rng, rsa_bits as usize)
+        .map_err(|e| format!("failed to generate {rsa_bits}-bit AWS OIDC RSA key: {e}"))?;
     let pem = key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| format!("failed to encode AWS OIDC RSA key: {e}"))?;
@@ -95,6 +98,7 @@ fn generate_rsa_key_pem() -> Result<String, String> {
 /// Shared OIDC issuer for AWS Web Identity tokens.
 pub struct AwsOidcIssuer {
     issuer: String,
+    rsa_bits: u32,
     store: Arc<dyn ServerStore>,
     key: tokio::sync::Mutex<Option<Arc<OidcKeyMaterial>>>,
 }
@@ -126,11 +130,28 @@ struct AwsWebIdentityClaims {
 
 impl AwsOidcIssuer {
     pub fn new(external_url: &str, store: Arc<dyn ServerStore>) -> Arc<Self> {
+        Self::new_with_rsa_bits(
+            external_url,
+            store,
+            crate::config::default_aws_oidc_rsa_bits(),
+        )
+    }
+
+    pub fn new_with_rsa_bits(
+        external_url: &str,
+        store: Arc<dyn ServerStore>,
+        rsa_bits: u32,
+    ) -> Arc<Self> {
         Arc::new(Self {
             issuer: external_url.trim_end_matches('/').to_string(),
+            rsa_bits,
             store,
             key: tokio::sync::Mutex::new(None),
         })
+    }
+
+    pub fn rsa_bits(&self) -> u32 {
+        self.rsa_bits
     }
 
     pub fn issuer(&self) -> &str {
@@ -174,7 +195,8 @@ impl AwsOidcIssuer {
         let pem = match stored {
             Some(pem) => pem,
             None => {
-                let generated = tokio::task::spawn_blocking(generate_rsa_key_pem)
+                let rsa_bits = self.rsa_bits;
+                let generated = tokio::task::spawn_blocking(move || generate_rsa_key_pem(rsa_bits))
                     .await
                     .map_err(|e| format!("AWS OIDC key generation task failed: {e}"))??;
                 self.store
@@ -184,6 +206,18 @@ impl AwsOidcIssuer {
             }
         };
         let material = Arc::new(OidcKeyMaterial::from_pem(pem)?);
+        if material.bits != self.rsa_bits {
+            tracing::warn!(
+                stored_bits = material.bits,
+                configured_bits = self.rsa_bits,
+                "stored AWS OIDC signing key size differs from [security].aws_oidc_rsa_bits; keeping existing key (reset the persisted key to rotate)"
+            );
+        } else {
+            tracing::debug!(
+                rsa_bits = material.bits,
+                "loaded AWS OIDC signing key"
+            );
+        }
         let mut guard = self.key.lock().await;
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
@@ -599,6 +633,7 @@ mod tests {
         let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(Some(cipher)));
         let issuer = AwsOidcIssuer::new("https://cx.example.com/", Arc::clone(&store));
         assert_eq!(issuer.issuer(), "https://cx.example.com");
+        assert_eq!(issuer.rsa_bits(), 2048);
         let doc = issuer.discovery_document();
         assert_eq!(doc["issuer"], "https://cx.example.com");
         assert_eq!(doc["jwks_uri"], "https://cx.example.com/.well-known/jwks.json");
@@ -640,5 +675,15 @@ mod tests {
         let issuer2 = AwsOidcIssuer::new("https://cx.example.com", store);
         let jwks2 = issuer2.jwks_document().await.unwrap();
         assert_eq!(jwks2["keys"][0]["kid"].as_str(), Some(kid.as_str()));
+    }
+
+    #[tokio::test]
+    async fn issuer_supports_configured_longer_rsa_key_sizes() {
+        let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(None));
+        let issuer = AwsOidcIssuer::new_with_rsa_bits("https://cx.example.com", store, 3072);
+        assert_eq!(issuer.rsa_bits(), 3072);
+        let jwks = issuer.jwks_document().await.unwrap();
+        let n = URL_SAFE_NO_PAD.decode(jwks["keys"][0]["n"].as_str().unwrap()).unwrap();
+        assert_eq!(n.len(), 384, "3072-bit RSA modulus should be 384 bytes");
     }
 }
