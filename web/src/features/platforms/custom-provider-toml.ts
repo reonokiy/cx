@@ -873,7 +873,8 @@ export function parseTomlToBuilder(raw: string): ParsedBuilderResult | null {
         item.access_key_secret !== undefined ||
         item.session_token_secret !== undefined ||
         item.region !== undefined ||
-        item.service !== undefined
+        item.service !== undefined ||
+        item.role_arn !== undefined
     )
   ) {
     lossy = true

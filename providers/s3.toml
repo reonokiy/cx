@@ -2,7 +2,7 @@ id = "s3"
 name = "S3 Compatible"
 icon = "aws"
 version = "1.0.0"
-description = "S3-compatible Object Storage (Cloudflare R2, MinIO, Ceph, OSS via SigV4)"
+description = "S3-compatible Object Storage (Cloudflare R2, MinIO, Ceph, OSS via SigV4; AWS S3 OIDC keyless)"
 allow_multiple = true
 
 [virtual_key]
@@ -14,6 +14,7 @@ charset = "upper_alnum"
 [params]
 host = { required = true, label = "S3 端点域名", description = "不含协议的 S3 兼容服务端点域名，例如 <account>.r2.cloudflarestorage.com 或 minio.corp.internal" }
 region = { default = "auto", label = "签名区域 (Region)", description = "SigV4 签名 Region（Cloudflare R2 默认为 auto，MinIO 通常为 us-east-1）" }
+role_arn = { default = "", label = "Web Identity Role ARN (AWS S3 无密钥)", description = "使用 AWS S3 时填写 IAM Role ARN 启用 OIDC Web Identity 免密钥代签；R2/MinIO 等静态凭据端点请留空" }
 
 [env]
 AWS_ACCESS_KEY_ID = "{{virtual_key}}"
@@ -29,6 +30,7 @@ mode = "aws_sigv4"
 access_key_secret = "access_key_id"
 secret = "secret_access_key"
 session_token_secret = "session_token"
+role_arn = "{{role_arn}}"
 hosts = ["{{host}}"]
 
 [[presets.readonly]]

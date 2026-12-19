@@ -41,6 +41,7 @@ export interface ProviderCatalogEntry {
   secret_fields: string[]
   default_inject_hosts: string[]
   default_passthrough_hosts: string[]
+  web_identity_param?: string | null
   presets: Record<string, PolicyRule[]>
 }
 
@@ -117,6 +118,7 @@ export interface PlatformOverview {
   inject_hosts: string[]
   server_tunnel_hosts: string[]
   mcp_endpoints: string[]
+  web_identity_role_arn?: string | null
   secrets: SecretSlotStatus[]
 }
 
@@ -193,6 +195,7 @@ export interface PlatformDetail {
   mcp_endpoints: string[]
   preset_rules: PolicyRule[]
   secret_fields: string[]
+  web_identity_role_arn?: string | null
   secrets: SecretSlotStatus[]
 }
 

@@ -447,7 +447,9 @@ export function OverviewPage({ onNavigate }: OverviewPageProps) {
             )}
           >
             {platforms.map((plat) => {
-              const missingSecret = plat.secrets.some((s) => !s.configured)
+              const missingSecret =
+                plat.secrets.some((s) => !s.configured) &&
+                !plat.web_identity_role_arn
               const isNamed = plat.id === plat.provider_id
               const primaryHost = plat.inject_hosts[0] ?? null
               const targetParams: Record<string, string> = {

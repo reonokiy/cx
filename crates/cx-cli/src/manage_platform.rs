@@ -1627,6 +1627,7 @@ mod tests {
             default_inject_hosts: vec!["api.github.com".into()],
             default_passthrough_hosts: vec![],
             default_mcp_endpoints: vec![],
+            web_identity_param: None,
             presets: BTreeMap::from([
                 (
                     "readonly".into(),
@@ -1685,6 +1686,7 @@ mod tests {
             default_inject_hosts: vec![],
             default_passthrough_hosts: vec![],
             default_mcp_endpoints: vec![],
+            web_identity_param: None,
             presets: BTreeMap::from([(
                 "full".into(),
                 vec![PolicyRuleConfig {

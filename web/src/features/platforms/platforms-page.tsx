@@ -1007,8 +1007,12 @@ function AddPlatformDialog({
       }
     }
 
+    const webIdentityParam = activeProvider.web_identity_param
+    const keylessActive = Boolean(
+      webIdentityParam && (cleanedParams[webIdentityParam] ?? "").trim()
+    )
     const secrets: PlatformSpec["secrets"] = {}
-    if (activeProvider.secret_fields.length > 0) {
+    if (activeProvider.secret_fields.length > 0 && !keylessActive) {
       const targetName =
         secretName.trim() ||
         (secretScope === "shared" ? `${profileName}/${id}` : id)
@@ -1299,7 +1303,21 @@ function AddPlatformDialog({
                         </Accordion>
                       )}
 
-                      {activeProvider.secret_fields.length > 0 && (
+                      {activeProvider.web_identity_param &&
+                        (params[activeProvider.web_identity_param] ?? "").trim() && (
+                          <Alert>
+                            <Shield />
+                            <AlertDescription>
+                              {t("platforms.keylessWebIdentityNotice")}
+                            </AlertDescription>
+                          </Alert>
+                        )}
+
+                      {activeProvider.secret_fields.length > 0 &&
+                        !(
+                          activeProvider.web_identity_param &&
+                          (params[activeProvider.web_identity_param] ?? "").trim()
+                        ) && (
                         <div className="grid gap-4 sm:grid-cols-2">
                           <Field>
                             <FieldLabel htmlFor="add-secret-scope">
@@ -1995,7 +2013,21 @@ function MountedPlatformWorkspace({
               </Alert>
             )}
 
-            {platform.secrets.length === 0 ? (
+            {platform.web_identity_role_arn && (
+              <Alert>
+                <Shield />
+                <AlertDescription>
+                  {t("platforms.keylessWebIdentityActive")}{" "}
+                  <code className="font-mono break-all">
+                    {platform.web_identity_role_arn}
+                  </code>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {platform.secrets.length === 0 ||
+            (platform.web_identity_role_arn &&
+              platform.secrets.every((s) => !s.configured)) ? (
               <Empty className="border py-10">
                 <EmptyHeader>
                   <EmptyMedia variant="icon">
@@ -2894,7 +2926,9 @@ export function PlatformsPage({
             )
             const isCustomProvider = platMeta?.source === "custom"
             const primaryTitle = isNamed ? localizedName : plat.spec.id
-            const missingSecret = plat.secrets.some((s) => !s.configured)
+            const missingSecret =
+              plat.secrets.some((s) => !s.configured) &&
+              !plat.web_identity_role_arn
             const primaryHost = plat.inject_hosts[0] ?? plat.spec.provider_id
 
             return (
@@ -2930,6 +2964,11 @@ export function PlatformsPage({
                       {isCustomProvider && (
                         <Badge variant="secondary">
                           {t("platforms.customBadge")}
+                        </Badge>
+                      )}
+                      {plat.web_identity_role_arn && (
+                        <Badge variant="secondary">
+                          {t("platforms.keylessBadge")}
                         </Badge>
                       )}
                       {missingSecret && (

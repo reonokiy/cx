@@ -23,6 +23,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::aws_oidc::AwsOidcIssuer;
 use crate::oidc::OidcClient;
 use crate::store::{
     AuthPrincipal, CliLoginRecord, RevokeOutcome, SecretMeta, ServerStore, UserRecord,
@@ -39,6 +40,8 @@ pub struct ControlPlaneState {
     pub signer: SessionSigner,
     pub store: Arc<dyn ServerStore>,
     pub oidc: Option<Arc<OidcClient>>,
+    /// Built-in OIDC issuer used for AWS Web Identity tokens; endpoints are public.
+    pub aws_oidc: Option<Arc<AwsOidcIssuer>>,
     pub profiles: Arc<ArcSwap<BTreeMap<String, Arc<ResolvedProfile>>>>,
     pub registry: ProviderRegistry,
     pub profile_write: tokio::sync::Mutex<()>,
@@ -47,6 +50,8 @@ pub struct ControlPlaneState {
 pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/openid-configuration", get(aws_oidc_discovery))
+        .route("/.well-known/jwks.json", get(aws_oidc_jwks))
         .route("/v1/auth/cli/start", post(cli_login_start))
         .route("/auth/cli", get(cli_login_browser_start))
         .route("/v1/auth/oidc/callback", get(oidc_callback))
@@ -84,6 +89,38 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+async fn aws_oidc_discovery(State(state): State<Arc<ControlPlaneState>>) -> Response {
+    let Some(issuer) = state.aws_oidc.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp = Json(issuer.discovery_document()).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    resp
+}
+
+async fn aws_oidc_jwks(State(state): State<Arc<ControlPlaneState>>) -> Response {
+    let Some(issuer) = state.aws_oidc.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match issuer.jwks_document().await {
+        Ok(doc) => {
+            let mut resp = Json(doc).into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            resp
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "failed to serve AWS OIDC JWKS");
+            (StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
+        }
+    }
 }
 
 fn extract_client_ip(
@@ -1292,7 +1329,8 @@ mod tests {
 
     use crate::config::OidcConfig;
     use crate::controlplane::{CONSOLE_SESSION_COOKIE, ControlPlaneState, build_router};
-    use crate::oidc::OidcClient;
+    use crate::aws_oidc::AwsOidcIssuer;
+use crate::oidc::OidcClient;
     use crate::store::{MemoryStore, SecretMeta, ServerStore, WEB_CONSOLE_TOKEN_NAME};
 
     const TEST_EC_PRIVATE_PEM: &str = "\
@@ -1387,6 +1425,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             signer: SessionSigner::generate(),
             store: Arc::clone(&store),
             oidc,
+            aws_oidc: Some(AwsOidcIssuer::new(&external_url, Arc::clone(&store))),
             profiles: Arc::new(ArcSwap::from_pointee(profiles)),
             registry,
             profile_write: tokio::sync::Mutex::new(()),

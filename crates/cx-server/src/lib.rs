@@ -1,3 +1,4 @@
+pub mod aws_oidc;
 pub mod config;
 mod console;
 pub mod controlplane;
@@ -270,12 +271,23 @@ pub async fn start_server_with_store(
     let upstream_tls =
         DataPlaneHandler::build_upstream_tls(cfg.security.extra_upstream_ca_pem.as_deref())?;
 
+    // Built-in OIDC issuer for AWS Web Identity (`AssumeRoleWithWebIdentity`).
+    // The RSA key is generated/persisted lazily on first use, so servers that never use
+    // keyless AWS platforms pay no startup cost.
+    let aws_oidc = crate::aws_oidc::AwsOidcIssuer::new(&cfg.http.external_url, Arc::clone(&store));
+    let aws_sts = crate::aws_oidc::AwsStsClient::new(
+        Arc::clone(&aws_oidc),
+        Arc::clone(&ssrf_policy),
+        upstream_tls.clone(),
+    );
+
     let dp_handler = Arc::new(DataPlaneHandler {
         verifier,
         store: Arc::clone(&store),
         profiles: Arc::clone(&profiles),
         ssrf_policy,
         upstream_tls,
+        aws_sts,
     });
 
     tokio::spawn(async move {
@@ -322,6 +334,7 @@ pub async fn start_server_with_store(
         signer,
         store: Arc::clone(&store),
         oidc: oidc_client,
+        aws_oidc: Some(aws_oidc),
         profiles,
         registry,
         profile_write: tokio::sync::Mutex::new(()),

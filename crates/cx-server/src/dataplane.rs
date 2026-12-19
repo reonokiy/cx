@@ -26,6 +26,7 @@ use secrecy::SecretString;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
+use crate::aws_oidc::{AwsStsClient, StsWebIdentityRequest};
 use crate::scrubber::{scrub_bytes, scrub_headers};
 use crate::ssrf::{SsrfPolicy, ssrf_safe_connect};
 use crate::store::{AuditEvent, ServerStore};
@@ -60,6 +61,7 @@ pub struct DataPlaneHandler {
     pub profiles: Arc<arc_swap::ArcSwap<BTreeMap<String, Arc<ResolvedProfile>>>>,
     pub ssrf_policy: Arc<SsrfPolicy>,
     pub upstream_tls: TlsConnector,
+    pub aws_sts: Arc<AwsStsClient>,
 }
 
 impl DataPlaneHandler {
@@ -89,12 +91,17 @@ impl DataPlaneHandler {
         bindings: &BTreeMap<String, SecretBinding>,
         optional_fields: &[String],
         owner_user_id: &str,
+        skip_fields: &[String],
     ) -> Result<ResolvedSecretMap, String> {
         let mut out = BTreeMap::new();
         // Decrypted DB secret maps cached per `(scope, name)` for the duration of this call.
         let mut db_cache: BTreeMap<(String, String), BTreeMap<String, SecretString>> =
             BTreeMap::new();
         for (field, binding) in bindings {
+            // Keyless AWS Web Identity supplies these fields from STS instead of static credentials.
+            if skip_fields.iter().any(|f| f == field) {
+                continue;
+            }
             let resolved: Result<SecretString, String> = async {
                 Ok(match binding {
                     SecretBinding::Env { var } => {
@@ -146,7 +153,7 @@ impl DataPlaneHandler {
         // Optional fields that live inside an already-loaded DB secret map are picked up
         // automatically so they are used for signing *and* scrubbed from responses.
         for opt in optional_fields {
-            if out.contains_key(opt) {
+            if out.contains_key(opt) || skip_fields.iter().any(|f| f == opt) {
                 continue;
             }
             if let Some(v) = db_cache.values().find_map(|m| m.get(opt)) {
@@ -456,8 +463,49 @@ impl TunnelHandler for DataPlaneHandler {
                 .collect();
 
             if !matching_injectors.is_empty() {
+                // Keyless AWS Web Identity: for aws_sigv4 injectors with a rendered role_arn, fetch
+                // cached STS credentials and override the static AK/SK fields.
+                type KeylessPlan = (
+                    String,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                );
+                let mut keyless_plan: Vec<KeylessPlan> = Vec::new();
+                for inj in &matching_injectors {
+                    let Some(info) = inj.aws_sigv4_info() else {
+                        continue;
+                    };
+                    let Some(role_arn) = info
+                        .web_identity_role_arn
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    keyless_plan.push((
+                        role_arn.to_string(),
+                        info.web_identity_region.map(str::to_string),
+                        info.access_key_field.to_string(),
+                        info.secret_key_field.to_string(),
+                        info.session_token_field.map(str::to_string),
+                    ));
+                }
+                let skip_fields: Vec<String> = keyless_plan
+                    .iter()
+                    .flat_map(|(_, _, ak, sk, tok)| {
+                        let mut fields = vec![ak.clone(), sk.clone()];
+                        if let Some(tok) = tok {
+                            fields.push(tok.clone());
+                        }
+                        fields
+                    })
+                    .collect();
+
                 // AWS SigV4 re-signing needs the plain (de-chunked) body and its SHA-256.
-                let needs_sigv4 = matching_injectors.iter().any(|inj| inj.is_aws_sigv4());
+                let needs_sigv4 =
+                    !keyless_plan.is_empty() || matching_injectors.iter().any(|inj| inj.is_aws_sigv4());
                 let mut body_hash: Option<String> = None;
                 if needs_sigv4 {
                     match cx_plugin::sigv4::normalize_aws_streaming_body(
@@ -488,11 +536,12 @@ impl TunnelHandler for DataPlaneHandler {
                     body_hash = Some(cx_plugin::sigv4::sha256_hex(&req_body));
                 }
 
-                let secret_map = match self
+                let mut secret_map = match self
                     .resolve_secret_map(
                         owner.secret_bindings,
                         owner.optional_secret_fields,
                         &session.claims.uid,
+                        &skip_fields,
                     )
                     .await
                 {
@@ -514,6 +563,58 @@ impl TunnelHandler for DataPlaneHandler {
                         return;
                     }
                 };
+
+                for (role_arn, region, ak_field, sk_field, tok_field) in &keyless_plan {
+                    match self
+                        .aws_sts
+                        .assume_role_with_web_identity(&StsWebIdentityRequest {
+                            role_arn,
+                            region: region.as_deref(),
+                            profile_name: &session.profile.name,
+                            platform_id: owner.id,
+                            user_email: &session.claims.email,
+                            user_id: &session.claims.uid,
+                            session_id: &session.claims.sid,
+                        })
+                        .await
+                    {
+                        Ok(creds) => {
+                            secret_map.insert(
+                                ak_field.clone(),
+                                SecretString::from(creds.access_key_id().to_string()),
+                            );
+                            secret_map.insert(
+                                sk_field.clone(),
+                                SecretString::from(creds.secret_access_key().to_string()),
+                            );
+                            if let Some(tok_field) = tok_field {
+                                secret_map.insert(
+                                    tok_field.clone(),
+                                    SecretString::from(creds.session_token().to_string()),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("AWS Web Identity credential exchange failed: {e}");
+                            self.record_l7_audit(
+                                &session,
+                                owner.id,
+                                &meta,
+                                mcp_audit.as_ref(),
+                                effective_route_tier,
+                                Some(502),
+                                "deny",
+                                Some(msg.clone()),
+                                started,
+                            )
+                            .await;
+                            let _ =
+                                write_l7_error(&mut send, 502, "AWS_WEB_IDENTITY_FAILED", &msg)
+                                    .await;
+                            return;
+                        }
+                    }
+                }
 
                 let empty_hashes = Vec::new();
                 let target_vk_hashes = session

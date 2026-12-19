@@ -9,7 +9,7 @@ use cx_plugin::{
     ProfileSpec, SecretBinding, SecretScope,
 };
 use cx_protocol::{DefaultRouteAction, ScopedTokenSummary, VirtualKeySummary};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::types::Json;
@@ -334,6 +334,43 @@ pub trait ServerStore: Send + Sync {
         actor: &str,
     ) -> Result<Option<StoredCustomProvider>, StoreError>;
     async fn delete_custom_provider(&self, id: &str) -> Result<bool, StoreError>;
+
+    // --- Server-scoped persistent settings (e.g. AWS OIDC RSA signing key) ---
+    /// Returns a setting value decrypted with the store's master key when it was stored encrypted.
+    async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError>;
+    /// Atomically initializes `key` with `initial` when absent and returns the stored value.
+    async fn get_or_init_setting(&self, key: &str, initial: &str) -> Result<String, StoreError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+enum StoredSetting {
+    Plain { value: String },
+    Encrypted { blob: EncryptedSecretBlob },
+}
+
+fn encode_setting(cipher: Option<&EnvelopeCipher>, plaintext: &str) -> Result<String, StoreError> {
+    let record = match cipher {
+        Some(cipher) => StoredSetting::Encrypted {
+            blob: cipher.encrypt_secret(&SecretString::from(plaintext.to_string()))?,
+        },
+        None => StoredSetting::Plain {
+            value: plaintext.to_string(),
+        },
+    };
+    Ok(serde_json::to_string(&record)?)
+}
+
+fn decode_setting(cipher: Option<&EnvelopeCipher>, raw: &str) -> Result<String, StoreError> {
+    let record: StoredSetting = serde_json::from_str(raw)?;
+    match record {
+        StoredSetting::Plain { value } => Ok(value),
+        StoredSetting::Encrypted { blob } => {
+            let cipher = cipher.ok_or(StoreError::MasterKeyNotConfigured)?;
+            let secret = cipher.decrypt_secret(&blob)?;
+            Ok(secret.expose_secret().to_string())
+        }
+    }
 }
 
 fn fallback_to_str(action: DefaultRouteAction) -> &'static str {
@@ -1627,6 +1664,38 @@ impl ServerStore for PostgresStore {
             .await?;
         Ok(res.rows_affected() == 1)
     }
+    async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT value FROM server_settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(row) => {
+                let raw: String = row.get("value");
+                Ok(Some(decode_setting(self.cipher.as_ref(), &raw)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn get_or_init_setting(&self, key: &str, initial: &str) -> Result<String, StoreError> {
+        let encoded = encode_setting(self.cipher.as_ref(), initial)?;
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO server_settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(&encoded)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query("SELECT value FROM server_settings WHERE key = $1")
+            .bind(key)
+            .fetch_one(&self.pool)
+            .await?;
+        let raw: String = row.get("value");
+        decode_setting(self.cipher.as_ref(), &raw)
+    }
 }
 
 // ============================ IN-MEMORY STORE (FOR UNIT/OFFLINE TESTS ONLY) ============================
@@ -1669,6 +1738,7 @@ struct MemInner {
     audits: Vec<AuditEvent>,
     profiles: BTreeMap<String, StoredProfile>,
     custom_providers: BTreeMap<String, StoredCustomProvider>,
+    settings: HashMap<String, String>,
     next_seq: u64,
 }
 
@@ -2335,6 +2405,26 @@ impl ServerStore for MemoryStore {
             .remove(id)
             .is_some())
     }
+
+    async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let raw = self.inner.lock().unwrap().settings.get(key).cloned();
+        match raw {
+            Some(raw) => Ok(Some(decode_setting(self.cipher.as_ref(), &raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_or_init_setting(&self, key: &str, initial: &str) -> Result<String, StoreError> {
+        let encoded = encode_setting(self.cipher.as_ref(), initial)?;
+        let raw = {
+            let mut st = self.inner.lock().unwrap();
+            st.settings
+                .entry(key.to_string())
+                .or_insert_with(|| encoded.clone())
+                .clone()
+        };
+        decode_setting(self.cipher.as_ref(), &raw)
+    }
 }
 
 #[cfg(test)]
@@ -2346,6 +2436,43 @@ mod tests {
     use cx_plugin::SecretScope;
 
     use super::{MemoryStore, ServerStore};
+
+    #[tokio::test]
+    async fn memory_store_server_settings_encrypt_and_initialize_once() {
+        let cipher = EnvelopeCipher::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([11u8; 32]),
+        )
+        .unwrap();
+        let store = MemoryStore::new(Some(cipher));
+        assert!(store.get_setting("k").await.unwrap().is_none());
+        let first = store.get_or_init_setting("k", "plain-one").await.unwrap();
+        assert_eq!(first, "plain-one");
+        let second = store.get_or_init_setting("k", "ignored").await.unwrap();
+        assert_eq!(second, "plain-one");
+        assert_eq!(store.get_setting("k").await.unwrap().as_deref(), Some("plain-one"));
+
+        let raw = store
+            .inner
+            .lock()
+            .unwrap()
+            .settings
+            .get("k")
+            .cloned()
+            .unwrap();
+        assert!(!raw.contains("plain-one"), "stored setting must be encrypted");
+        assert!(raw.contains("encrypted"));
+
+        // Plaintext store fallback still round-trips when no master key is configured.
+        let plain = MemoryStore::new(None);
+        plain
+            .get_or_init_setting("p", "plain-value")
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.get_setting("p").await.unwrap().as_deref(),
+            Some("plain-value")
+        );
+    }
 
     #[tokio::test]
     async fn memory_store_secret_delete_respects_scope_and_owner() {

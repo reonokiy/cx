@@ -60,6 +60,10 @@ pub struct ProviderManifest {
     /// Optional Tier 2b L7 audited HTTP passthrough hosts (zero secret injection).
     #[serde(default)]
     pub http_passthrough_hosts: Vec<String>,
+    /// Built-in/file-only opt-in allowlist of multi-tenant wildcard suffixes for inject hosts.
+    /// Custom provider manifests from the console are rejected if they set this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_wildcard_suffixes: Vec<String>,
     /// Default Tier 3 fallback action when a host matches neither inject nor passthrough.
     #[serde(default)]
     pub fallback: DefaultRouteAction,
@@ -247,6 +251,11 @@ pub struct InjectRuleConfig {
     /// `aws_sigv4`: optional signing service override (otherwise taken from the client's credential scope).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// `aws_sigv4`: optional AWS IAM Role ARN template rendered from platform params.
+    /// When non-empty the server signs requests with short-lived STS credentials obtained
+    /// via OIDC `AssumeRoleWithWebIdentity` instead of static AK/SK secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_arn: Option<String>,
 }
 
 impl InjectRuleConfig {

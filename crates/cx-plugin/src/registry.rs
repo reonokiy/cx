@@ -26,7 +26,8 @@ use crate::manifest::{
 use crate::mcp::{is_valid_mcp_alias, parse_mcp_endpoint_url};
 use crate::policy::{CompiledPolicy, PolicyCompileError};
 use crate::validator::{
-    HostPatternValidator, ValidationError, pattern_is_subset_of, patterns_overlap,
+    HostPatternValidator, ValidationError, normalize_trusted_wildcard_suffixes,
+    pattern_is_subset_of, patterns_overlap,
 };
 
 /// Built-in fallback HTTP provider that may be attached multiple times per profile with distinct IDs.
@@ -260,6 +261,8 @@ pub struct ResolvedPlatform {
     /// Secret fields used when present (e.g. STS `session_token`) but never required.
     pub optional_secret_fields: Vec<String>,
     pub virtual_key: VirtualKeySpec,
+    /// When non-empty, AWS SigV4 injectors on this platform use keyless STS Web Identity.
+    pub web_identity_role_arn: Option<String>,
     pub available_inject_hosts: Vec<String>,
     pub inject_hosts: Vec<String>,
     pub server_tunnel_hosts: Vec<String>,
@@ -523,6 +526,9 @@ pub struct ProviderCatalogEntry {
     pub default_passthrough_hosts: Vec<String>,
     #[serde(default)]
     pub default_mcp_endpoints: Vec<String>,
+    /// Provider param that enables keyless AWS Web Identity when set/non-empty (e.g. `role_arn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_identity_param: Option<String>,
     pub presets: BTreeMap<String, Vec<PolicyRuleConfig>>,
 }
 
@@ -651,6 +657,16 @@ impl ProviderRegistry {
             .map(|m| render_params(&m.url, &defaults).replace("{{platform_id}}", &manifest.id))
             .collect();
 
+        let web_identity_param = manifest.inject.iter().find_map(|inj| {
+            if inj.mode != InjectMode::AwsSigv4 {
+                return None;
+            }
+            let template = inj.role_arn.as_deref()?.trim();
+            let inner = template.strip_prefix("{{")?.strip_suffix("}}")?.trim();
+            let name = inner.strip_prefix("params.").unwrap_or(inner);
+            (manifest.params.contains_key(name)).then(|| name.to_string())
+        });
+
         ProviderCatalogEntry {
             id: manifest.id.clone(),
             name: manifest.display_name().to_string(),
@@ -664,6 +680,7 @@ impl ProviderRegistry {
             default_inject_hosts,
             default_passthrough_hosts,
             default_mcp_endpoints,
+            web_identity_param,
             presets: manifest.presets.clone(),
         }
     }
@@ -695,6 +712,14 @@ impl ProviderRegistry {
             ));
         }
         manifest.icon = sanitize_icon("custom", manifest.icon.as_deref(), false)?;
+        manifest.trusted_wildcard_suffixes =
+            normalize_trusted_wildcard_suffixes(&manifest.trusted_wildcard_suffixes)?;
+        if !manifest.trusted_wildcard_suffixes.is_empty() {
+            return Err(PluginError::InvalidManifest(
+                "trusted_wildcard_suffixes is only allowed in built-in/file provider manifests"
+                    .into(),
+            ));
+        }
 
         let mut env_key_params = BTreeMap::new();
         let mut host_rule_params = BTreeMap::new();
@@ -781,6 +806,7 @@ impl ProviderRegistry {
                     inj.secret
                 )));
             }
+            validate_inject_role_arn(inj, &host_rule_params, &inj_id)?;
 
             if let Some(scheme) = &inj.inject_scheme
                 && has_newline_or_nul(&render_params(scheme, &host_rule_params))
@@ -939,6 +965,7 @@ impl ProviderRegistry {
         let manifest = parse_manifest(&path.display().to_string(), &raw)?;
         validate_identifier(&manifest.id)?;
         manifest.virtual_key.validate()?;
+        let trusted_wildcard_suffixes = manifest.trusted_wildcard_suffixes.clone();
 
         let mut params = BTreeMap::new();
         for (k, def) in &manifest.params {
@@ -952,9 +979,18 @@ impl ProviderRegistry {
             validator.validate_inject_host(&render_params(&g.host, &params))?;
         }
         validate_manifest_files(&manifest.files, &params)?;
-        for inj in &manifest.inject {
+        for (idx, inj) in manifest.inject.iter().enumerate() {
+            let inj_id = if inj.id.is_empty() {
+                format!("inject-{idx}")
+            } else {
+                inj.id.clone()
+            };
+            validate_inject_role_arn(inj, &params, &inj_id)?;
             for h in &inj.hosts {
-                validator.validate_inject_host(&render_params(h, &params))?;
+                validator.validate_inject_host_trusted(
+                    &render_params(h, &params),
+                    &trusted_wildcard_suffixes,
+                )?;
             }
         }
         for h in &manifest.passthrough.hosts {
@@ -1537,9 +1573,10 @@ impl ProviderRegistry {
                 }
             }
             for h in &inj.hosts {
-                let validated = self
-                    .validator
-                    .validate_inject_host(&render_params(h, &resolved_params))?;
+                let validated = self.validator.validate_inject_host_trusted(
+                    &render_params(h, &resolved_params),
+                    &manifest.trusted_wildcard_suffixes,
+                )?;
                 if seen_inject.insert(validated.clone()) {
                     provider_inject_hosts.push(validated);
                 }
@@ -1561,7 +1598,10 @@ impl ProviderRegistry {
             Some(custom) => {
                 let mut narrowed = Vec::with_capacity(custom.len());
                 for h in custom {
-                    let validated = self.validator.validate_inject_host(h)?;
+                    let validated = self.validator.validate_inject_host_trusted(
+                        h,
+                        &manifest.trusted_wildcard_suffixes,
+                    )?;
                     if !pattern_is_subset_of(&validated, &provider_inject_hosts) {
                         return Err(ValidationError::HostOutOfPluginScope(validated).into());
                     }
@@ -1608,6 +1648,11 @@ impl ProviderRegistry {
                 injectors.push(injector);
             }
         }
+        let web_identity_role_arn = injectors.iter().find_map(|inj| {
+            inj.aws_sigv4_info()
+                .and_then(|info| info.web_identity_role_arn)
+                .map(str::to_string)
+        });
 
         let mut preset_rules = Vec::new();
         if let Some(preset_name) = &spec.preset {
@@ -1662,6 +1707,7 @@ impl ProviderRegistry {
             secret_fields,
             optional_secret_fields,
             virtual_key,
+            web_identity_role_arn,
             available_inject_hosts,
             inject_hosts,
             server_tunnel_hosts,
@@ -1996,7 +2042,72 @@ fn parse_manifest(source: &str, raw: &str) -> Result<ProviderManifest, PluginErr
         toml::from_str(raw).map_err(|e| PluginError::Toml(source.into(), e.to_string()))?;
     manifest.virtual_key.validate()?;
     manifest.icon = sanitize_icon(source, manifest.icon.as_deref(), true)?;
+    manifest.trusted_wildcard_suffixes =
+        normalize_trusted_wildcard_suffixes(&manifest.trusted_wildcard_suffixes)?;
     Ok(manifest)
+}
+
+/// Validate that an optional `role_arn` injector template either renders empty (static AK/SK mode)
+/// or renders to a syntactically valid AWS IAM role ARN.
+fn validate_inject_role_arn(
+    inj: &InjectRuleConfig,
+    params: &BTreeMap<String, String>,
+    inj_id: &str,
+) -> Result<(), PluginError> {
+    let Some(raw) = &inj.role_arn else {
+        return Ok(());
+    };
+    if inj.mode != InjectMode::AwsSigv4 {
+        return Err(PluginError::InvalidManifest(format!(
+            "role_arn is only supported on aws_sigv4 injector '{inj_id}'"
+        )));
+    }
+    let rendered = render_params(raw, params);
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() || trimmed.contains("{{") || rendered.contains("example.internal.invalid") {
+        return Ok(());
+    }
+    if !is_valid_aws_role_arn(trimmed) {
+        return Err(PluginError::InvalidManifest(format!(
+            "invalid AWS role_arn '{trimmed}' on injector '{inj_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an AWS IAM role ARN (`arn:<partition>:iam::<account>:role/<name>`).
+pub fn is_valid_aws_role_arn(arn: &str) -> bool {
+    if arn.is_empty() || arn.len() > 2048 || arn.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let mut parts = arn.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    if !matches!(partition, "aws" | "aws-cn" | "aws-us-gov") {
+        return false;
+    }
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(role_path) = resource.strip_prefix("role/") else {
+        return false;
+    };
+    if role_path.is_empty() || role_path.ends_with('/') || role_path.contains("//") {
+        return false;
+    }
+    resource.bytes().all(|b| b.is_ascii_graphic() && b != b'*')
+        && role_path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| !name.is_empty())
 }
 
 fn resolve_mcp_endpoints_inner(
@@ -2188,29 +2299,61 @@ fn build_injector(
     }
 
     match cfg.mode {
-        InjectMode::AwsSigv4 => Ok(Arc::new(AwsSigV4Injector {
-            id,
-            hosts,
-            schemes,
-            access_key_field: cfg.effective_access_key_field(),
-            secret_key_field: cfg.effective_secret_field(),
-            session_token_field: cfg
-                .session_token_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            region_override: cfg
-                .region
+        InjectMode::AwsSigv4 => {
+            let role_arn = cfg
+                .role_arn
                 .as_deref()
                 .map(|r| render_params(r, params))
-                .filter(|r| !r.trim().is_empty()),
-            service_override: cfg
-                .service
-                .as_deref()
-                .map(|r| render_params(r, params))
-                .filter(|r| !r.trim().is_empty()),
-        })),
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(arn) = &role_arn
+                && !is_valid_aws_role_arn(arn)
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "invalid AWS role_arn '{arn}' on injector '{id}'"
+                )));
+            }
+            if role_arn.is_some()
+                && cfg
+                    .session_token_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "aws_sigv4 injector '{id}' with role_arn requires session_token_secret so STS credentials can be injected"
+                )));
+            }
+            Ok(Arc::new(AwsSigV4Injector {
+                id,
+                hosts,
+                schemes,
+                access_key_field: cfg.effective_access_key_field(),
+                secret_key_field: cfg.effective_secret_field(),
+                session_token_field: cfg
+                    .session_token_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                region_override: cfg
+                    .region
+                    .as_deref()
+                    .map(|r| render_params(r, params))
+                    .filter(|r| !r.trim().is_empty()),
+                service_override: cfg
+                    .service
+                    .as_deref()
+                    .map(|r| render_params(r, params))
+                    .filter(|r| !r.trim().is_empty()),
+                role_arn,
+                web_identity_region: params
+                    .get("region")
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty()),
+            }))
+        }
         InjectMode::Bearer => Ok(Arc::new(BearerHeaderInjector {
             id,
             hosts,
@@ -4237,20 +4380,23 @@ url = "https://evil.example.org/mcp"
             .find(|p| p.id == "aws")
             .expect("aws builtin");
         assert_eq!(entry.secret_fields, vec!["access_key_id", "secret_access_key"]);
+        assert_eq!(entry.web_identity_param.as_deref(), Some("role_arn"));
 
         let profile = aws_profile(&reg, "aws", "readonly", BTreeMap::new());
         let p = &profile.platforms["aws"];
         assert_eq!(p.secret_fields, vec!["access_key_id", "secret_access_key"]);
         assert_eq!(p.optional_secret_fields, vec!["session_token"]);
+        assert!(p.web_identity_role_arn.is_none());
         assert_eq!(p.injectors.len(), 1);
         assert!(p.injectors[0].is_aws_sigv4());
         assert!(p.matches_inject_host("sts.amazonaws.com"));
         assert!(p.matches_inject_host("ec2.us-east-1.amazonaws.com"));
-        assert!(!p.matches_inject_host("ec2.eu-west-1.amazonaws.com"));
-        assert!(!p.matches_inject_host("abc.execute-api.us-east-1.amazonaws.com"));
-        assert!(!p.matches_inject_host("bucket.s3.us-east-1.amazonaws.com"));
-        assert!(!p.matches_inject_host("abc.execute-api.us-east-1.amazonaws.com"));
-        assert!(!p.matches_inject_host("bucket.s3.us-east-1.amazonaws.com"));
+        assert!(p.matches_inject_host("ec2.eu-west-1.amazonaws.com"));
+        assert!(p.matches_inject_host("abc.execute-api.us-east-1.amazonaws.com"));
+        assert!(p.matches_inject_host("bucket.s3.us-east-1.amazonaws.com"));
+        assert!(p.matches_inject_host("bedrock-runtime.us-east-1.api.aws"));
+        assert!(p.matches_inject_host("sts.cn-north-1.amazonaws.com.cn"));
+        assert!(!p.matches_inject_host("evil.example.com"));
 
         let vks = profile.generate_ephemeral_virtual_keys();
         assert!(vks["aws"].starts_with("AKIACX"));
@@ -4310,6 +4456,82 @@ url = "https://evil.example.org/mcp"
                 .0,
             PolicyDecision::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn aws_keyless_role_arn_resolves_and_rejects_invalid_arn_and_custom_wildcards() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let arn = "arn:aws:iam::123456789012:role/cx-dev";
+        let profile = aws_profile(
+            &reg,
+            "aws",
+            "readonly",
+            BTreeMap::from([
+                ("role_arn".to_string(), arn.to_string()),
+                ("region".to_string(), "eu-west-1".to_string()),
+            ]),
+        );
+        let p = &profile.platforms["aws"];
+        assert_eq!(p.web_identity_role_arn.as_deref(), Some(arn));
+        let info = p.injectors[0].aws_sigv4_info().expect("aws sigv4 info");
+        assert_eq!(info.web_identity_role_arn, Some(arn));
+        assert_eq!(info.web_identity_region, Some("eu-west-1"));
+
+        let bad = reg.resolve_profile(&ProfileSpec {
+            name: "bad-role".into(),
+            description: String::new(),
+            allowed_groups: vec!["ops".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            platforms: vec![PlatformSpec {
+                id: "aws".into(),
+                provider_id: "aws".into(),
+                params: BTreeMap::from([("role_arn".into(), "not-an-arn".into())]),
+                secrets: BTreeMap::new(),
+                virtual_key_override: None,
+                preset: Some("readonly".into()),
+                rules: vec![],
+                routing: PlatformRoutingOverride::default(),
+                allow_insecure_http: false,
+            }],
+            mcp_servers: vec![],
+        });
+        assert!(matches!(bad, Err(PluginError::InvalidManifest(_))));
+
+        // Custom provider manifests cannot opt into multi-tenant wildcard suffixes.
+        let custom_wildcard = reg.validate_custom_manifest(
+            r#"id = "custom-aws"
+name = "Custom AWS"
+version = "1.0.0"
+description = "custom"
+trusted_wildcard_suffixes = ["amazonaws.com"]
+
+[virtual_key]
+format = "random"
+prefix = "cx_"
+length = 16
+
+[params]
+region = { default = "us-east-1" }
+
+[env]
+CUSTOM = "{{virtual_key}}"
+
+[[inject]]
+id = "c"
+mode = "aws_sigv4"
+hosts = ["*.amazonaws.com"]
+role_arn = "arn:aws:iam::123456789012:role/cx-dev"
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["*.amazonaws.com"]
+paths = ["/**"]
+"#,
+        );
+        assert!(matches!(custom_wildcard, Err(PluginError::InvalidManifest(_))));
     }
 
     #[tokio::test]

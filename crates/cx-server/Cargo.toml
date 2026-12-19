@@ -31,6 +31,7 @@ jsonwebtoken.workspace = true
 quinn.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rsa.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pemfile.workspace = true

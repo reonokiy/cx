@@ -71,6 +71,7 @@ rand = "0.8"
 secrecy = "0.10"
 zeroize = "1"
 jsonwebtoken = "9"
+rsa = "0.9"
 
 # Policy, plugins & storage
 globset = "0.4"

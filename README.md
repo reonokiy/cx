@@ -220,17 +220,21 @@ cx_deactivate
   - `cx daemon restart [-p <name>] [--json]`
 - 对于不遵守 `HTTPS_PROXY` 环境变量的极少数程序，仍可随时使用 `cx exec -- <command>` 走内核级 Rootless NetNS 透明劫持。
 
-### 9. AWS 与 S3 兼容存储代理（AWS SigV4 透明重签名）
+### 9. AWS 与 S3 兼容存储代理（AWS SigV4 透明重签名 / OIDC 无密钥）
 
-内置 `aws` 与 `s3` Provider 支持 `awscli` / SDK 等工具：客户端只持有占位的虚拟 `AWS_ACCESS_KEY_ID`，`cx-server` 校验虚拟密钥后在服务端**透明重新计算 SigV4 签名**（支持 header 鉴权、presigned 查询串与 `aws-chunked` 流式上传），注入真实 AK/SK（及可选 `session_token`）后转发上游，响应中若出现真实凭据同样会被擦除。
+内置 `aws` 与 `s3` Provider 支持 `awscli` / SDK 等工具：客户端只持有占位的虚拟 `AWS_ACCESS_KEY_ID`，`cx-server` 校验虚拟密钥后在服务端**透明重新计算 SigV4 签名**（支持 header 鉴权、presigned 查询串与 `aws-chunked` 流式上传），注入真实凭据后转发上游，响应中若出现真实凭据同样会被擦除。
+
+`aws` Provider 默认以内置可信通配域覆盖 **全部 AWS 服务端点与 S3 虚拟主机风格域名**（`*.amazonaws.com`、`*.amazonaws.com.cn`、`*.api.aws`），不再依赖硬编码服务列表，例如 `bucket.s3.us-east-1.amazonaws.com`、`newservice.us-east-1.amazonaws.com` 均可直接通过策略控制；客户端 SDK 对 AWS 端点使用 `addressing_style = auto`（自动虚拟主机/路径风格），而自定义 `s3` Provider（R2/MinIO/Ceph 等）仍使用精确 `host` 与 `path` 风格。
 
 ```bash
-# 挂载 AWS（region 决定默认签名区域与 `*.amazonaws.com` 端点）
+# 挂载 AWS（通配域覆盖所有服务；region 决定默认签名区域）
 cx platform add aws -p dev --param region=us-east-1 --preset readonly
 
 # 挂载 S3 兼容存储（Cloudflare R2 / MinIO / Ceph / OSS 等，host 为不含协议的端点域名）
 cx platform add s3 -p dev --id r2 --param host=<account>.r2.cloudflarestorage.com --param region=auto --preset readonly
 ```
+
+#### 方式 A：静态/临时 AK/SK（多字段加密凭据）
 
 AWS 凭据为**多字段**加密凭据，依次写入同名凭据时会自动合并字段（不会覆盖已有的同级字段；列表接口只返回字段名，绝不返回明文）：
 
@@ -240,14 +244,51 @@ cx secret set dev/aws --scope shared --field access_key_id=AKIA... --field secre
 cx secret set dev/aws --scope shared --field session_token=...
 ```
 
-可用 L7 规则进一步收窄 S3 存储桶路径，或按 AWS Action（`?Action=` 查询串、`X-Amz-Target` 头或表单 `Action=`）限制 API 调用：
+#### 方式 B：无密钥认证（内置 OIDC Issuer + STS `AssumeRoleWithWebIdentity`）
+
+`cx-server` 自身提供一个只读 OIDC Issuer（`{external_url}/.well-known/openid-configuration` 与 `{external_url}/.well-known/jwks.json`，RS256 签名密钥加密持久化于数据库）。平台参数填写 `role_arn` 后**无需录入任何 AWS AK/SK**：
+
+1. 确保 `server.toml` 的 `[http].external_url` 是 AWS 可访问的公网 HTTPS 地址（例如 `https://cx.example.com`），并建议配置 `CX_MASTER_KEY` 加密保存签名密钥。
+2. 在 AWS IAM 中把 `https://cx.example.com` 添加为 **OpenID Connect Identity Provider**，Audience 填 `sts.amazonaws.com`。
+3. 创建 IAM Role，信任策略按 Profile / 用户收窄（JWT 的 `sub` 形如 `profile:<profile>:user:<email>`，`aud` 固定为 `sts.amazonaws.com`）：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::<account-id>:oidc-provider/cx.example.com" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": { "cx.example.com:aud": "sts.amazonaws.com" },
+      "StringLike": { "cx.example.com:sub": "profile:dev:user:*" }
+    }
+  }]
+}
+```
+
+4. 挂载平台时只需填写 `role_arn`（`s3` Provider 连接 AWS S3 时同样适用）：
 
 ```bash
-# 仅允许对指定 Bucket 读写
+cx platform add aws -p dev --param region=us-east-1 \
+  --param role_arn=arn:aws:iam::123456789012:role/cx-dev --preset readonly
+```
+
+请求到达时，`cx-server` 实时签发 5 分钟有效的 Web Identity JWT 并调用 STS 换取短期 `ASIA...` 凭据（内存缓存至过期前 5 分钟自动续期），再用它重签上游请求；CloudTrail 中的 `RoleSessionName` 为当前 `cx` 用户邮箱，真实密钥完全不出现在客户端或数据库凭据表中。未填写 `role_arn` 时仍使用方式 A 的静态凭据；失败时返回 `502 AWS_WEB_IDENTITY_FAILED` 并写入审计。
+
+#### 策略与高级用法
+
+可用 L7 规则进一步收窄 S3 路径，或按 AWS Action（`?Action=` 查询串、`X-Amz-Target` 头或表单 `Action=`）限制 API 调用：
+
+```bash
+# 路径风格：仅允许对指定 Bucket 读写（host 为 s3.us-east-1.amazonaws.com）
 cx rule add -p dev --platform aws --effect allow --methods GET,PUT --hosts s3.us-east-1.amazonaws.com --paths "/my-bucket/**"
 
+# 虚拟主机风格：按 Bucket 精确域名限定（通配规则仅支持最左一级 *）
+cx rule add -p dev --platform aws --effect allow --methods PUT --hosts my-bucket.s3.us-east-1.amazonaws.com --paths "/**"
+
 # 仅允许指定 AWS Action（支持 glob，如 Describe*）；Web 控制台规则表的「MCP」列会以 `aws:` 展示
-cx rule add -p dev --platform aws --effect allow --methods '*' --hosts sts.us-east-1.amazonaws.com --aws-actions GetCallerIdentity
+cx rule add -p dev --platform aws --effect allow --methods '*' --hosts sts.amazonaws.com --aws-actions GetCallerIdentity
 ```
 
 > 带 `aws_actions` 的规则仅在请求携带可识别的 AWS Action 时才会命中；当同一 `(host, path)` 存在 Action 规则时，仅放行 `GET`/`HEAD` 的无 Action 规则不会放行 `?Action=...` 请求。

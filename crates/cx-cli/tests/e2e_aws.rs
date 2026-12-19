@@ -50,6 +50,13 @@ const REGION: &str = "us-east-1";
 const STS_HOST: &str = "sts.us-east-1.amazonaws.com";
 const EC2_HOST: &str = "ec2.us-east-1.amazonaws.com";
 const S3_HOST: &str = "s3.us-east-1.amazonaws.com";
+const GLOBAL_STS_HOST: &str = "sts.amazonaws.com";
+const VIRTUAL_BUCKET_HOST: &str = "my-bucket.s3.us-east-1.amazonaws.com";
+const NEW_SERVICE_HOST: &str = "newservice.us-east-1.amazonaws.com";
+const ROLE_ARN: &str = "arn:aws:iam::123456789012:role/cx-e2e";
+const TEMP_AKID: &str = "ASIACXTEMPE2EKEY0001";
+const TEMP_SK: &str = "TEMP_SECRET_KEY_FOR_STS_WEB_IDENTITY_E2E";
+const TEMP_SESSION_TOKEN: &str = "TEMP_SESSION_TOKEN_FROM_STS_MOCK";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -263,12 +270,37 @@ impl Seen {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ExpectedCreds {
+    akid: String,
+    secret: String,
+    session_token: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct StsSeen {
+    form: BTreeMap<String, String>,
+}
+
+fn parse_form_body(body: &str) -> BTreeMap<String, String> {
+    body.split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            Some((
+                uri_decode(&k.replace('+', " ")),
+                uri_decode(&v.replace('+', " ")),
+            ))
+        })
+        .collect()
+}
+
 fn verify_sigv4(
     method: &str,
     path_and_query: &str,
     headers: &[(String, String)],
     body: &[u8],
-    expect_session_token: Option<&str>,
+    expected: &ExpectedCreds,
 ) -> Result<(), String> {
     let hdr = |n: &str| {
         headers
@@ -310,8 +342,11 @@ fn verify_sigv4(
     if scope.len() != 5 || scope[4] != "aws4_request" {
         return Err(format!("bad credential scope '{cred}'"));
     }
-    if scope[0] != REAL_AKID {
-        return Err(format!("access key id is '{}', expected real key", scope[0]));
+    if scope[0] != expected.akid {
+        return Err(format!(
+            "access key id is '{}', expected '{}'",
+            scope[0], expected.akid
+        ));
     }
     let (scope_date, region, service) = (scope[1], scope[2], scope[3]);
     let amz_date = hdr("x-amz-date").ok_or("missing x-amz-date")?;
@@ -323,7 +358,7 @@ fn verify_sigv4(
         return Err("host header not signed".into());
     }
 
-    match (expect_session_token, hdr("x-amz-security-token")) {
+    match (expected.session_token.as_deref(), hdr("x-amz-security-token")) {
         (Some(t), Some(got)) if got == t => {
             if !signed.contains(&"x-amz-security-token".to_string()) {
                 return Err("x-amz-security-token present but not signed".into());
@@ -349,8 +384,8 @@ fn verify_sigv4(
     };
 
     let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
-    let expected = compute_signature(
-        REAL_SK,
+    let expected_sig = compute_signature(
+        &expected.secret,
         method,
         path,
         query,
@@ -362,16 +397,41 @@ fn verify_sigv4(
         region,
         service,
     );
-    if expected != sig {
-        return Err(format!("SignatureDoesNotMatch: expected {expected}, got {sig}"));
+    if expected_sig != sig {
+        return Err(format!("SignatureDoesNotMatch: expected {expected_sig}, got {sig}"));
     }
     Ok(())
 }
 
+fn mock_sts_xml(creds: &ExpectedCreds) -> String {
+    format!(
+        r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <Credentials>
+      <AccessKeyId>{}</AccessKeyId>
+      <SecretAccessKey>{}</SecretAccessKey>
+      <SessionToken>{}</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+  <ResponseMetadata><RequestId>req-e2e</RequestId></ResponseMetadata>
+</AssumeRoleWithWebIdentityResponse>"#,
+        creds.akid,
+        creds.secret,
+        creds.session_token.as_deref().unwrap_or_default()
+    )
+}
+
 async fn start_mock_aws_upstream(
     sans: &[&str],
-    expect_session_token: Option<&'static str>,
-) -> (SocketAddr, String, Arc<Mutex<Vec<Seen>>>) {
+    expected: ExpectedCreds,
+    sts_credentials: Option<ExpectedCreds>,
+) -> (
+    SocketAddr,
+    String,
+    Arc<Mutex<Vec<Seen>>>,
+    Arc<Mutex<Vec<StsSeen>>>,
+) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params =
         CertificateParams::new(sans.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).unwrap();
@@ -395,11 +455,16 @@ async fn start_mock_aws_upstream(
     let addr = listener.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_out = Arc::clone(&seen);
+    let sts_seen: Arc<Mutex<Vec<StsSeen>>> = Arc::new(Mutex::new(Vec::new()));
+    let sts_seen_out = Arc::clone(&sts_seen);
 
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             let seen = Arc::clone(&seen);
+            let sts_seen = Arc::clone(&sts_seen);
+            let expected = expected.clone();
+            let sts_credentials = sts_credentials.clone();
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
@@ -407,6 +472,9 @@ async fn start_mock_aws_upstream(
                 let io = TokioIo::new(tls);
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let seen = Arc::clone(&seen);
+                    let sts_seen = Arc::clone(&sts_seen);
+                    let expected = expected.clone();
+                    let sts_credentials = sts_credentials.clone();
                     async move {
                         let method = req.method().to_string();
                         let pq = req
@@ -422,13 +490,26 @@ async fn start_mock_aws_upstream(
                             })
                             .collect();
                         let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
-                        let verdict =
-                            verify_sigv4(&method, &pq, &headers, &body, expect_session_token);
                         let host = headers
                             .iter()
                             .find(|(n, _)| n == "host")
                             .map(|(_, v)| v.clone())
                             .unwrap_or_default();
+
+                        if host == GLOBAL_STS_HOST && let Some(sts_creds) = sts_credentials {
+                            let form = parse_form_body(&String::from_utf8_lossy(&body));
+                            sts_seen.lock().unwrap().push(StsSeen { form });
+                            let xml = mock_sts_xml(&sts_creds);
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/xml")
+                                    .body(Full::new(Bytes::from(xml)))
+                                    .unwrap(),
+                            );
+                        }
+
+                        let verdict = verify_sigv4(&method, &pq, &headers, &body, &expected);
                         seen.lock().unwrap().push(Seen {
                             method,
                             host,
@@ -457,7 +538,7 @@ async fn start_mock_aws_upstream(
         }
     });
 
-    (addr, cert_pem, seen_out)
+    (addr, cert_pem, seen_out, sts_seen_out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -467,11 +548,13 @@ async fn start_mock_aws_upstream(
 struct AwsEnv {
     tmp_dir: PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
+    sts_seen: Arc<Mutex<Vec<StsSeen>>>,
     mgr: Arc<cx_cli::daemon::DaemonSessionManager>,
     state: cx_cli::daemon::DaemonStateFile,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     client: reqwest::Client,
     initial_vk: String,
+    http_base: String,
     _server: cx_server::RunningServer,
 }
 
@@ -482,6 +565,17 @@ impl AwsEnv {
     fn last_seen(&self) -> Seen {
         self.seen.lock().unwrap().last().cloned().expect("upstream saw no request")
     }
+    fn sts_len(&self) -> usize {
+        self.sts_seen.lock().unwrap().len()
+    }
+    fn first_sts(&self) -> StsSeen {
+        self.sts_seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("mock STS saw no request")
+    }
 }
 
 impl Drop for AwsEnv {
@@ -491,14 +585,83 @@ impl Drop for AwsEnv {
     }
 }
 
+enum EnvAuth {
+    Static { session_token: Option<&'static str> },
+    Keyless { role_arn: &'static str },
+}
+
 async fn start_env(
     name: &str,
     session_ttl_secs: u64,
     session_token: Option<&'static str>,
     preset: &str,
 ) -> AwsEnv {
-    let (up_addr, up_ca_pem, seen) =
-        start_mock_aws_upstream(&[STS_HOST, EC2_HOST, S3_HOST], session_token).await;
+    start_env_with_auth(
+        name,
+        session_ttl_secs,
+        preset,
+        EnvAuth::Static { session_token },
+    )
+    .await
+}
+
+async fn start_keyless_env(
+    name: &str,
+    session_ttl_secs: u64,
+    preset: &str,
+    role_arn: &'static str,
+) -> AwsEnv {
+    start_env_with_auth(
+        name,
+        session_ttl_secs,
+        preset,
+        EnvAuth::Keyless { role_arn },
+    )
+    .await
+}
+
+async fn start_env_with_auth(
+    name: &str,
+    session_ttl_secs: u64,
+    preset: &str,
+    auth: EnvAuth,
+) -> AwsEnv {
+    let keyless = matches!(auth, EnvAuth::Keyless { .. });
+    let static_session_token = match &auth {
+        EnvAuth::Static { session_token } => *session_token,
+        EnvAuth::Keyless { .. } => None,
+    };
+    let expected = if keyless {
+        ExpectedCreds {
+            akid: TEMP_AKID.into(),
+            secret: TEMP_SK.into(),
+            session_token: Some(TEMP_SESSION_TOKEN.into()),
+        }
+    } else {
+        ExpectedCreds {
+            akid: REAL_AKID.into(),
+            secret: REAL_SK.into(),
+            session_token: static_session_token.map(str::to_string),
+        }
+    };
+    let sts_credentials = keyless.then(|| ExpectedCreds {
+        akid: TEMP_AKID.into(),
+        secret: TEMP_SK.into(),
+        session_token: Some(TEMP_SESSION_TOKEN.into()),
+    });
+    let (up_addr, up_ca_pem, seen, sts_seen) = start_mock_aws_upstream(
+        &[
+            STS_HOST,
+            EC2_HOST,
+            S3_HOST,
+            GLOBAL_STS_HOST,
+            "*.s3.us-east-1.amazonaws.com",
+            "*.us-east-1.amazonaws.com",
+        ],
+        expected,
+        sts_credentials,
+    )
+    .await;
 
     let tmp_dir = std::env::temp_dir().join(format!("cx-aws-e2e-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -512,25 +675,40 @@ async fn start_env(
     fs::write(&quic_key_path, &quic_key_pem).unwrap();
 
     let mut upstream_overrides = BTreeMap::new();
-    for h in [STS_HOST, EC2_HOST, S3_HOST] {
+    for h in [
+        STS_HOST,
+        EC2_HOST,
+        S3_HOST,
+        GLOBAL_STS_HOST,
+        VIRTUAL_BUCKET_HOST,
+        NEW_SERVICE_HOST,
+    ] {
         upstream_overrides.insert(h.to_string(), up_addr.to_string());
     }
 
-    let mut secrets = BTreeMap::from([
-        (
-            "access_key_id".to_string(),
-            SecretBinding::Inline { value: REAL_AKID.into() },
-        ),
-        (
-            "secret_access_key".to_string(),
-            SecretBinding::Inline { value: REAL_SK.into() },
-        ),
-    ]);
-    if let Some(tok) = session_token {
+    let mut secrets = if keyless {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([
+            (
+                "access_key_id".to_string(),
+                SecretBinding::Inline { value: REAL_AKID.into() },
+            ),
+            (
+                "secret_access_key".to_string(),
+                SecretBinding::Inline { value: REAL_SK.into() },
+            ),
+        ])
+    };
+    if let Some(tok) = static_session_token {
         secrets.insert(
             "session_token".into(),
             SecretBinding::Inline { value: tok.into() },
         );
+    }
+    let mut params = BTreeMap::from([("region".into(), REGION.into())]);
+    if let EnvAuth::Keyless { role_arn } = &auth {
+        params.insert("role_arn".into(), (*role_arn).into());
     }
 
     let profile = ProfileSpec {
@@ -543,17 +721,27 @@ async fn start_env(
         platforms: vec![PlatformSpec {
             id: "aws".into(),
             provider_id: "aws".into(),
-            params: BTreeMap::from([("region".into(), REGION.into())]),
+            params,
             secrets,
             virtual_key_override: None,
             preset: Some(preset.into()),
             rules: vec![
-                // Custom allow rule narrowing writes to a single bucket.
+                // Custom allow rule narrowing writes to a single bucket (path-style).
                 PolicyRuleConfig {
                     effect: PolicyEffect::Allow,
                     methods: vec!["PUT".into()],
                     hosts: vec![S3_HOST.into()],
                     paths: vec!["/my-bucket/**".into()],
+                    mcp_methods: vec![],
+                    mcp_tools: vec![],
+                    aws_actions: vec![],
+                },
+                // Virtual-hosted S3 writes for a single bucket host.
+                PolicyRuleConfig {
+                    effect: PolicyEffect::Allow,
+                    methods: vec!["PUT".into()],
+                    hosts: vec![VIRTUAL_BUCKET_HOST.into()],
+                    paths: vec!["/**".into()],
                     mcp_methods: vec![],
                     mcp_tools: vec![],
                     aws_actions: vec![],
@@ -620,7 +808,7 @@ async fn start_env(
 
     let daemon_dir = tmp_dir.join("daemon");
     let creds = ClientCredentials {
-        server_url: http_base,
+        server_url: http_base.clone(),
         access_token: "cx_alice_aws_token".into(),
         quic_ca_path: Some(quic_cert_path),
         default_profile: Some("aws-dev".into()),
@@ -664,11 +852,13 @@ async fn start_env(
     AwsEnv {
         tmp_dir,
         seen,
+        sts_seen,
         mgr,
         state,
         shutdown_tx,
         client,
         initial_vk,
+        http_base,
         _server: running,
     }
 }
@@ -1009,4 +1199,226 @@ async fn aws_daemon_session_rotation_translates_virtual_key_in_authorization_hea
         assert!(seen.header("authorization").unwrap().contains(REAL_AKID));
     }
     assert_eq!(env.seen_len(), 3);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aws_wildcard_service_hosts_and_s3_virtual_hosted_style_are_supported() {
+    let env = start_env("wildcard", 600, None, "readonly").await;
+
+    // Any AWS service endpoint (including services not enumerated in the old hardcoded list)
+    // matches the wildcard provider hosts and is re-signed.
+    let q = "x=1";
+    let signed = client_sign(
+        &env.initial_vk,
+        "GET",
+        NEW_SERVICE_HOST,
+        "/v1/thing",
+        q,
+        "newservice",
+        vec![],
+        &sha256_hex(b""),
+    );
+    let (status, text) =
+        send(&env.client, "GET", NEW_SERVICE_HOST, "/v1/thing?x=1", signed, vec![]).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {text}");
+    assert_eq!(text, "sigv4_ok");
+    let seen = env.last_seen();
+    assert_eq!(seen.host, NEW_SERVICE_HOST);
+    assert!(seen.verdict.is_ok(), "{:?}", seen.verdict);
+    assert!(seen.header("authorization").unwrap().contains(REAL_AKID));
+
+    // S3 virtual-hosted style: bucket is in the Host header, key in the path.
+    let signed = client_sign(
+        &env.initial_vk,
+        "GET",
+        VIRTUAL_BUCKET_HOST,
+        "/obj.txt",
+        "list-type=2",
+        "s3",
+        vec![],
+        &sha256_hex(b""),
+    );
+    let (status, text) = send(
+        &env.client,
+        "GET",
+        VIRTUAL_BUCKET_HOST,
+        "/obj.txt?list-type=2",
+        signed,
+        vec![],
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {text}");
+    let seen = env.last_seen();
+    assert_eq!(seen.host, VIRTUAL_BUCKET_HOST);
+    assert_eq!(seen.path_and_query, "/obj.txt?list-type=2");
+    assert!(seen.verdict.is_ok(), "{:?}", seen.verdict);
+
+    // Virtual-hosted PUT allowed by the explicit bucket-host rule is re-signed with S3 rules.
+    let body = b"virtual-hosted payload".to_vec();
+    let signed = client_sign(
+        &env.initial_vk,
+        "PUT",
+        VIRTUAL_BUCKET_HOST,
+        "/dir/a%20b.txt",
+        "",
+        "s3",
+        vec![(
+            "content-type".into(),
+            "application/octet-stream".into(),
+        )],
+        &sha256_hex(&body),
+    );
+    let (status, text) = send(
+        &env.client,
+        "PUT",
+        VIRTUAL_BUCKET_HOST,
+        "/dir/a%20b.txt",
+        signed,
+        body,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {text}");
+    let seen = env.last_seen();
+    assert_eq!(seen.host, VIRTUAL_BUCKET_HOST);
+    assert_eq!(seen.method, "PUT");
+    assert_eq!(seen.body, b"virtual-hosted payload");
+    assert!(seen.verdict.is_ok(), "{:?}", seen.verdict);
+
+    // A different virtual-hosted bucket is still denied under readonly before reaching upstream.
+    let before = env.seen_len();
+    let body = b"nope".to_vec();
+    let other_host = "other-bucket.s3.us-east-1.amazonaws.com";
+    let signed = client_sign(
+        &env.initial_vk,
+        "PUT",
+        other_host,
+        "/x.txt",
+        "",
+        "s3",
+        vec![],
+        &sha256_hex(&body),
+    );
+    let (status, _text) = send(&env.client, "PUT", other_host, "/x.txt", signed, body).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(env.seen_len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aws_keyless_web_identity_exchanges_oidc_jwt_for_sts_credentials_and_resigns() {
+    let env = start_keyless_env("keyless", 600, "readonly", ROLE_ARN).await;
+
+    // Policy denial happens before any STS exchange.
+    let body = b"Action=TerminateInstances&InstanceId.1=i-0123456789abcdef0&Version=2016-11-15"
+        .to_vec();
+    let signed = client_sign(
+        &env.initial_vk,
+        "POST",
+        EC2_HOST,
+        "/",
+        "",
+        "ec2",
+        vec![(
+            "content-type".into(),
+            "application/x-www-form-urlencoded; charset=utf-8".into(),
+        )],
+        &sha256_hex(&body),
+    );
+    let (status, text) = send(&env.client, "POST", EC2_HOST, "/", signed, body).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "body: {text}");
+    assert_eq!(env.seen_len(), 0);
+    assert_eq!(env.sts_len(), 0, "denied request must not trigger STS");
+
+    // Allowed request triggers one Web Identity exchange and re-signs with temporary creds.
+    let (signed, body) = sts_get_caller_identity(&env.initial_vk, vec![]);
+    let (status, text) = send(&env.client, "POST", STS_HOST, "/", signed, body).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {text}");
+    assert_eq!(text, "sigv4_ok");
+    assert_eq!(env.seen_len(), 1);
+    assert_eq!(env.sts_len(), 1);
+
+    let seen = env.last_seen();
+    assert_eq!(seen.host, STS_HOST);
+    assert_eq!(seen.header("x-amz-security-token"), Some(TEMP_SESSION_TOKEN));
+    let auth = seen.header("authorization").unwrap();
+    assert!(
+        auth.contains(&format!("Credential={TEMP_AKID}/")),
+        "authorization should use STS temporary key: {auth}"
+    );
+    assert!(!auth.contains("AKIACX"));
+    assert!(seen.verdict.is_ok(), "{:?}", seen.verdict);
+
+    // Inspect the STS request and the OIDC token it carried.
+    let sts = env.first_sts();
+    assert_eq!(sts.form.get("Action").map(String::as_str), Some("AssumeRoleWithWebIdentity"));
+    assert_eq!(sts.form.get("Version").map(String::as_str), Some("2011-06-15"));
+    assert_eq!(sts.form.get("RoleArn").map(String::as_str), Some(ROLE_ARN));
+    assert_eq!(
+        sts.form.get("RoleSessionName").map(String::as_str),
+        Some("alice@example.com")
+    );
+    assert_eq!(sts.form.get("DurationSeconds").map(String::as_str), Some("3600"));
+    let token = sts
+        .form
+        .get("WebIdentityToken")
+        .expect("STS form must include WebIdentityToken");
+
+    // Discovery + JWKS endpoints are served publicly and the JWT verifies against the JWKS.
+    let http = reqwest::Client::new();
+    let discovery: serde_json::Value = http
+        .get(format!("{}/.well-known/openid-configuration", env.http_base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(discovery["issuer"], "http://127.0.0.1");
+    assert_eq!(
+        discovery["jwks_uri"],
+        "http://127.0.0.1/.well-known/jwks.json"
+    );
+    assert_eq!(discovery["id_token_signing_alg_values_supported"][0], "RS256");
+    let jwks: serde_json::Value = http
+        .get(format!("{}/.well-known/jwks.json", env.http_base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jwk = &jwks["keys"][0];
+    assert_eq!(jwk["kty"], "RSA");
+    assert_eq!(jwk["alg"], "RS256");
+
+    let header = jsonwebtoken::decode_header(token).unwrap();
+    assert_eq!(header.alg, jsonwebtoken::Algorithm::RS256);
+    assert_eq!(header.kid.as_deref(), jwk["kid"].as_str());
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&["sts.amazonaws.com"]);
+    validation.set_issuer(&["http://127.0.0.1"]);
+    let key = jsonwebtoken::DecodingKey::from_rsa_components(
+        jwk["n"].as_str().unwrap(),
+        jwk["e"].as_str().unwrap(),
+    )
+    .unwrap();
+    let decoded = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation).unwrap();
+    let claims = decoded.claims;
+    assert_eq!(claims["sub"], "profile:aws-dev:user:alice@example.com");
+    assert_eq!(claims["aud"], "sts.amazonaws.com");
+    assert_eq!(claims["cx_profile"], "aws-dev");
+    assert_eq!(claims["cx_platform"], "aws");
+    assert_eq!(claims["email"], "alice@example.com");
+
+    // Second request within cache TTL reuses cached STS credentials (no new STS call).
+    let (signed, body) = sts_get_caller_identity(&env.initial_vk, vec![]);
+    let (status, text) = send(&env.client, "POST", STS_HOST, "/", signed, body).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {text}");
+    assert_eq!(env.sts_len(), 1, "cached STS credentials should be reused");
+    assert_eq!(env.seen_len(), 2);
+    assert!(env.last_seen().verdict.is_ok(), "{:?}", env.last_seen().verdict);
 }

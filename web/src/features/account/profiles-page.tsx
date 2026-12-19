@@ -117,8 +117,10 @@ export function ProfilesPage({ onSelectProfile }: ProfilesPageProps) {
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((prof) => {
-            const hasPendingSecret = prof.platforms.some((plat) =>
-              plat.secrets.some((s) => !s.configured)
+            const hasPendingSecret = prof.platforms.some(
+              (plat) =>
+                !plat.web_identity_role_arn &&
+                plat.secrets.some((s) => !s.configured)
             )
             const visiblePlatforms = prof.platforms.slice(0, 3)
             const extraCount = Math.max(0, prof.platforms.length - 3)

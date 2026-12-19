@@ -277,6 +277,8 @@ struct PlatformOverview {
     server_tunnel_hosts: Vec<String>,
     #[serde(default)]
     mcp_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_identity_role_arn: Option<String>,
     secrets: Vec<SecretSlotStatus>,
 }
 
@@ -520,6 +522,7 @@ async fn context(
                 inject_hosts: plat.inject_hosts.clone(),
                 server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
                 mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
+                web_identity_role_arn: plat.web_identity_role_arn.clone(),
                 secrets: build_secret_statuses(
                     plat,
                     &secret_index,
@@ -581,6 +584,8 @@ struct PlatformDetail {
     mcp_endpoints: Vec<String>,
     preset_rules: Vec<PolicyRuleConfig>,
     secret_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_identity_role_arn: Option<String>,
     secrets: Vec<SecretSlotStatus>,
 }
 
@@ -664,6 +669,7 @@ fn build_profile_detail(
                 mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
                 preset_rules: plat.preset_rules.clone(),
                 secret_fields: plat.secret_fields.clone(),
+                web_identity_role_arn: plat.web_identity_role_arn.clone(),
                 secrets: build_secret_statuses(
                     plat,
                     secret_index,
@@ -1976,6 +1982,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             signer: SessionSigner::generate(),
             store,
             oidc: Some(oidc),
+            aws_oidc: None,
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),
@@ -2344,6 +2351,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             signer: SessionSigner::generate(),
             store,
             oidc: None,
+            aws_oidc: None,
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),

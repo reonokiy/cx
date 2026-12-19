@@ -91,6 +91,33 @@ impl HostPatternValidator {
         Ok(host)
     }
 
+    /// Validation for Tier 1 inject hosts when a trusted manifest explicitly opts into
+    /// multi-tenant wildcard suffixes (for example AWS `*.amazonaws.com`, which covers
+    /// bucket virtual-hosted S3 domains such as `bucket.s3.us-east-1.amazonaws.com`).
+    ///
+    /// The suffix allowlist comes from trusted built-in/file provider manifests; custom
+    /// manifests submitted through the console are rejected if they declare one.
+    pub fn validate_inject_host_trusted(
+        &self,
+        raw: &str,
+        trusted_wildcard_suffixes: &[String],
+    ) -> Result<String, ValidationError> {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(rest) = host.strip_prefix("*.") {
+            if !rest.contains('*') && !trusted_wildcard_suffixes.is_empty() {
+                validate_dns_labels(rest, raw)?;
+                let trusted = trusted_wildcard_suffixes.iter().any(|suffix| {
+                    let s = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
+                    !s.is_empty() && (rest == s || rest.ends_with(&format!(".{s}")))
+                });
+                if trusted {
+                    return Ok(format!("*.{rest}"));
+                }
+            }
+        }
+        self.validate_inject_host(raw)
+    }
+
     /// Validation for Tier 2 (`server_tunnel_hosts`): still blocks `*` and bare public suffixes (`*.com`),
     /// while permitting apex wildcards like `*.githubusercontent.com`.
     pub fn validate_tunnel_host(&self, raw: &str) -> Result<String, ValidationError> {
@@ -148,6 +175,36 @@ impl HostPatternValidator {
         }
         Ok(())
     }
+}
+
+/// Validate and normalize manifest-declared trusted multi-tenant wildcard suffixes.
+pub fn normalize_trusted_wildcard_suffixes(
+    suffixes: &[String],
+) -> Result<Vec<String>, ValidationError> {
+    let mut out = Vec::new();
+    for raw in suffixes {
+        let suffix = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if suffix.is_empty() || suffix.contains('*') || !suffix.contains('.') {
+            return Err(ValidationError::InvalidPattern(
+                raw.clone(),
+                "trusted wildcard suffix must be a concrete multi-label DNS suffix".into(),
+            ));
+        }
+        validate_dns_labels(&suffix, raw)?;
+        if psl::List
+            .suffix(suffix.as_bytes())
+            .is_some_and(|s| s.as_bytes() == suffix.as_bytes() && s.typ() == Some(psl::Type::Icann))
+        {
+            return Err(ValidationError::InvalidPattern(
+                raw.clone(),
+                "trusted wildcard suffix must not be an ICANN public suffix".into(),
+            ));
+        }
+        if !out.contains(&suffix) {
+            out.push(suffix);
+        }
+    }
+    Ok(out)
 }
 
 fn validate_dns_labels(domain: &str, raw: &str) -> Result<(), ValidationError> {
@@ -223,6 +280,24 @@ mod tests {
         assert!(v.validate_inject_host("*.co.uk").is_err());
         assert!(v.validate_inject_host("*.github.io").is_err());
         assert!(v.validate_inject_host("*.s3.amazonaws.com").is_err());
+        // Trusted manifest suffixes explicitly opt in (AWS built-in provider).
+        let trusted = normalize_trusted_wildcard_suffixes(&[
+            "amazonaws.com".into(),
+            "amazonaws.com.cn".into(),
+            "api.aws".into(),
+        ])
+        .unwrap();
+        assert!(v.validate_inject_host_trusted("*.amazonaws.com", &trusted).is_ok());
+        assert!(
+            v.validate_inject_host_trusted("*.s3.us-east-1.amazonaws.com", &trusted)
+                .is_ok()
+        );
+        assert!(v.validate_inject_host_trusted("*.amazonaws.com.cn", &trusted).is_ok());
+        assert!(v.validate_inject_host_trusted("*.api.aws", &trusted).is_ok());
+        assert!(v.validate_inject_host_trusted("*.evil-amazonaws.com", &trusted).is_err());
+        assert!(v.validate_inject_host_trusted("*.com", &trusted).is_err());
+        assert!(normalize_trusted_wildcard_suffixes(&["com".into()]).is_err());
+        assert!(normalize_trusted_wildcard_suffixes(&["*.*".into()]).is_err());
         assert!(v.validate_inject_host("*.github.com").is_err()); // apex wildcard disallowed by default for inject
         assert!(v.validate_inject_host("127.0.0.1").is_err());
         assert!(v.validate_inject_host("localhost").is_err());

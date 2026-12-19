@@ -38,6 +38,16 @@ impl<'a> InjectionContext<'a> {
     }
 }
 
+/// AWS SigV4 credential field names and optional keyless Web Identity configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct AwsSigV4Info<'a> {
+    pub access_key_field: &'a str,
+    pub secret_key_field: &'a str,
+    pub session_token_field: Option<&'a str>,
+    pub web_identity_role_arn: Option<&'a str>,
+    pub web_identity_region: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectionOutcome {
     Injected,
@@ -77,6 +87,11 @@ pub trait AuthInjector: Send + Sync {
     /// Whether this injector re-signs requests with AWS SigV4 (requires buffered, de-chunked bodies).
     fn is_aws_sigv4(&self) -> bool {
         false
+    }
+
+    /// AWS SigV4 field names / keyless role metadata, for injectors that re-sign AWS requests.
+    fn aws_sigv4_info(&self) -> Option<AwsSigV4Info<'_>> {
+        None
     }
 
     async fn inject(
@@ -338,6 +353,8 @@ pub struct AwsSigV4Injector {
     pub session_token_field: Option<String>,
     pub region_override: Option<String>,
     pub service_override: Option<String>,
+    pub role_arn: Option<String>,
+    pub web_identity_region: Option<String>,
 }
 
 #[async_trait]
@@ -356,6 +373,16 @@ impl AuthInjector for AwsSigV4Injector {
 
     fn is_aws_sigv4(&self) -> bool {
         true
+    }
+
+    fn aws_sigv4_info(&self) -> Option<AwsSigV4Info<'_>> {
+        Some(AwsSigV4Info {
+            access_key_field: &self.access_key_field,
+            secret_key_field: &self.secret_key_field,
+            session_token_field: self.session_token_field.as_deref(),
+            web_identity_role_arn: self.role_arn.as_deref(),
+            web_identity_region: self.web_identity_region.as_deref(),
+        })
     }
 
     async fn inject(

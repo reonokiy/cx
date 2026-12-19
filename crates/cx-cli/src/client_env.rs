@@ -685,11 +685,39 @@ fn prepare_isolated_aws_config_dir(
         &aws_cfg_dir.join("credentials"),
         b"# Managed by cx (secretless virtual credentials via environment)\n",
     )?;
+    // AWS endpoints (including S3 virtual-hosted `bucket.s3.<region>.amazonaws.com`) are
+    // covered by the provider's wildcard hosts, so let the SDK choose `auto`. Custom
+    // S3-compatible endpoints (R2/MinIO/...) keep path-style addressing unless their endpoint
+    // is itself an AWS endpoint.
+    let addressing_style = aws_s3_addressing_style(client);
     write_private_file_atomic(
         &aws_cfg_dir.join("config"),
-        format!("[default]\nregion = {region}\ns3 =\n    addressing_style = path\n").as_bytes(),
+        format!(
+            "[default]\nregion = {region}\ns3 =\n    addressing_style = {addressing_style}\n"
+        )
+        .as_bytes(),
     )?;
     Ok(aws_cfg_dir)
+}
+
+fn aws_s3_addressing_style(client: &ClientLaunchSpec) -> &'static str {
+    let Some(endpoint) = client
+        .env_inject
+        .get("AWS_ENDPOINT_URL_S3")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return "auto";
+    };
+    let Some(host) = crate::console_api::extract_url_host(endpoint) else {
+        return "path";
+    };
+    let host = host.to_ascii_lowercase();
+    let is_aws_endpoint = host == "amazonaws.com"
+        || host.ends_with(".amazonaws.com")
+        || host.ends_with(".amazonaws.com.cn")
+        || host.ends_with(".api.aws");
+    if is_aws_endpoint { "auto" } else { "path" }
 }
 
 fn render_aws_shim_script() -> String {
@@ -1197,6 +1225,39 @@ mod tests {
     }
 
     #[test]
+    fn aws_s3_addressing_style_auto_for_aws_and_path_for_custom_endpoints() {
+        let make = |endpoint: Option<&str>| {
+            let mut env_inject = BTreeMap::from([("AWS_ACCESS_KEY_ID".into(), "AKIA_cx".into())]);
+            if let Some(ep) = endpoint {
+                env_inject.insert("AWS_ENDPOINT_URL_S3".into(), ep.into());
+            }
+            ClientLaunchSpec {
+                env_inject,
+                git_rewrites: vec![],
+                files: vec![],
+                mcp_servers: vec![],
+            }
+        };
+        assert_eq!(aws_s3_addressing_style(&make(None)), "auto");
+        assert_eq!(
+            aws_s3_addressing_style(&make(Some("https://s3.us-east-1.amazonaws.com"))),
+            "auto"
+        );
+        assert_eq!(
+            aws_s3_addressing_style(&make(Some("https://bucket.s3.us-east-1.amazonaws.com"))),
+            "auto"
+        );
+        assert_eq!(
+            aws_s3_addressing_style(&make(Some("https://acct.r2.cloudflarestorage.com"))),
+            "path"
+        );
+        assert_eq!(
+            aws_s3_addressing_style(&make(Some("https://minio.corp.example.com:9000"))),
+            "path"
+        );
+    }
+
+    #[test]
     fn write_client_shims_aws_isolates_config_and_credentials() {
         let base = temp_test_dir("cx-client-aws-shim");
         let shim_bin = base.join("shim-bin");
@@ -1236,7 +1297,7 @@ mod tests {
         let cfg = fs::read_to_string(cfg_dir.join("config")).unwrap();
         assert_eq!(
             cfg,
-            "[default]\nregion = eu-central-1\ns3 =\n    addressing_style = path\n"
+            "[default]\nregion = eu-central-1\ns3 =\n    addressing_style = auto\n"
         );
         let creds = fs::read_to_string(cfg_dir.join("credentials")).unwrap();
         assert!(creds.starts_with("# Managed by cx"));
