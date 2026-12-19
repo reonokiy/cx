@@ -736,6 +736,9 @@ pub enum RuleAction {
         /// Optional MCP tool name globs for `tools/call` (comma-separated or repeatable)
         #[arg(long = "mcp-tools", value_name = "T1,T2")]
         mcp_tools: Option<Vec<String>>,
+        /// Optional AWS action globs (comma-separated, e.g. Get*,List*,Describe*)
+        #[arg(long = "aws-actions", value_delimiter = ',', value_name = "A1,A2")]
+        aws_actions: Option<Vec<String>>,
         /// 1-based position to insert at (defaults to appending at end)
         #[arg(long, value_name = "1_BASED_INDEX")]
         at: Option<usize>,
@@ -771,6 +774,9 @@ pub enum RuleAction {
         /// Replace MCP tool name globs (pass `""` to clear)
         #[arg(long = "mcp-tools", value_name = "T1,T2")]
         mcp_tools: Option<Vec<String>>,
+        /// Replace AWS action globs (comma-separated; pass `""` to clear)
+        #[arg(long = "aws-actions", value_delimiter = ',', value_name = "A1,A2")]
+        aws_actions: Option<Vec<String>>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -1794,6 +1800,26 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // Secret set & delete
+        let cli = Cli::try_parse_from([
+            "cx", "rule", "add", "--effect", "allow", "--hosts", "s3.us-east-1.amazonaws.com",
+            "--aws-actions", "Get*,List*,Describe*",
+        ]).unwrap();
+        match cli.command {
+            Commands::Rule { action: RuleAction::Add { aws_actions, .. } } => {
+                assert_eq!(
+                    aws_actions,
+                    Some(vec!["Get*".to_string(), "List*".to_string(), "Describe*".to_string()])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["cx", "rule", "update", "2", "--aws-actions", "s3:Get*"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Rule { action: RuleAction::Update { aws_actions: Some(_), .. } }
+        ));
 
         // Secret set & delete
         let cli = Cli::try_parse_from([

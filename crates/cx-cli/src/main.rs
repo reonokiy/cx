@@ -22,8 +22,8 @@ use cx_cli::manage_platform::{
     PlatformAddOpts, PlatformBindSecretOpts, PlatformSimulateOpts, PlatformUpdateOpts,
     RuleAddOpts, RuleUpdateOpts, SecretBindTarget, cmd_platform_add, cmd_platform_bind_secret,
     cmd_platform_list, cmd_platform_remove, cmd_platform_show, cmd_platform_simulate,
-    cmd_platform_update, cmd_rule_add, cmd_rule_clear, cmd_rule_list, cmd_rule_move,
-    cmd_rule_remove, cmd_rule_update,
+    cmd_platform_update, cmd_rule_add_with_aws, cmd_rule_clear, cmd_rule_list, cmd_rule_move,
+    cmd_rule_remove, cmd_rule_update_with_aws,
 };
 use cx_cli::manage_profile::{
     ProfileCreateOpts, ProfileUpdateOpts, cmd_profile_create, cmd_profile_delete,
@@ -457,21 +457,25 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
             paths,
             mcp_methods,
             mcp_tools,
+            aws_actions,
             at,
             json,
         } => {
-            cmd_rule_add(RuleAddOpts {
-                profile,
-                platform,
-                effect: effect.into(),
-                methods,
-                hosts,
-                paths: paths.map(split_brace_aware_csv),
-                mcp_methods: mcp_methods.map(split_brace_aware_csv),
-                mcp_tools: mcp_tools.map(split_brace_aware_csv),
-                at,
-                json,
-            })
+            cmd_rule_add_with_aws(
+                RuleAddOpts {
+                    profile,
+                    platform,
+                    effect: effect.into(),
+                    methods,
+                    hosts,
+                    paths: paths.map(split_brace_aware_csv),
+                    mcp_methods: mcp_methods.map(split_brace_aware_csv),
+                    mcp_tools: mcp_tools.map(split_brace_aware_csv),
+                    at,
+                    json,
+                },
+                aws_actions,
+            )
             .await
         }
         RuleAction::Update {
@@ -484,20 +488,24 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
             paths,
             mcp_methods,
             mcp_tools,
+            aws_actions,
             json,
         } => {
-            cmd_rule_update(RuleUpdateOpts {
-                index,
-                profile,
-                platform,
-                effect: effect.map(Into::into),
-                methods,
-                hosts,
-                paths: paths.map(split_brace_aware_csv),
-                mcp_methods: mcp_methods.map(split_brace_aware_csv),
-                mcp_tools: mcp_tools.map(split_brace_aware_csv),
-                json,
-            })
+            cmd_rule_update_with_aws(
+                RuleUpdateOpts {
+                    index,
+                    profile,
+                    platform,
+                    effect: effect.map(Into::into),
+                    methods,
+                    hosts,
+                    paths: paths.map(split_brace_aware_csv),
+                    mcp_methods: mcp_methods.map(split_brace_aware_csv),
+                    mcp_tools: mcp_tools.map(split_brace_aware_csv),
+                    json,
+                },
+                aws_actions,
+            )
             .await
         }
         RuleAction::Move {
