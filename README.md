@@ -327,6 +327,60 @@ mise run docker-build-full
 
 See [deploy/docker-compose.example.yml](deploy/docker-compose.example.yml), [deploy/server.docker.toml.example](deploy/server.docker.toml.example), and [deploy/nginx.conf.example](deploy/nginx.conf.example) for a complete PostgreSQL 17 + `cx-server` setup.
 
+### Docker Compose + Nginx 部署步骤
+
+1. 准备目录并复制示例配置（域名 `cx.example.com` 需解析到服务器公网 IP）：
+
+```bash
+mkdir -p /opt/cx/{providers,profiles,certs} && cd /opt/cx
+cp /path/to/cx/deploy/server.docker.toml.example server.toml
+cp /path/to/cx/deploy/docker-compose.example.yml docker-compose.yml
+# 把证书放到 /opt/cx/certs/fullchain.pem 与 /opt/cx/certs/privkey.pem
+```
+
+2. 编辑 `server.toml`：
+   - `[http].external_url = "https://cx.example.com"`（HTTPS、无端口、无末尾斜杠；AWS Web Identity 会从这里拉取 discovery/JWKS）。
+   - `[oidc]` 指向你的登录 IdP，并在环境变量设置 `CX_OIDC_CLIENT_SECRET`。
+   - `[quic].cert / key` 指向容器内 `/etc/cx/certs/...`；`public_addr = "cx.example.com:443"`（经 Nginx `stream` UDP 443 转发到 `127.0.0.1:8443`）。
+   - `[security].aws_oidc_rsa_bits` 默认 `4096`，需要时显式改 `2048` / `3072`。
+
+3. 准备 `.env`（`CX_MASTER_KEY` 用于加密 DB 凭据与 AWS OIDC 签名私钥）：
+
+```bash
+cat > .env <<EOF
+CX_POSTGRES_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-24)
+CX_MASTER_KEY=$(openssl rand -base64 32)
+CX_OIDC_CLIENT_SECRET=replace-with-your-idp-secret
+# 使用本地构建的镜像时设为 local；使用已发布 GHCR 版本时填版本号
+CX_SERVER_TAG=local
+EOF
+chmod 600 .env
+```
+
+4. 准备镜像：本仓库当前改动尚未推送，GHCR `latest` 还不包含这些功能。两种方式任选：
+   - **本地构建（推荐先验证）**：在仓库根目录执行 `mise run docker-build-full`（生成 `ghcr.io/reonokiy/cx-server:local`）；或 `docker build -t ghcr.io/reonokiy/cx-server:local .`。若在别的机器构建，用 `docker save ... | ssh server docker load` 导入。
+   - **发布后使用 GHCR**：推送 `main` 并打 `v*` tag 触发 Release 工作流，将 `.env` 中 `CX_SERVER_TAG` 改成发布版本号。
+
+5. 配置 Nginx（`deploy/nginx.conf.example`，需要 `ngx_stream_module`），TLS 证书使用 `fullchain.pem`/`privkey.pem`；防火墙开放 `443/tcp` 与 `443/udp`（只经 Nginx 暴露 QUIC 时请将 compose 中 `8443/udp` 改为 `127.0.0.1:8443:8443/udp` 或限制端口）。启动：
+
+```bash
+docker compose up -d --wait
+docker compose logs -f cx-server
+curl -fsS https://cx.example.com/healthz
+curl -fsS https://cx.example.com/.well-known/openid-configuration | jq '.issuer, .jwks_uri'
+curl -fsS https://cx.example.com/.well-known/jwks.json | jq '.keys[0] | {kty, alg, kid}'
+```
+
+6. 启用 AWS 无密钥：在 AWS IAM 把 `https://cx.example.com` 添加为 OIDC Identity Provider（Audience `sts.amazonaws.com`），创建按 `sub` 收窄的 IAM Role（示例见上文「方式 B」），然后挂载平台：
+
+```bash
+cx login --server https://cx.example.com
+cx platform add aws -p dev --param region=us-east-1 \
+  --param role_arn=arn:aws:iam::<account-id>:role/cx-dev --preset readonly
+```
+
+> 数据库迁移 `0007_server_settings.sql` 会在新版 `cx-server` 启动时自动执行；`/etc/cx/providers` 仅用于自定义/文件 Provider，内置 `aws`/`s3` 已编译进镜像。若 `cx-server` 收不到 AWS STS 响应，检查服务器出站 HTTPS 到 `sts.amazonaws.com`（中国区为 `sts.<region>.amazonaws.com.cn`）是否放行。
+
 ## Release Workflow
 
 Push a semantic version tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml):
