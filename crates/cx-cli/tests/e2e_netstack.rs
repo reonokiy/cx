@@ -475,6 +475,7 @@ async fn end_to_end_netstack_quic_3tier_and_security_controls() {
                         paths: vec!["/issue".into()],
                         mcp_methods: vec![],
                         mcp_tools: vec![],
+                        aws_actions: vec![],
                     },
                 ],
                 routing: PlatformRoutingOverride::default(),

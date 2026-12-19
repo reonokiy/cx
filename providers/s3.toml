@@ -1,0 +1,44 @@
+id = "s3"
+name = "S3 Compatible"
+icon = "aws"
+version = "1.0.0"
+description = "S3-compatible Object Storage (Cloudflare R2, MinIO, Ceph, OSS via SigV4)"
+allow_multiple = true
+
+[virtual_key]
+format = "random"
+prefix = "AKIACX"
+length = 16
+charset = "upper_alnum"
+
+[params]
+host = { required = true, label = "S3 端点域名", description = "不含协议的 S3 兼容服务端点域名，例如 <account>.r2.cloudflarestorage.com 或 minio.corp.internal" }
+region = { default = "auto", label = "签名区域 (Region)", description = "SigV4 签名 Region（Cloudflare R2 默认为 auto，MinIO 通常为 us-east-1）" }
+
+[env]
+AWS_ACCESS_KEY_ID = "{{virtual_key}}"
+AWS_SECRET_ACCESS_KEY = "cx-virtual-secret-do-not-use-directly"
+AWS_DEFAULT_REGION = "{{region}}"
+AWS_REGION = "{{region}}"
+AWS_ENDPOINT_URL_S3 = "https://{{host}}"
+AWS_EC2_METADATA_DISABLED = "true"
+
+[[inject]]
+id = "s3-sigv4"
+mode = "aws_sigv4"
+access_key_secret = "access_key_id"
+secret = "secret_access_key"
+session_token_secret = "session_token"
+hosts = ["{{host}}"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/**"]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/**"]

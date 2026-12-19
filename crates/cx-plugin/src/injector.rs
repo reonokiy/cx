@@ -24,6 +24,9 @@ pub struct UpstreamHttpRequest {
 pub struct InjectionContext<'a> {
     /// Allowed virtual key SHA-256 hex digests for this session (ephemeral key + optional static keys).
     pub allowed_vk_hashes: &'a [String],
+    /// Lowercase hex SHA-256 of the (fully buffered, de-chunked) request body.
+    /// Used by AWS SigV4 re-signing; `None` is treated as the empty-body hash.
+    pub body_sha256: Option<&'a str>,
 }
 
 impl<'a> InjectionContext<'a> {
@@ -49,6 +52,8 @@ pub enum InjectionError {
     InvalidVirtualKey(String),
     #[error("malformed authorization header")]
     MalformedHeader,
+    #[error("malformed AWS payload: {0}")]
+    MalformedAwsPayload(String),
 }
 
 #[async_trait]
@@ -67,6 +72,11 @@ pub trait AuthInjector: Send + Sync {
                 .allowed_hosts()
                 .iter()
                 .any(|p| host_matches_pattern(&host_lc, p))
+    }
+
+    /// Whether this injector re-signs requests with AWS SigV4 (requires buffered, de-chunked bodies).
+    fn is_aws_sigv4(&self) -> bool {
+        false
     }
 
     async fn inject(
@@ -313,5 +323,70 @@ impl AuthInjector for HeaderTokenInjector {
         } else {
             Ok(InjectionOutcome::NoMatchingCredentialPresented)
         }
+    }
+}
+
+
+/// Transparently re-signs AWS SigV4 requests (header or presigned-query auth), replacing the
+/// client's virtual access key / secret with the real credentials held by the server.
+pub struct AwsSigV4Injector {
+    pub id: String,
+    pub hosts: Vec<String>,
+    pub schemes: Vec<String>,
+    pub access_key_field: String,
+    pub secret_key_field: String,
+    pub session_token_field: Option<String>,
+    pub region_override: Option<String>,
+    pub service_override: Option<String>,
+}
+
+#[async_trait]
+impl AuthInjector for AwsSigV4Injector {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn allowed_hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    fn allowed_schemes(&self) -> &[String] {
+        &self.schemes
+    }
+
+    fn is_aws_sigv4(&self) -> bool {
+        true
+    }
+
+    async fn inject(
+        &self,
+        req: &mut UpstreamHttpRequest,
+        ctx: &InjectionContext<'_>,
+        secret: &ResolvedSecretMap,
+    ) -> Result<InjectionOutcome, InjectionError> {
+        let Some(access_key) = secret.get(&self.access_key_field) else {
+            return Err(InjectionError::MissingSecretField(
+                self.access_key_field.clone(),
+            ));
+        };
+        let Some(secret_key) = secret.get(&self.secret_key_field) else {
+            return Err(InjectionError::MissingSecretField(
+                self.secret_key_field.clone(),
+            ));
+        };
+        let session_token = self
+            .session_token_field
+            .as_ref()
+            .and_then(|f| secret.get(f))
+            .map(|t| t.expose_secret().to_string());
+        crate::sigv4::resign_aws_sigv4(
+            req,
+            ctx,
+            access_key.expose_secret(),
+            secret_key.expose_secret(),
+            session_token.as_deref(),
+            self.region_override.as_deref(),
+            self.service_override.as_deref(),
+        )
     }
 }

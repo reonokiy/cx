@@ -98,6 +98,44 @@ pub struct SecretMeta {
     pub name: String,
     pub scope: SecretScope,
     pub updated_at: i64,
+    /// Sorted field key names stored inside the encrypted secret (never values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// Decrypt a stored blob and return only its sorted field *names* (never values).
+fn decrypted_field_names(
+    cipher: Option<&EnvelopeCipher>,
+    blob: &EncryptedSecretBlob,
+) -> Vec<String> {
+    let Some(cipher) = cipher else {
+        return Vec::new();
+    };
+    let Ok(pt) = cipher.decrypt_secret(blob) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(secrecy::ExposeSecret::expose_secret(&pt))
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Merge `incoming` over the existing decrypted secret (if any) so sibling fields survive.
+fn merge_secret_fields(
+    cipher: &EnvelopeCipher,
+    existing: Option<&EncryptedSecretBlob>,
+    incoming: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut merged: BTreeMap<String, String> = match existing {
+        Some(blob) => {
+            let pt = cipher.decrypt_secret(blob)?;
+            serde_json::from_str(secrecy::ExposeSecret::expose_secret(&pt))?
+        }
+        None => BTreeMap::new(),
+    };
+    for (k, v) in incoming {
+        merged.insert(k.clone(), v.clone());
+    }
+    Ok(merged)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -990,7 +1028,18 @@ impl ServerStore for PostgresStore {
             .cipher
             .as_ref()
             .ok_or(StoreError::MasterKeyNotConfigured)?;
-        let json = serde_json::to_string(fields)?;
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT blob FROM secrets WHERE name = $1 AND scope = $2 AND owner_user_id = $3 FOR UPDATE",
+        )
+        .bind(name)
+        .bind(scope)
+        .bind(owner_user_id.unwrap_or(""))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let existing_blob: Option<Json<EncryptedSecretBlob>> = existing.map(|r| r.get("blob"));
+        let merged = merge_secret_fields(cipher, existing_blob.as_ref().map(|b| &b.0), fields)?;
+        let json = serde_json::to_string(&merged)?;
         let blob = cipher.encrypt_secret(&SecretString::from(json))?;
         let now = Utc::now().timestamp();
 
@@ -1008,8 +1057,9 @@ impl ServerStore for PostgresStore {
         .bind(owner_user_id.unwrap_or(""))
         .bind(Json(blob))
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1050,7 +1100,7 @@ impl ServerStore for PostgresStore {
     async fn list_secret_metadata(&self, owner_user_id: &str) -> Result<Vec<SecretMeta>, StoreError> {
         let rows = sqlx::query(
             r#"
-            SELECT name, scope, updated_at
+            SELECT name, scope, updated_at, blob
             FROM secrets
             WHERE (scope = 'shared' AND owner_user_id = '')
                OR (scope = 'personal' AND owner_user_id = $1)
@@ -1065,6 +1115,7 @@ impl ServerStore for PostgresStore {
             .into_iter()
             .map(|r| {
                 let scope_str: String = r.get("scope");
+                let blob: Json<EncryptedSecretBlob> = r.get("blob");
                 SecretMeta {
                     name: r.get("name"),
                     scope: if scope_str == "personal" {
@@ -1073,6 +1124,7 @@ impl ServerStore for PostgresStore {
                         SecretScope::Shared
                     },
                     updated_at: r.get("updated_at"),
+                    fields: decrypted_field_names(self.cipher.as_ref(), &blob.0),
                 }
             })
             .collect())
@@ -1982,17 +2034,17 @@ impl ServerStore for MemoryStore {
             .cipher
             .as_ref()
             .ok_or(StoreError::MasterKeyNotConfigured)?;
-        let json = serde_json::to_string(fields)?;
+        let key = (
+            name.to_string(),
+            scope.to_string(),
+            owner_user_id.unwrap_or("").to_string(),
+        );
+        let mut st = self.inner.lock().unwrap();
+        let merged = merge_secret_fields(cipher, st.secrets.get(&key).map(|(b, _)| b), fields)?;
+        let json = serde_json::to_string(&merged)?;
         let blob = cipher.encrypt_secret(&SecretString::from(json))?;
         let now = Utc::now().timestamp();
-        self.inner.lock().unwrap().secrets.insert(
-            (
-                name.into(),
-                scope.into(),
-                owner_user_id.unwrap_or("").into(),
-            ),
-            (blob, now),
-        );
+        st.secrets.insert(key, (blob, now));
         Ok(())
     }
 
@@ -2036,7 +2088,7 @@ impl ServerStore for MemoryStore {
         let mut out: Vec<SecretMeta> = st
             .secrets
             .iter()
-            .filter_map(|((name, scope, owner), (_, updated_at))| {
+            .filter_map(|((name, scope, owner), (blob, updated_at))| {
                 if (scope == "shared" && owner.is_empty())
                     || (scope == "personal" && owner == owner_user_id)
                 {
@@ -2048,6 +2100,7 @@ impl ServerStore for MemoryStore {
                             SecretScope::Shared
                         },
                         updated_at: *updated_at,
+                        fields: decrypted_field_names(self.cipher.as_ref(), blob),
                     })
                 } else {
                     None
@@ -2340,5 +2393,75 @@ mod tests {
         assert_eq!(bob_meta.len(), 1);
         assert_eq!(bob_meta[0].name, "dev/github");
         assert_eq!(bob_meta[0].scope, SecretScope::Personal);
+    }
+
+    #[tokio::test]
+    async fn memory_store_merges_multi_field_secrets_and_lists_field_names() {
+        use secrecy::ExposeSecret;
+        let cipher = EnvelopeCipher::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+        )
+        .unwrap();
+        let store = MemoryStore::new(Some(cipher));
+
+        store
+            .upsert_encrypted_secret(
+                "prod/aws",
+                "shared",
+                None,
+                &BTreeMap::from([("access_key_id".to_string(), "AKIAREAL".to_string())]),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_encrypted_secret(
+                "prod/aws",
+                "shared",
+                None,
+                &BTreeMap::from([("secret_access_key".to_string(), "s3cr3t".to_string())]),
+            )
+            .await
+            .unwrap();
+        // Overwrite one sibling; the other is preserved.
+        store
+            .upsert_encrypted_secret(
+                "prod/aws",
+                "shared",
+                None,
+                &BTreeMap::from([("access_key_id".to_string(), "AKIANEW".to_string())]),
+            )
+            .await
+            .unwrap();
+        // Different owner/scope remains independent.
+        store
+            .upsert_encrypted_secret(
+                "prod/aws",
+                "personal",
+                Some("alice"),
+                &BTreeMap::from([("session_token".to_string(), "tok".to_string())]),
+            )
+            .await
+            .unwrap();
+
+        let map = store
+            .get_encrypted_secret("prod/aws", "shared", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(map["access_key_id"].expose_secret(), "AKIANEW");
+        assert_eq!(map["secret_access_key"].expose_secret(), "s3cr3t");
+        assert_eq!(map.len(), 2);
+
+        let meta = store.list_secret_metadata("alice").await.unwrap();
+        let shared = meta.iter().find(|m| m.scope == SecretScope::Shared).unwrap();
+        assert_eq!(shared.fields, vec!["access_key_id", "secret_access_key"]);
+        let personal = meta.iter().find(|m| m.scope == SecretScope::Personal).unwrap();
+        assert_eq!(personal.fields, vec!["session_token"]);
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(!json.contains("AKIANEW") && !json.contains("s3cr3t"));
+
+        // Without a master key, listing falls back to empty field names.
+        let nokey = MemoryStore::new(None);
+        assert!(nokey.list_secret_metadata("alice").await.unwrap().is_empty());
     }
 }

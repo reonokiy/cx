@@ -890,6 +890,7 @@ fn render_custom_rule_params(
             .iter()
             .map(|t| render_params(t, params))
             .collect(),
+        aws_actions: rule.aws_actions.clone(),
     }
 }
 
@@ -908,6 +909,7 @@ pub(crate) fn single_rule_matches(
         paths: rule.paths.clone(),
         mcp_methods: rule.mcp_methods.clone(),
         mcp_tools: rule.mcp_tools.clone(),
+        aws_actions: rule.aws_actions.clone(),
     };
     let compiled = CompiledPolicy::compile(&[probe])?;
     Ok(matches!(
@@ -1116,6 +1118,7 @@ pub async fn cmd_platform_simulate(opts: PlatformSimulateOpts) -> anyhow::Result
             .chain(r.paths.iter())
             .chain(r.mcp_methods.iter())
             .chain(r.mcp_tools.iter())
+            .chain(r.aws_actions.iter())
             .any(|s| s.contains("{{"))
     });
     let provider = if needs_provider_defaults {
@@ -1213,11 +1216,22 @@ fn format_effect(effect: PolicyEffect) -> &'static str {
 }
 
 fn format_rule_mcp(r: &PolicyRuleConfig) -> String {
-    match (r.mcp_methods.is_empty(), r.mcp_tools.is_empty()) {
-        (true, true) => "-".to_string(),
+    let mcp = match (r.mcp_methods.is_empty(), r.mcp_tools.is_empty()) {
+        (true, true) => String::new(),
         (false, true) => r.mcp_methods.join(", "),
         (true, false) => format!("tools: {}", r.mcp_tools.join(", ")),
         (false, false) => format!("{} [tools: {}]", r.mcp_methods.join(", "), r.mcp_tools.join(", ")),
+    };
+    let aws = if r.aws_actions.is_empty() {
+        String::new()
+    } else {
+        format!("aws: {}", r.aws_actions.join(", "))
+    };
+    match (mcp.is_empty(), aws.is_empty()) {
+        (true, true) => "-".to_string(),
+        (false, true) => mcp,
+        (true, false) => aws,
+        (false, false) => format!("{mcp} | {aws}"),
     }
 }
 
@@ -1310,6 +1324,7 @@ pub fn update_rule_at(
     paths: Option<Vec<String>>,
     mcp_methods: Option<Vec<String>>,
     mcp_tools: Option<Vec<String>>,
+    aws_actions: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
     if effect.is_none()
         && methods.is_none()
@@ -1317,9 +1332,10 @@ pub fn update_rule_at(
         && paths.is_none()
         && mcp_methods.is_none()
         && mcp_tools.is_none()
+        && aws_actions.is_none()
     {
         bail!(
-            "no rule fields specified; pass --effect, --methods, --hosts, --paths, --mcp-methods, or --mcp-tools"
+            "no rule fields specified; pass --effect, --methods, --hosts, --paths, --mcp-methods, --mcp-tools, or --aws-actions"
         );
     }
     let idx = validate_1based_index(index_1based, rules.len(), false)?;
@@ -1341,6 +1357,9 @@ pub fn update_rule_at(
     }
     if let Some(mt) = mcp_tools {
         next.mcp_tools = clean_list(mt);
+    }
+    if let Some(aa) = aws_actions {
+        next.aws_actions = clean_list(aa);
     }
     CompiledPolicy::compile(std::slice::from_ref(&next))?;
     rules[idx] = next;
@@ -1435,6 +1454,14 @@ pub async fn cmd_rule_list(
 }
 
 pub async fn cmd_rule_add(opts: RuleAddOpts) -> anyhow::Result<()> {
+    cmd_rule_add_with_aws(opts, None).await
+}
+
+/// Same as [`cmd_rule_add`], with `--aws-actions` globs (e.g. `Get*,List*,Describe*`).
+pub async fn cmd_rule_add_with_aws(
+    opts: RuleAddOpts,
+    aws_actions: Option<Vec<String>>,
+) -> anyhow::Result<()> {
     let api = ApiClient::from_env()?;
     let profile_name = api.resolve_profile(opts.profile.clone())?;
     let detail = api.get_profile_detail(&profile_name).await?;
@@ -1448,7 +1475,9 @@ pub async fn cmd_rule_add(opts: RuleAddOpts) -> anyhow::Result<()> {
         paths: normalize_rule_paths(opts.paths.unwrap_or_default()),
         mcp_methods: clean_list(opts.mcp_methods.unwrap_or_default()),
         mcp_tools: clean_list(opts.mcp_tools.unwrap_or_default()),
+        aws_actions: clean_list(aws_actions.unwrap_or_default()),
     };
+    CompiledPolicy::compile(std::slice::from_ref(&rule))?;
     let mut rules = plat.spec.rules.clone();
     let idx = insert_rule_at(&mut rules, rule, opts.at)?;
     let updated = save_platform_rules(&api, &detail, &plat_id, rules).await?;
@@ -1466,6 +1495,14 @@ pub async fn cmd_rule_add(opts: RuleAddOpts) -> anyhow::Result<()> {
 }
 
 pub async fn cmd_rule_update(opts: RuleUpdateOpts) -> anyhow::Result<()> {
+    cmd_rule_update_with_aws(opts, None).await
+}
+
+/// Same as [`cmd_rule_update`], with optional `--aws-actions` globs.
+pub async fn cmd_rule_update_with_aws(
+    opts: RuleUpdateOpts,
+    aws_actions: Option<Vec<String>>,
+) -> anyhow::Result<()> {
     let api = ApiClient::from_env()?;
     let profile_name = api.resolve_profile(opts.profile.clone())?;
     let detail = api.get_profile_detail(&profile_name).await?;
@@ -1482,6 +1519,7 @@ pub async fn cmd_rule_update(opts: RuleUpdateOpts) -> anyhow::Result<()> {
         opts.paths,
         opts.mcp_methods,
         opts.mcp_tools,
+        aws_actions,
     )?;
     let updated = save_platform_rules(&api, &detail, &plat_id, rules).await?;
     let updated_plat = find_platform(&updated, &plat_id)?;
@@ -1599,6 +1637,7 @@ mod tests {
                         paths: vec!["/**".into()],
                         mcp_methods: vec![],
                         mcp_tools: vec![],
+                        aws_actions: vec![],
                     }],
                 ),
                 (
@@ -1610,6 +1649,7 @@ mod tests {
                         paths: vec!["/**".into()],
                         mcp_methods: vec![],
                         mcp_tools: vec![],
+                        aws_actions: vec![],
                     }],
                 ),
             ]),
@@ -1654,6 +1694,7 @@ mod tests {
                     paths: vec!["/**".into()],
                     mcp_methods: vec![],
                     mcp_tools: vec![],
+                    aws_actions: vec![],
                 }],
             )]),
         }
@@ -1753,6 +1794,7 @@ mod tests {
             paths: vec!["/repos/org/**".into()],
             mcp_methods: vec![],
             mcp_tools: vec![],
+            aws_actions: vec![],
         }];
         let custom_rules = vec![
             PolicyRuleConfig {
@@ -1762,6 +1804,7 @@ mod tests {
                 paths: vec!["/repos/org/*/issues".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Deny,
@@ -1770,6 +1813,7 @@ mod tests {
                 paths: vec!["/repos/org/secret/**".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
         ];
         let plat = sample_platform_detail(
@@ -1861,6 +1905,7 @@ mod tests {
             paths: vec!["/repos/org/*/issues".into()],
             mcp_methods: vec![],
             mcp_tools: vec![],
+            aws_actions: vec![],
         }];
         let mut plat = sample_platform_detail(
             "github",
@@ -1968,6 +2013,7 @@ mod tests {
             paths: vec!["/user".into()],
             mcp_methods: vec![],
             mcp_tools: vec![],
+            aws_actions: vec![],
         };
         let r2 = PolicyRuleConfig {
             effect: PolicyEffect::Deny,
@@ -1976,6 +2022,7 @@ mod tests {
             paths: vec!["/**".into()],
             mcp_methods: vec![],
             mcp_tools: vec![],
+            aws_actions: vec![],
         };
 
         assert_eq!(insert_rule_at(&mut rules, r1, None).unwrap(), 1);
@@ -2001,8 +2048,10 @@ mod tests {
             None,
             Some(vec!["tools/call".into()]),
             Some(vec!["get_*".into()]),
+            Some(vec!["Describe*".into()]),
         )
         .unwrap();
+        assert_eq!(rules[0].aws_actions, vec!["Describe*"]);
         assert_eq!(rules[0].methods, vec!["GET", "HEAD"]);
         assert_eq!(rules[0].mcp_methods, vec!["tools/call"]);
         assert_eq!(rules[0].mcp_tools, vec!["get_*"]);
@@ -2021,6 +2070,7 @@ mod tests {
             paths: vec!["/mcp".into()],
             mcp_methods: vec!["tools/call".into()],
             mcp_tools: vec!["get_*".into()],
+            aws_actions: vec![],
         }];
         let plat = sample_platform_detail("ops-mcp", vec!["mcp.example.com"], preset_rules, vec![]);
 

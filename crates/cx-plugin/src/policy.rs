@@ -3,6 +3,7 @@ use globset::{Glob, GlobMatcher};
 use thiserror::Error;
 
 use crate::manifest::{PolicyEffect, PolicyRuleConfig};
+use crate::sigv4::extract_all_aws_actions;
 use crate::mcp::{
     McpActionItem, format_mcp_action_label, parse_mcp_jsonrpc_body, summarize_mcp_actions,
 };
@@ -15,6 +16,8 @@ pub enum PolicyCompileError {
     InvalidMcpMethodGlob(String, String),
     #[error("invalid MCP tool glob '{0}': {1}")]
     InvalidMcpToolGlob(String, String),
+    #[error("invalid AWS action glob '{0}': {1}")]
+    InvalidAwsActionGlob(String, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +33,41 @@ struct CompiledRule {
     paths: Vec<GlobMatcher>,
     mcp_methods: Vec<GlobMatcher>,
     mcp_tools: Vec<GlobMatcher>,
+    aws_actions: Vec<GlobMatcher>,
 }
 
 impl CompiledRule {
+    fn is_aws_constrained(&self) -> bool {
+        !self.aws_actions.is_empty()
+    }
+
+    fn matches_host_path(&self, host_lc: &str, path_only: &str) -> bool {
+        let host_ok = self.hosts.is_empty()
+            || self
+                .hosts
+                .iter()
+                .any(|p| p == "*" || host_matches_pattern(host_lc, p));
+        host_ok && (self.paths.is_empty() || self.paths.iter().any(|m| m.is_match(path_only)))
+    }
+
+    /// Methods list is a narrow (non-wildcard) selection.
+    fn has_narrow_methods(&self) -> bool {
+        !self.methods.is_empty() && !self.methods.iter().any(|m| m == "*")
+    }
+
+    fn any_aws_action_matches(&self, actions: &[String]) -> bool {
+        actions
+            .iter()
+            .any(|a| self.aws_actions.iter().any(|g| g.is_match(a.as_str())))
+    }
+
+    fn all_aws_actions_match(&self, actions: &[String]) -> bool {
+        !actions.is_empty()
+            && actions
+                .iter()
+                .all(|a| self.aws_actions.iter().any(|g| g.is_match(a.as_str())))
+    }
+
     fn is_mcp_constrained(&self) -> bool {
         !self.mcp_methods.is_empty() || !self.mcp_tools.is_empty()
     }
@@ -106,6 +141,13 @@ impl CompiledPolicy {
                 })?;
                 mcp_tools.push(glob.compile_matcher());
             }
+            let mut aws_actions = Vec::with_capacity(cfg.aws_actions.len());
+            for a in &cfg.aws_actions {
+                let glob = Glob::new(a).map_err(|e| {
+                    PolicyCompileError::InvalidAwsActionGlob(a.clone(), e.to_string())
+                })?;
+                aws_actions.push(glob.compile_matcher());
+            }
             rules.push(CompiledRule {
                 effect: cfg.effect,
                 methods: cfg.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
@@ -117,6 +159,7 @@ impl CompiledPolicy {
                 paths,
                 mcp_methods,
                 mcp_tools,
+                aws_actions,
             });
         }
         Ok(Self { rules })
@@ -142,7 +185,7 @@ impl CompiledPolicy {
                 continue;
             }
             match rule.effect {
-                PolicyEffect::Deny if !rule.is_mcp_constrained() => {
+                PolicyEffect::Deny if !rule.is_mcp_constrained() && !rule.is_aws_constrained() => {
                     return Some(PolicyDecision::Deny(format!(
                         "explicitly denied by policy ({method_up} {host_lc}{path_only})"
                     )));
@@ -172,10 +215,28 @@ impl CompiledPolicy {
         mcp_method: Option<&str>,
         mcp_tool: Option<&str>,
     ) -> PolicyDecision {
+        self.evaluate_simulated_with_aws(method, host, path_and_query, mcp_method, mcp_tool, None)
+    }
+
+    pub fn evaluate_simulated_with_aws(
+        &self,
+        method: &str,
+        host: &str,
+        path_and_query: &str,
+        mcp_method: Option<&str>,
+        mcp_tool: Option<&str>,
+        aws_action: Option<&str>,
+    ) -> PolicyDecision {
         let clean_method = mcp_method.map(str::trim).filter(|s| !s.is_empty());
         let clean_tool = mcp_tool.map(str::trim).filter(|s| !s.is_empty());
+        let clean_aws = aws_action.map(str::trim).filter(|s| !s.is_empty());
+        let headers: Vec<(String, Vec<u8>)> = clean_aws
+            .map(|a| vec![("x-amz-target".to_string(), a.as_bytes().to_vec())])
+            .unwrap_or_default();
         if clean_method.is_none() && clean_tool.is_none() {
-            return self.evaluate_with_body(method, host, path_and_query, b"").0;
+            return self
+                .evaluate_with_request(method, host, path_and_query, &headers, b"")
+                .0;
         }
         let eff_method = clean_method.unwrap_or("tools/call");
         let payload = if eff_method == "tools/call" {
@@ -201,7 +262,8 @@ impl CompiledPolicy {
             })
         };
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        self.evaluate_with_body(method, host, path_and_query, &bytes).0
+        self.evaluate_with_request(method, host, path_and_query, &headers, &bytes)
+            .0
     }
 
     /// Evaluate HTTP + optional JSON-RPC MCP payload, returning decision plus optional `(mcp_method, mcp_tool)` audit summary.
@@ -212,6 +274,18 @@ impl CompiledPolicy {
         path_and_query: &str,
         body: &[u8],
     ) -> (PolicyDecision, Option<(String, Option<String>)>) {
+        self.evaluate_with_request(method, host, path_and_query, &[], body)
+    }
+
+    /// Evaluate HTTP + request headers (for AWS `X-Amz-Target`) + optional MCP / AWS payload.
+    pub fn evaluate_with_request(
+        &self,
+        method: &str,
+        host: &str,
+        path_and_query: &str,
+        headers: &[(String, Vec<u8>)],
+        body: &[u8],
+    ) -> (PolicyDecision, Option<(String, Option<String>)>) {
         let method_up = method.to_ascii_uppercase();
         let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
         let path_only = path_and_query
@@ -219,10 +293,30 @@ impl CompiledPolicy {
             .map(|(p, _)| p)
             .unwrap_or(path_and_query);
 
+        let aws_actions = extract_all_aws_actions(headers, path_and_query, body);
+        // Any rule scoped to this host/path that uses `aws_actions` marks the endpoint as AWS-aware.
+        let policy_uses_aws = self
+            .rules
+            .iter()
+            .any(|r| r.is_aws_constrained() && r.matches_host_path(&host_lc, path_only));
+        let safe_read_method = matches!(method_up.as_str(), "GET" | "HEAD");
+
         let http_rules: Vec<&CompiledRule> = self
             .rules
             .iter()
             .filter(|r| r.matches_http(&method_up, &host_lc, path_only))
+            .filter(|r| match (r.effect, r.is_aws_constrained()) {
+                (PolicyEffect::Allow, true) => r.all_aws_actions_match(&aws_actions),
+                (PolicyEffect::Deny, true) => r.any_aws_action_matches(&aws_actions),
+                // A narrow GET/HEAD allow must not smuggle `?Action=<Mutation>` past aws_actions rules.
+                (PolicyEffect::Allow, false) => {
+                    !(policy_uses_aws
+                        && safe_read_method
+                        && !aws_actions.is_empty()
+                        && r.has_narrow_methods())
+                }
+                (PolicyEffect::Deny, false) => true,
+            })
             .collect();
 
         if http_rules
@@ -349,6 +443,7 @@ mod tests {
                 paths: vec!["/user".into(), "/repos/my-org/**".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Deny,
@@ -357,6 +452,7 @@ mod tests {
                 paths: vec!["/repos/my-org/secret-repo/**".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
         ];
         let policy = CompiledPolicy::compile(&rules).unwrap();
@@ -389,6 +485,7 @@ mod tests {
                 paths: vec!["/mcp".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Allow,
@@ -397,6 +494,7 @@ mod tests {
                 paths: vec!["/mcp".into()],
                 mcp_methods: vec!["initialize".into(), "notifications/*".into(), "tools/list".into()],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Allow,
@@ -405,6 +503,7 @@ mod tests {
                 paths: vec!["/mcp".into()],
                 mcp_methods: vec!["tools/call".into()],
                 mcp_tools: vec!["get_*".into(), "list_*".into()],
+                aws_actions: vec![],
             },
         ];
         let policy = CompiledPolicy::compile(&rules).unwrap();
@@ -455,6 +554,7 @@ mod tests {
                 paths: vec!["/mcp".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Deny,
@@ -463,6 +563,7 @@ mod tests {
                 paths: vec!["/mcp".into()],
                 mcp_methods: vec![],
                 mcp_tools: vec!["delete_*".into()],
+                aws_actions: vec![],
             },
         ])
         .unwrap();
