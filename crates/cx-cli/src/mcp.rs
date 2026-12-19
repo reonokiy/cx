@@ -597,6 +597,7 @@ pub async fn cmd_mcp_rule_add(opts: McpRuleAddOpts) -> anyhow::Result<()> {
         paths,
         mcp_methods,
         mcp_tools,
+        aws_actions: vec![],
     };
     let inserted_at = insert_rule_at(&mut spec.rules, rule, opts.at)?;
     let updated = api.update_mcp_server(&profile, &spec.id, &spec).await?;
@@ -707,6 +708,7 @@ fn scope_mcp_rule_for_eval(detail: &McpServerDetail, rule: &PolicyRuleConfig) ->
         },
         mcp_methods: rule.mcp_methods.clone(),
         mcp_tools: rule.mcp_tools.clone(),
+        aws_actions: rule.aws_actions.clone(),
     }
 }
 

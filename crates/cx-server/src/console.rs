@@ -316,6 +316,9 @@ struct ProfileOverview {
     mcp_servers: Vec<McpServerOverview>,
 }
 
+/// `(scope, name)` -> `(updated_at, stored field names)` for every visible DB secret.
+type SecretIndex = HashMap<(SecretScope, String), (i64, Vec<String>)>;
+
 #[derive(Serialize)]
 struct ConsoleContext {
     email: String,
@@ -331,7 +334,7 @@ struct ConsoleContext {
 fn build_slot_statuses(
     secret_fields: &[String],
     secret_bindings: &BTreeMap<String, SecretBinding>,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     can_write_personal: bool,
 ) -> Vec<SecretSlotStatus> {
@@ -346,18 +349,24 @@ fn build_slot_statuses(
         .into_iter()
         .map(|slot| match secret_bindings.get(&slot) {
             Some(SecretBinding::Db { scope, name, field }) => {
-                let updated_at = secret_index.get(&(*scope, name.clone())).copied();
+                let target_field = field.clone().unwrap_or_else(|| slot.clone());
+                let entry = secret_index.get(&(*scope, name.clone()));
+                let updated_at = entry.map(|(ts, _)| *ts);
+                // A multi-field secret only counts as configured for this slot when it
+                // actually holds the targeted field (legacy metadata without fields => true).
+                let configured = entry
+                    .is_some_and(|(_, fields)| fields.is_empty() || fields.contains(&target_field));
                 let can_edit = match scope {
                     SecretScope::Shared => admin,
                     SecretScope::Personal => can_write_personal,
                 };
                 SecretSlotStatus {
-                    field: field.clone().unwrap_or_else(|| slot.clone()),
+                    field: target_field,
                     slot,
                     source: "db".into(),
                     scope: Some(*scope),
                     name: Some(name.clone()),
-                    configured: updated_at.is_some(),
+                    configured,
                     updated_at,
                     can_edit,
                 }
@@ -398,7 +407,7 @@ fn build_slot_statuses(
 
 fn build_secret_statuses(
     platform: &cx_plugin::ResolvedPlatform,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     can_write_personal: bool,
 ) -> Vec<SecretSlotStatus> {
@@ -413,7 +422,7 @@ fn build_secret_statuses(
 
 fn build_mcp_secret_statuses(
     mcp: &ResolvedMcpServer,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     can_write_personal: bool,
 ) -> Vec<SecretSlotStatus> {
@@ -428,7 +437,7 @@ fn build_mcp_secret_statuses(
 
 fn build_mcp_overview(
     mcp: &ResolvedMcpServer,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     can_write_personal: bool,
 ) -> McpServerOverview {
@@ -466,9 +475,9 @@ async fn context(
         .list_secret_metadata(&principal.user.id)
         .await
         .map_err(store_error)?;
-    let secret_index: HashMap<(SecretScope, String), i64> = secret_meta
+    let secret_index: SecretIndex = secret_meta
         .iter()
-        .map(|m| ((m.scope, m.name.clone()), m.updated_at))
+        .map(|m| ((m.scope, m.name.clone()), (m.updated_at, m.fields.clone())))
         .collect();
 
     let shared_secrets: Vec<SecretMeta> = if admin {
@@ -608,7 +617,7 @@ struct ProfileDetail {
 
 fn build_mcp_detail(
     mcp: &ResolvedMcpServer,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     can_write_personal: bool,
 ) -> McpServerDetail {
@@ -628,7 +637,7 @@ fn build_mcp_detail(
 fn build_profile_detail(
     stored: StoredProfile,
     resolved: &ResolvedProfile,
-    secret_index: &HashMap<(SecretScope, String), i64>,
+    secret_index: &SecretIndex,
     admin: bool,
     permitted: bool,
     can_write_personal: bool,
@@ -732,9 +741,9 @@ async fn get_profile(
         .list_secret_metadata(&principal.user.id)
         .await
         .map_err(store_error)?;
-    let secret_index: HashMap<(SecretScope, String), i64> = secret_meta
+    let secret_index: SecretIndex = secret_meta
         .into_iter()
-        .map(|m| ((m.scope, m.name), m.updated_at))
+        .map(|m| ((m.scope, m.name), (m.updated_at, m.fields)))
         .collect();
 
     Ok(Json(build_profile_detail(
@@ -895,7 +904,7 @@ fn normalize_mcp_server_spec(mut spec: McpServerSpec) -> McpServerSpec {
 async fn load_secret_index(
     state: &ControlPlaneState,
     user_id: &str,
-) -> Result<HashMap<(SecretScope, String), i64>, ApiError> {
+) -> Result<SecretIndex, ApiError> {
     let secret_meta = state
         .store
         .list_secret_metadata(user_id)
@@ -903,7 +912,7 @@ async fn load_secret_index(
         .map_err(store_error)?;
     Ok(secret_meta
         .into_iter()
-        .map(|m| ((m.scope, m.name), m.updated_at))
+        .map(|m| ((m.scope, m.name), (m.updated_at, m.fields)))
         .collect())
 }
 
@@ -3149,5 +3158,50 @@ secret = "token"
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["id"], "ops-mcp");
+    }
+
+    #[test]
+    fn slot_configured_is_per_field_for_multi_field_secrets() {
+        use super::{SecretIndex, build_slot_statuses};
+        use cx_plugin::{SecretBinding, SecretScope};
+
+        let db = |field: &str| SecretBinding::Db {
+            scope: SecretScope::Shared,
+            name: "prod/aws".into(),
+            field: Some(field.into()),
+        };
+        let bindings = BTreeMap::from([
+            ("access_key_id".to_string(), db("access_key_id")),
+            ("secret_access_key".to_string(), db("secret_access_key")),
+        ]);
+        let slots = vec!["access_key_id".to_string(), "secret_access_key".to_string()];
+
+        // Only the access key has been saved so far.
+        let mut index = SecretIndex::new();
+        index.insert(
+            (SecretScope::Shared, "prod/aws".into()),
+            (100, vec!["access_key_id".to_string()]),
+        );
+        let st = build_slot_statuses(&slots, &bindings, &index, true, true);
+        assert!(st.iter().find(|s| s.slot == "access_key_id").unwrap().configured);
+        assert!(!st.iter().find(|s| s.slot == "secret_access_key").unwrap().configured);
+
+        // Both fields present.
+        index.insert(
+            (SecretScope::Shared, "prod/aws".into()),
+            (
+                101,
+                vec!["access_key_id".to_string(), "secret_access_key".to_string()],
+            ),
+        );
+        let st = build_slot_statuses(&slots, &bindings, &index, true, true);
+        assert!(st.iter().all(|s| s.configured && s.updated_at == Some(101)));
+
+        // Legacy metadata without field names stays configured; missing secret is unconfigured.
+        index.insert((SecretScope::Shared, "prod/aws".into()), (5, vec![]));
+        let st = build_slot_statuses(&slots, &bindings, &index, true, true);
+        assert!(st.iter().all(|s| s.configured));
+        let st = build_slot_statuses(&slots, &bindings, &SecretIndex::new(), true, true);
+        assert!(st.iter().all(|s| !s.configured));
     }
 }

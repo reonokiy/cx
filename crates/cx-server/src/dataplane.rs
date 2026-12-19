@@ -37,6 +37,7 @@ struct L7Owner<'a> {
     id: &'a str,
     policy: &'a CompiledPolicy,
     secret_bindings: &'a BTreeMap<String, SecretBinding>,
+    optional_secret_fields: &'a [String],
     injectors: &'a [Arc<dyn AuthInjector>],
     allow_insecure_http: bool,
 }
@@ -86,39 +87,71 @@ impl DataPlaneHandler {
     async fn resolve_secret_map(
         &self,
         bindings: &BTreeMap<String, SecretBinding>,
+        optional_fields: &[String],
         owner_user_id: &str,
     ) -> Result<ResolvedSecretMap, String> {
         let mut out = BTreeMap::new();
+        // Decrypted DB secret maps cached per `(scope, name)` for the duration of this call.
+        let mut db_cache: BTreeMap<(String, String), BTreeMap<String, SecretString>> =
+            BTreeMap::new();
         for (field, binding) in bindings {
-            let val = match binding {
-                SecretBinding::Env { var } => {
-                    let v = std::env::var(var)
-                        .map_err(|_| format!("missing environment secret '{var}'"))?;
-                    SecretString::from(v)
+            let resolved: Result<SecretString, String> = async {
+                Ok(match binding {
+                    SecretBinding::Env { var } => {
+                        let v = std::env::var(var)
+                            .map_err(|_| format!("missing environment secret '{var}'"))?;
+                        SecretString::from(v)
+                    }
+                    SecretBinding::Inline { value } => SecretString::from(value.clone()),
+                    SecretBinding::Db {
+                        scope,
+                        name,
+                        field: db_field,
+                    } => {
+                        let key_name = db_field.as_deref().unwrap_or(field.as_str());
+                        let (scope_str, owner) = match scope {
+                            SecretScope::Shared => ("shared", None),
+                            SecretScope::Personal => ("personal", Some(owner_user_id)),
+                        };
+                        let cache_key = (scope_str.to_string(), name.clone());
+                        if !db_cache.contains_key(&cache_key) {
+                            let map = self
+                                .store
+                                .get_encrypted_secret(name, scope_str, owner)
+                                .await
+                                .map_err(|e| {
+                                    format!("failed decrypting {scope_str} secret '{name}': {e}")
+                                })?
+                                .ok_or_else(|| {
+                                    format!("{scope_str} secret '{name}' not found in DB")
+                                })?;
+                            db_cache.insert(cache_key.clone(), map);
+                        }
+                        db_cache[&cache_key].get(key_name).cloned().ok_or_else(|| {
+                            format!("field '{key_name}' missing in {scope_str} secret '{name}'")
+                        })?
+                    }
+                })
+            }
+            .await;
+            match resolved {
+                Ok(val) => {
+                    out.insert(field.clone(), val);
                 }
-                SecretBinding::Inline { value } => SecretString::from(value.clone()),
-                SecretBinding::Db {
-                    scope,
-                    name,
-                    field: db_field,
-                } => {
-                    let key_name = db_field.as_deref().unwrap_or(field.as_str());
-                    let (scope_str, owner) = match scope {
-                        SecretScope::Shared => ("shared", None),
-                        SecretScope::Personal => ("personal", Some(owner_user_id)),
-                    };
-                    let map = self
-                        .store
-                        .get_encrypted_secret(name, scope_str, owner)
-                        .await
-                        .map_err(|e| format!("failed decrypting {scope_str} secret '{name}': {e}"))?
-                        .ok_or_else(|| format!("{scope_str} secret '{name}' not found in DB"))?;
-                    map.get(key_name).cloned().ok_or_else(|| {
-                        format!("field '{key_name}' missing in {scope_str} secret '{name}'")
-                    })?
-                }
-            };
-            out.insert(field.clone(), val);
+                // Optional fields (e.g. STS `session_token`) are skipped when unavailable.
+                Err(_) if optional_fields.contains(field) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Optional fields that live inside an already-loaded DB secret map are picked up
+        // automatically so they are used for signing *and* scrubbed from responses.
+        for opt in optional_fields {
+            if out.contains_key(opt) {
+                continue;
+            }
+            if let Some(v) = db_cache.values().find_map(|m| m.get(opt)) {
+                out.insert(opt.clone(), v.clone());
+            }
         }
         Ok(out)
     }
@@ -275,6 +308,7 @@ impl TunnelHandler for DataPlaneHandler {
                 id: &m.id,
                 policy: &m.policy,
                 secret_bindings: &m.secret_bindings,
+                optional_secret_fields: &[],
                 injectors: &m.injectors,
                 allow_insecure_http: m.spec.allow_insecure_http,
             },
@@ -282,6 +316,7 @@ impl TunnelHandler for DataPlaneHandler {
                 id: &p.id,
                 policy: &p.policy,
                 secret_bindings: &p.secret_bindings,
+                optional_secret_fields: &p.optional_secret_fields,
                 injectors: &p.injectors,
                 allow_insecure_http: p.injectors.iter().any(|inj| {
                     inj.allowed_schemes()
@@ -374,10 +409,11 @@ impl TunnelHandler for DataPlaneHandler {
         }
 
         // Full L7 + read-only JSON-RPC MCP policy check
-        let (policy_decision, mcp_audit) = owner.policy.evaluate_with_body(
+        let (policy_decision, mcp_audit) = owner.policy.evaluate_with_request(
             &meta.method,
             &meta.host,
             &meta.path_and_query,
+            &meta.headers,
             &req_body,
         );
         if let PolicyDecision::Deny(reason) = policy_decision {
@@ -420,8 +456,44 @@ impl TunnelHandler for DataPlaneHandler {
                 .collect();
 
             if !matching_injectors.is_empty() {
+                // AWS SigV4 re-signing needs the plain (de-chunked) body and its SHA-256.
+                let needs_sigv4 = matching_injectors.iter().any(|inj| inj.is_aws_sigv4());
+                let mut body_hash: Option<String> = None;
+                if needs_sigv4 {
+                    match cx_plugin::sigv4::normalize_aws_streaming_body(
+                        &mut upstream_req.headers,
+                        &req_body,
+                    ) {
+                        Ok(Some(decoded)) => req_body = decoded,
+                        Ok(None) => {}
+                        Err(e) => {
+                            let msg = e.to_string();
+                            self.record_l7_audit(
+                                &session,
+                                owner.id,
+                                &meta,
+                                mcp_audit.as_ref(),
+                                effective_route_tier,
+                                Some(400),
+                                "deny",
+                                Some(msg.clone()),
+                                started,
+                            )
+                            .await;
+                            let _ = write_l7_error(&mut send, 400, "MALFORMED_AWS_PAYLOAD", &msg)
+                                .await;
+                            return;
+                        }
+                    }
+                    body_hash = Some(cx_plugin::sigv4::sha256_hex(&req_body));
+                }
+
                 let secret_map = match self
-                    .resolve_secret_map(owner.secret_bindings, &session.claims.uid)
+                    .resolve_secret_map(
+                        owner.secret_bindings,
+                        owner.optional_secret_fields,
+                        &session.claims.uid,
+                    )
                     .await
                 {
                     Ok(m) => m,
@@ -450,6 +522,7 @@ impl TunnelHandler for DataPlaneHandler {
                     .unwrap_or(&empty_hashes);
                 let ctx = InjectionContext {
                     allowed_vk_hashes: target_vk_hashes,
+                    body_sha256: body_hash.as_deref(),
                 };
 
                 for inj in matching_injectors {

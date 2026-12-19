@@ -1,0 +1,204 @@
+id = "aws"
+name = "AWS"
+icon = "aws"
+version = "1.0.0"
+description = "AWS CLI (aws), SDKs & S3 (SigV4 re-signing)"
+
+[virtual_key]
+format = "random"
+prefix = "AKIACX"
+length = 16
+charset = "upper_alnum"
+
+[params]
+region = { default = "us-east-1", label = "默认区域 (Region)", description = "默认 AWS Region（例如 us-east-1、ap-northeast-1）；客户端亦可通过 --region 访问已授权域名" }
+
+[env]
+AWS_ACCESS_KEY_ID = "{{virtual_key}}"
+AWS_SECRET_ACCESS_KEY = "cx-virtual-secret-do-not-use-directly"
+AWS_DEFAULT_REGION = "{{region}}"
+AWS_REGION = "{{region}}"
+AWS_EC2_METADATA_DISABLED = "true"
+
+[[inject]]
+id = "aws-sigv4"
+mode = "aws_sigv4"
+access_key_secret = "access_key_id"
+secret = "secret_access_key"
+session_token_secret = "session_token"
+hosts = [
+    "sts.{{region}}.amazonaws.com",
+    "s3.{{region}}.amazonaws.com",
+    "ec2.{{region}}.amazonaws.com",
+    "iam.{{region}}.amazonaws.com",
+    "ecr.{{region}}.amazonaws.com",
+    "ecs.{{region}}.amazonaws.com",
+    "eks.{{region}}.amazonaws.com",
+    "lambda.{{region}}.amazonaws.com",
+    "dynamodb.{{region}}.amazonaws.com",
+    "sqs.{{region}}.amazonaws.com",
+    "sns.{{region}}.amazonaws.com",
+    "kms.{{region}}.amazonaws.com",
+    "ssm.{{region}}.amazonaws.com",
+    "secretsmanager.{{region}}.amazonaws.com",
+    "logs.{{region}}.amazonaws.com",
+    "monitoring.{{region}}.amazonaws.com",
+    "cloudformation.{{region}}.amazonaws.com",
+    "rds.{{region}}.amazonaws.com",
+    "bedrock.{{region}}.amazonaws.com",
+    "bedrock-runtime.{{region}}.amazonaws.com",
+    "sagemaker.{{region}}.amazonaws.com",
+    "athena.{{region}}.amazonaws.com",
+    "glue.{{region}}.amazonaws.com",
+    "kinesis.{{region}}.amazonaws.com",
+    "states.{{region}}.amazonaws.com",
+    "events.{{region}}.amazonaws.com",
+    "autoscaling.{{region}}.amazonaws.com",
+    "elasticloadbalancing.{{region}}.amazonaws.com",
+    "apigateway.{{region}}.amazonaws.com",
+    "cloudtrail.{{region}}.amazonaws.com",
+    "config.{{region}}.amazonaws.com",
+    "sts.amazonaws.com",
+    "iam.amazonaws.com",
+    "s3.amazonaws.com",
+    "organizations.amazonaws.com",
+    "route53.amazonaws.com",
+    "cloudfront.amazonaws.com",
+    "ce.us-east-1.amazonaws.com",
+]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = [
+    "sts.{{region}}.amazonaws.com",
+    "s3.{{region}}.amazonaws.com",
+    "ec2.{{region}}.amazonaws.com",
+    "iam.{{region}}.amazonaws.com",
+    "ecr.{{region}}.amazonaws.com",
+    "ecs.{{region}}.amazonaws.com",
+    "eks.{{region}}.amazonaws.com",
+    "lambda.{{region}}.amazonaws.com",
+    "dynamodb.{{region}}.amazonaws.com",
+    "sqs.{{region}}.amazonaws.com",
+    "sns.{{region}}.amazonaws.com",
+    "kms.{{region}}.amazonaws.com",
+    "ssm.{{region}}.amazonaws.com",
+    "secretsmanager.{{region}}.amazonaws.com",
+    "logs.{{region}}.amazonaws.com",
+    "monitoring.{{region}}.amazonaws.com",
+    "cloudformation.{{region}}.amazonaws.com",
+    "rds.{{region}}.amazonaws.com",
+    "bedrock.{{region}}.amazonaws.com",
+    "bedrock-runtime.{{region}}.amazonaws.com",
+    "sagemaker.{{region}}.amazonaws.com",
+    "athena.{{region}}.amazonaws.com",
+    "glue.{{region}}.amazonaws.com",
+    "kinesis.{{region}}.amazonaws.com",
+    "states.{{region}}.amazonaws.com",
+    "events.{{region}}.amazonaws.com",
+    "autoscaling.{{region}}.amazonaws.com",
+    "elasticloadbalancing.{{region}}.amazonaws.com",
+    "apigateway.{{region}}.amazonaws.com",
+    "cloudtrail.{{region}}.amazonaws.com",
+    "config.{{region}}.amazonaws.com",
+    "sts.amazonaws.com",
+    "iam.amazonaws.com",
+    "s3.amazonaws.com",
+    "organizations.amazonaws.com",
+    "route53.amazonaws.com",
+    "cloudfront.amazonaws.com",
+    "ce.us-east-1.amazonaws.com",
+]
+paths = ["/**"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["POST"]
+hosts = [
+    "sts.{{region}}.amazonaws.com",
+    "s3.{{region}}.amazonaws.com",
+    "ec2.{{region}}.amazonaws.com",
+    "iam.{{region}}.amazonaws.com",
+    "ecr.{{region}}.amazonaws.com",
+    "ecs.{{region}}.amazonaws.com",
+    "eks.{{region}}.amazonaws.com",
+    "lambda.{{region}}.amazonaws.com",
+    "dynamodb.{{region}}.amazonaws.com",
+    "sqs.{{region}}.amazonaws.com",
+    "sns.{{region}}.amazonaws.com",
+    "kms.{{region}}.amazonaws.com",
+    "ssm.{{region}}.amazonaws.com",
+    "secretsmanager.{{region}}.amazonaws.com",
+    "logs.{{region}}.amazonaws.com",
+    "monitoring.{{region}}.amazonaws.com",
+    "cloudformation.{{region}}.amazonaws.com",
+    "rds.{{region}}.amazonaws.com",
+    "bedrock.{{region}}.amazonaws.com",
+    "bedrock-runtime.{{region}}.amazonaws.com",
+    "sagemaker.{{region}}.amazonaws.com",
+    "athena.{{region}}.amazonaws.com",
+    "glue.{{region}}.amazonaws.com",
+    "kinesis.{{region}}.amazonaws.com",
+    "states.{{region}}.amazonaws.com",
+    "events.{{region}}.amazonaws.com",
+    "autoscaling.{{region}}.amazonaws.com",
+    "elasticloadbalancing.{{region}}.amazonaws.com",
+    "apigateway.{{region}}.amazonaws.com",
+    "cloudtrail.{{region}}.amazonaws.com",
+    "config.{{region}}.amazonaws.com",
+    "sts.amazonaws.com",
+    "iam.amazonaws.com",
+    "s3.amazonaws.com",
+    "organizations.amazonaws.com",
+    "route53.amazonaws.com",
+    "cloudfront.amazonaws.com",
+    "ce.us-east-1.amazonaws.com",
+]
+paths = ["/**"]
+aws_actions = ["Get*", "List*", "Describe*", "BatchGet*", "Head*", "Query", "Scan", "Select*", "Lookup*", "Check*", "Verify*", "Validate*", "Simulate*", "Decode*", "Test*", "Search*", "Count*", "Filter*"]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = [
+    "sts.{{region}}.amazonaws.com",
+    "s3.{{region}}.amazonaws.com",
+    "ec2.{{region}}.amazonaws.com",
+    "iam.{{region}}.amazonaws.com",
+    "ecr.{{region}}.amazonaws.com",
+    "ecs.{{region}}.amazonaws.com",
+    "eks.{{region}}.amazonaws.com",
+    "lambda.{{region}}.amazonaws.com",
+    "dynamodb.{{region}}.amazonaws.com",
+    "sqs.{{region}}.amazonaws.com",
+    "sns.{{region}}.amazonaws.com",
+    "kms.{{region}}.amazonaws.com",
+    "ssm.{{region}}.amazonaws.com",
+    "secretsmanager.{{region}}.amazonaws.com",
+    "logs.{{region}}.amazonaws.com",
+    "monitoring.{{region}}.amazonaws.com",
+    "cloudformation.{{region}}.amazonaws.com",
+    "rds.{{region}}.amazonaws.com",
+    "bedrock.{{region}}.amazonaws.com",
+    "bedrock-runtime.{{region}}.amazonaws.com",
+    "sagemaker.{{region}}.amazonaws.com",
+    "athena.{{region}}.amazonaws.com",
+    "glue.{{region}}.amazonaws.com",
+    "kinesis.{{region}}.amazonaws.com",
+    "states.{{region}}.amazonaws.com",
+    "events.{{region}}.amazonaws.com",
+    "autoscaling.{{region}}.amazonaws.com",
+    "elasticloadbalancing.{{region}}.amazonaws.com",
+    "apigateway.{{region}}.amazonaws.com",
+    "cloudtrail.{{region}}.amazonaws.com",
+    "config.{{region}}.amazonaws.com",
+    "sts.amazonaws.com",
+    "iam.amazonaws.com",
+    "s3.amazonaws.com",
+    "organizations.amazonaws.com",
+    "route53.amazonaws.com",
+    "cloudfront.amazonaws.com",
+    "ce.us-east-1.amazonaws.com",
+]
+paths = ["/**"]

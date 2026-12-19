@@ -3,6 +3,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod policy;
 pub mod registry;
+pub mod sigv4;
 pub mod validator;
 
 pub use injector::{

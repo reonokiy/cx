@@ -10,6 +10,8 @@ pub const BUILTIN_FORGEJO_TOML: &str = include_str!("../../../providers/forgejo.
 pub const BUILTIN_HUGGINGFACE_TOML: &str = include_str!("../../../providers/huggingface.toml");
 pub const BUILTIN_MCP_HTTP_TOML: &str = include_str!("../../../providers/mcp-http.toml");
 pub const BUILTIN_GENERIC_HTTP_TOML: &str = include_str!("../../../providers/generic-http.toml");
+pub const BUILTIN_AWS_TOML: &str = include_str!("../../../providers/aws.toml");
+pub const BUILTIN_S3_TOML: &str = include_str!("../../../providers/s3.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +204,7 @@ pub enum InjectMode {
     Bearer,
     Basic,
     Header,
+    AwsSigv4,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,7 +232,78 @@ pub struct InjectRuleConfig {
     #[serde(default)]
     pub expected_username: Option<String>,
     /// Secret field key referenced in Profile's `[secret]` section (e.g. `token`, `api_key`).
+    /// For `mode = "aws_sigv4"` this is the secret access key field (default `secret_access_key`).
+    #[serde(default)]
     pub secret: String,
+    /// `aws_sigv4`: secret field holding the real access key id (default `access_key_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_secret: Option<String>,
+    /// `aws_sigv4`: optional secret field holding an STS session token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token_secret: Option<String>,
+    /// `aws_sigv4`: optional signing region override (otherwise taken from the client's credential scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// `aws_sigv4`: optional signing service override (otherwise taken from the client's credential scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+impl InjectRuleConfig {
+    /// Effective secret field holding the primary secret (secret access key for SigV4).
+    pub fn effective_secret_field(&self) -> String {
+        if self.secret.trim().is_empty() && self.mode == InjectMode::AwsSigv4 {
+            "secret_access_key".to_string()
+        } else {
+            self.secret.clone()
+        }
+    }
+
+    /// Effective access-key secret field for `aws_sigv4`.
+    pub fn effective_access_key_field(&self) -> String {
+        self.access_key_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("access_key_id")
+            .to_string()
+    }
+
+    /// Secret fields that MUST be resolvable for this injector.
+    pub fn required_secret_fields(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self.mode {
+            InjectMode::AwsSigv4 => {
+                out.push(self.effective_access_key_field());
+                let sec = self.effective_secret_field();
+                if !out.contains(&sec) {
+                    out.push(sec);
+                }
+            }
+            _ => {
+                if !self.secret.is_empty() {
+                    out.push(self.secret.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Secret fields that are used when present but never required.
+    pub fn optional_secret_fields(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.mode == InjectMode::AwsSigv4 {
+            if let Some(tok) = self
+                .session_token_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(tok.to_string());
+            }
+        }
+        out
+    }
 }
 
 fn default_https_schemes() -> Vec<String> {
@@ -265,6 +339,8 @@ pub struct PolicyRuleConfig {
     pub mcp_methods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aws_actions: Vec<String>,
 }
 
 fn default_wildcard_methods() -> Vec<String> {
@@ -353,6 +429,7 @@ pub fn build_mcp_preset_rules(
                 paths: exact_paths.clone(),
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Allow,
@@ -371,6 +448,7 @@ pub fn build_mcp_preset_rules(
                     "logging/setLevel".into(),
                 ],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
         ]),
         "readonly" => Ok(vec![
@@ -381,6 +459,7 @@ pub fn build_mcp_preset_rules(
                 paths: exact_paths.clone(),
                 mcp_methods: vec![],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Allow,
@@ -401,6 +480,7 @@ pub fn build_mcp_preset_rules(
                     "logging/setLevel".into(),
                 ],
                 mcp_tools: vec![],
+                aws_actions: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Allow,
@@ -424,6 +504,7 @@ pub fn build_mcp_preset_rules(
                     "status*".into(),
                     "whoami*".into(),
                 ],
+                aws_actions: vec![],
             },
         ]),
         "full" => Ok(vec![PolicyRuleConfig {
@@ -433,6 +514,7 @@ pub fn build_mcp_preset_rules(
             paths: full_paths,
             mcp_methods: vec![],
             mcp_tools: vec![],
+                aws_actions: vec![],
         }]),
         other => Err(format!("unknown MCP policy preset '{other}'")),
     }

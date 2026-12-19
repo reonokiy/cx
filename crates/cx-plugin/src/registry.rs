@@ -14,10 +14,10 @@ use thiserror::Error;
 use tracing::info;
 
 use crate::injector::{
-    AuthInjector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
+    AuthInjector, AwsSigV4Injector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
 };
 use crate::manifest::{
-    BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
+    BUILTIN_AWS_TOML, BUILTIN_S3_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
     BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML, BUILTIN_OPENAI_TOML, FileRuleTemplate,
     InjectMode, InjectRuleConfig, McpAuthMode, McpEndpointTemplate, McpServerSpec,
     PolicyRuleConfig, ProviderManifest, build_mcp_preset_rules, render_client_template,
@@ -257,6 +257,8 @@ pub struct ResolvedPlatform {
     pub resolved_params: BTreeMap<String, String>,
     pub secret_bindings: BTreeMap<String, SecretBinding>,
     pub secret_fields: Vec<String>,
+    /// Secret fields used when present (e.g. STS `session_token`) but never required.
+    pub optional_secret_fields: Vec<String>,
     pub virtual_key: VirtualKeySpec,
     pub available_inject_hosts: Vec<String>,
     pub inject_hosts: Vec<String>,
@@ -625,8 +627,10 @@ impl ProviderRegistry {
         let mut secret_fields = Vec::new();
         let mut default_inject_hosts = Vec::new();
         for inj in &manifest.inject {
-            if !inj.secret.is_empty() && !secret_fields.contains(&inj.secret) {
-                secret_fields.push(inj.secret.clone());
+            for f in inj.required_secret_fields() {
+                if !secret_fields.contains(&f) {
+                    secret_fields.push(f);
+                }
             }
             for h in &inj.hosts {
                 let rendered = render_params(h, &defaults);
@@ -755,13 +759,23 @@ impl ProviderRegistry {
             let rendered_header = render_params(&inj.header, &host_rule_params);
             validate_http_header_name(&rendered_header)?;
 
-            if inj.secret.trim().is_empty()
-                || inj.secret.len() > 64
-                || !inj
-                    .secret
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            for field in inj
+                .required_secret_fields()
+                .into_iter()
+                .chain(inj.optional_secret_fields())
             {
+                if field.trim().is_empty()
+                    || field.len() > 64
+                    || !field
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "invalid secret field name '{field}' on injector '{inj_id}'"
+                    )));
+                }
+            }
+            if inj.mode != InjectMode::AwsSigv4 && inj.secret.trim().is_empty() {
                 return Err(PluginError::InvalidManifest(format!(
                     "invalid secret field name '{}' on injector '{inj_id}'",
                     inj.secret
@@ -1423,6 +1437,7 @@ impl ProviderRegistry {
                 paths,
                 mcp_methods: raw_rule.mcp_methods.clone(),
                 mcp_tools: raw_rule.mcp_tools.clone(),
+                aws_actions: vec![],
             });
         }
 
@@ -1509,9 +1524,17 @@ impl ProviderRegistry {
         let mut seen_inject = BTreeSet::new();
         let mut provider_inject_hosts = Vec::new();
         let mut secret_fields = Vec::new();
+        let mut optional_secret_fields: Vec<String> = Vec::new();
         for inj in &manifest.inject {
-            if !inj.secret.is_empty() && !secret_fields.contains(&inj.secret) {
-                secret_fields.push(inj.secret.clone());
+            for f in inj.required_secret_fields() {
+                if !secret_fields.contains(&f) {
+                    secret_fields.push(f);
+                }
+            }
+            for f in inj.optional_secret_fields() {
+                if !optional_secret_fields.contains(&f) && !secret_fields.contains(&f) {
+                    optional_secret_fields.push(f);
+                }
             }
             for h in &inj.hosts {
                 let validated = self
@@ -1637,6 +1660,7 @@ impl ProviderRegistry {
             resolved_params,
             secret_bindings: spec.secrets.clone(),
             secret_fields,
+            optional_secret_fields,
             virtual_key,
             available_inject_hosts,
             inject_hosts,
@@ -1668,6 +1692,8 @@ impl ProviderRegistry {
                 ("builtin:huggingface.toml", BUILTIN_HUGGINGFACE_TOML),
                 ("builtin:mcp-http.toml", BUILTIN_MCP_HTTP_TOML),
                 ("builtin:generic-http.toml", BUILTIN_GENERIC_HTTP_TOML),
+                ("builtin:aws.toml", BUILTIN_AWS_TOML),
+                ("builtin:s3.toml", BUILTIN_S3_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
                 base.insert(m.id.clone(), (m, ProviderSource::Builtin));
@@ -2106,6 +2132,7 @@ fn render_policy_rule(
             .iter()
             .map(|t| render_params(t, params))
             .collect(),
+        aws_actions: rule.aws_actions.clone(),
     }
 }
 
@@ -2154,7 +2181,36 @@ fn build_injector(
     let header = render_params(&cfg.header, params);
     validate_http_header_name(&header)?;
 
+    if cfg.mode != InjectMode::AwsSigv4 && cfg.secret.trim().is_empty() {
+        return Err(PluginError::InvalidManifest(format!(
+            "injector '{id}' requires a non-empty `secret` field"
+        )));
+    }
+
     match cfg.mode {
+        InjectMode::AwsSigv4 => Ok(Arc::new(AwsSigV4Injector {
+            id,
+            hosts,
+            schemes,
+            access_key_field: cfg.effective_access_key_field(),
+            secret_key_field: cfg.effective_secret_field(),
+            session_token_field: cfg
+                .session_token_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            region_override: cfg
+                .region
+                .as_deref()
+                .map(|r| render_params(r, params))
+                .filter(|r| !r.trim().is_empty()),
+            service_override: cfg
+                .service
+                .as_deref()
+                .map(|r| render_params(r, params))
+                .filter(|r| !r.trim().is_empty()),
+        })),
         InjectMode::Bearer => Ok(Arc::new(BearerHeaderInjector {
             id,
             hosts,
@@ -2314,6 +2370,7 @@ mod tests {
         let gh_hashes = vec![hash_secret_hex(&vks["github"])];
         let ctx = InjectionContext {
             allowed_vk_hashes: &gh_hashes,
+            body_sha256: None,
         };
         let secrets = BTreeMap::from([(
             "token".into(),
@@ -2758,6 +2815,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
         let fj_hashes = vec![hash_secret_hex(fj_vk)];
         let ctx = InjectionContext {
             allowed_vk_hashes: &fj_hashes,
+            body_sha256: None,
         };
         let secrets = BTreeMap::from([(
             "token".into(),
@@ -3310,6 +3368,7 @@ value = { token = "{{virtual_key}}" }
         let hashes = vec![hash_secret_hex(hf_vk)];
         let ctx = InjectionContext {
             allowed_vk_hashes: &hashes,
+            body_sha256: None,
         };
         let secrets = BTreeMap::from([(
             "token".into(),
@@ -3689,7 +3748,7 @@ paths = ["/**"]
 
         // reload() preserves custom providers
         let count = reg.reload().unwrap();
-        assert_eq!(count, 8); // 6 builtins + file-svc + custom-git
+        assert_eq!(count, 10); // 8 builtins + file-svc + custom-git
         assert!(
             reg.list_provider_catalog()
                 .iter()
@@ -3775,6 +3834,7 @@ secret = "token"
         let hashes_a = vec![hash_secret_hex(&vks["gl-a"])];
         let ctx_a = InjectionContext {
             allowed_vk_hashes: &hashes_a,
+            body_sha256: None,
         };
         let secrets_a = BTreeMap::from([(
             "token".into(),
@@ -3985,6 +4045,7 @@ url = "https://evil.example.org/mcp"
                             paths: vec![],
                             mcp_methods: vec!["tools/call".into()],
                             mcp_tools: vec!["send_*".into()],
+                            aws_actions: vec![],
                         }],
                         allow_insecure_http: false,
                     },
@@ -4129,10 +4190,208 @@ url = "https://evil.example.org/mcp"
                     paths: vec!["/docs/**".into()],
                     mcp_methods: vec![],
                     mcp_tools: vec![],
+                    aws_actions: vec![],
                 }],
                 allow_insecure_http: false,
             }],
         });
         assert!(matches!(escape_path, Err(PluginError::InvalidManifest(_))));
+    }
+
+    fn aws_profile(
+        reg: &ProviderRegistry,
+        provider: &str,
+        preset: &str,
+        params: BTreeMap<String, String>,
+    ) -> ResolvedProfile {
+        reg.resolve_profile(&ProfileSpec {
+            name: format!("{provider}-prof"),
+            description: String::new(),
+            allowed_groups: vec!["ops".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
+            platforms: vec![PlatformSpec {
+                id: provider.into(),
+                provider_id: provider.into(),
+                params,
+                secrets: BTreeMap::new(),
+                virtual_key_override: None,
+                preset: Some(preset.into()),
+                rules: vec![],
+                routing: PlatformRoutingOverride::default(),
+                allow_insecure_http: false,
+            }],
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn aws_provider_resolves_sigv4_injector_secrets_and_readonly_policy() {
+        use crate::PolicyDecision;
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let entry = reg
+            .list_provider_catalog()
+            .into_iter()
+            .find(|p| p.id == "aws")
+            .expect("aws builtin");
+        assert_eq!(entry.secret_fields, vec!["access_key_id", "secret_access_key"]);
+
+        let profile = aws_profile(&reg, "aws", "readonly", BTreeMap::new());
+        let p = &profile.platforms["aws"];
+        assert_eq!(p.secret_fields, vec!["access_key_id", "secret_access_key"]);
+        assert_eq!(p.optional_secret_fields, vec!["session_token"]);
+        assert_eq!(p.injectors.len(), 1);
+        assert!(p.injectors[0].is_aws_sigv4());
+        assert!(p.matches_inject_host("sts.amazonaws.com"));
+        assert!(p.matches_inject_host("ec2.us-east-1.amazonaws.com"));
+        assert!(!p.matches_inject_host("ec2.eu-west-1.amazonaws.com"));
+        assert!(!p.matches_inject_host("abc.execute-api.us-east-1.amazonaws.com"));
+        assert!(!p.matches_inject_host("bucket.s3.us-east-1.amazonaws.com"));
+        assert!(!p.matches_inject_host("abc.execute-api.us-east-1.amazonaws.com"));
+        assert!(!p.matches_inject_host("bucket.s3.us-east-1.amazonaws.com"));
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        assert!(vks["aws"].starts_with("AKIACX"));
+        assert_eq!(vks["aws"].len(), 22);
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["AWS_ACCESS_KEY_ID"], vks["aws"]);
+        assert_eq!(launch.env_inject["AWS_REGION"], "us-east-1");
+
+        let h = "sts.amazonaws.com";
+        let form = vec![(
+            "content-type".to_string(),
+            b"application/x-www-form-urlencoded".to_vec(),
+        )];
+        let eval = |m: &str, path: &str, body: &[u8]| {
+            p.policy.evaluate_with_request(m, h, path, &form, body).0
+        };
+        assert_eq!(
+            eval("POST", "/", b"Action=GetCallerIdentity&Version=2011-06-15"),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            eval("POST", "/", b"Action=TerminateInstances&Version=1"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(eval("POST", "/", b""), PolicyDecision::Deny(_)));
+        assert_eq!(eval("GET", "/my-bucket?list-type=2", b""), PolicyDecision::Allow);
+        assert!(matches!(
+            eval("GET", "/?Action=TerminateInstances", b""),
+            PolicyDecision::Deny(_)
+        ));
+        // Mixed query + body actions cannot smuggle a mutation.
+        assert!(matches!(
+            eval("POST", "/?Action=ListUsers", b"Action=DeleteUser"),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(eval("PUT", "/b/k", b"x"), PolicyDecision::Deny(_)));
+        // JSON X-Amz-Target (DynamoDB) is classified by action.
+        let ddb = |t: &str| {
+            p.policy
+                .evaluate_with_request(
+                    "POST",
+                    h,
+                    "/",
+                    &[("x-amz-target".to_string(), t.as_bytes().to_vec())],
+                    b"{\"TableName\":\"t\"}",
+                )
+                .0
+        };
+        assert_eq!(ddb("DynamoDB_20120810.Scan"), PolicyDecision::Allow);
+        assert!(matches!(ddb("DynamoDB_20120810.DeleteTable"), PolicyDecision::Deny(_)));
+
+        let full = aws_profile(&reg, "aws", "full", BTreeMap::new());
+        assert_eq!(
+            full.platforms["aws"]
+                .policy
+                .evaluate_with_request("POST", h, "/", &form, b"Action=TerminateInstances")
+                .0,
+            PolicyDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_provider_resolves_custom_endpoint() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let params = BTreeMap::from([("host".to_string(), "minio.corp.example.com".to_string())]);
+        let profile = aws_profile(&reg, "s3", "readonly", params);
+        let p = &profile.platforms["s3"];
+        assert_eq!(p.secret_fields, vec!["access_key_id", "secret_access_key"]);
+        assert_eq!(p.optional_secret_fields, vec!["session_token"]);
+        assert!(p.matches_inject_host("minio.corp.example.com"));
+        assert!(p.injectors[0].is_aws_sigv4());
+        assert!(!p.injectors[0].allowed_hosts().is_empty());
+        let vks = profile.generate_ephemeral_virtual_keys();
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(
+            launch.env_inject["AWS_ENDPOINT_URL_S3"],
+            "https://minio.corp.example.com"
+        );
+        assert_eq!(launch.env_inject["AWS_REGION"], "auto");
+        assert_eq!(
+            p.policy
+                .evaluate("GET", "minio.corp.example.com", "/b?list-type=2"),
+            crate::PolicyDecision::Allow
+        );
+        assert!(matches!(
+            p.policy.evaluate("PUT", "minio.corp.example.com", "/b/k"),
+            crate::PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn aws_injector_end_to_end_via_registry() {
+        use cx_crypto::hash_secret_hex;
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let profile = aws_profile(&reg, "aws", "full", BTreeMap::new());
+        let p = &profile.platforms["aws"];
+        let vk = "AKIACXTESTVK0000";
+        let hashes = vec![hash_secret_hex(vk)];
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &hashes,
+            body_sha256: None,
+        };
+        let secrets: crate::ResolvedSecretMap = BTreeMap::from([
+            ("access_key_id".to_string(), SecretString::from("AKIAREAL")),
+            ("secret_access_key".to_string(), SecretString::from("realsecret")),
+            ("session_token".to_string(), SecretString::from("tok")),
+        ]);
+        let mut req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "sts.amazonaws.com".into(),
+            port: 443,
+            path_and_query: "/?Action=GetCallerIdentity&Version=2011-06-15".into(),
+            headers: vec![
+                ("host".into(), b"sts.amazonaws.com".to_vec()),
+                ("x-amz-date".into(), b"20240101T000000Z".to_vec()),
+                (
+                    "authorization".into(),
+                    format!(
+                        "AWS4-HMAC-SHA256 Credential={vk}/20240101/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=00"
+                    )
+                    .into_bytes(),
+                ),
+            ],
+        };
+        let out = p.injectors[0].inject(&mut req, &ctx, &secrets).await.unwrap();
+        assert_eq!(out, InjectionOutcome::Injected);
+        let auth = req
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+            .unwrap();
+        assert!(auth.contains("Credential=AKIAREAL/20240101/us-east-1/sts/aws4_request"));
+        assert!(auth.contains("x-amz-security-token"));
+        assert!(!auth.contains(vk));
+
+        // Missing real secret field is an explicit error.
+        let mut req2 = req.clone();
+        let missing: crate::ResolvedSecretMap =
+            BTreeMap::from([("access_key_id".to_string(), SecretString::from("AKIAREAL"))]);
+        assert!(p.injectors[0].inject(&mut req2, &ctx, &missing).await.is_err());
     }
 }

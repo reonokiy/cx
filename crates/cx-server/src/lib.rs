@@ -130,6 +130,7 @@ async fn seed_dev_profile_if_empty(store: &Arc<dyn ServerStore>) -> anyhow::Resu
                     paths: vec!["/repos/example/internal/**".into()],
                     mcp_methods: vec![],
                     mcp_tools: vec![],
+                    aws_actions: vec![],
                 }],
                 routing: PlatformRoutingOverride::default(),
                 allow_insecure_http: false,
