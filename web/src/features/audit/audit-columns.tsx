@@ -91,6 +91,18 @@ export function createAuditColumns(
             {ev.http_path && (
               <p className="truncate font-mono text-xs text-muted-foreground">
                 {ev.http_path}
+                {ev.mcp_method && (
+                  <span className="ml-1.5 text-foreground/80">
+                    [{ev.mcp_method}
+                    {ev.mcp_tool ? `:${ev.mcp_tool}` : ""}]
+                  </span>
+                )}
+              </p>
+            )}
+            {!ev.http_path && ev.mcp_method && (
+              <p className="truncate font-mono text-xs text-foreground/80">
+                [{ev.mcp_method}
+                {ev.mcp_tool ? `:${ev.mcp_tool}` : ""}]
               </p>
             )}
           </div>

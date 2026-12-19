@@ -60,6 +60,8 @@ pub struct ProfilePatchFile {
     pub fallback: Option<DefaultRouteAction>,
     #[serde(default)]
     pub platforms: Option<Vec<cx_plugin::PlatformSpec>>,
+    #[serde(default)]
+    pub mcp_servers: Option<Vec<cx_plugin::McpServerSpec>>,
 }
 
 pub fn export_profile_input(detail: &ProfileDetail) -> CreateProfileInput {
@@ -71,6 +73,7 @@ pub fn export_profile_input(detail: &ProfileDetail) -> CreateProfileInput {
         deny_hosts: detail.deny_hosts.clone(),
         fallback: detail.fallback,
         platforms: detail.platforms.iter().map(|p| p.spec.clone()).collect(),
+        mcp_servers: detail.mcp_servers.iter().map(|m| m.spec.clone()).collect(),
     }
 }
 
@@ -90,6 +93,7 @@ pub fn build_create_profile_input(
             deny_hosts: Vec::new(),
             fallback: DefaultRouteAction::ClientPassthrough,
             platforms: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     };
 
@@ -153,6 +157,7 @@ pub fn apply_profile_updates(
     let mut fallback = detail.fallback;
     let mut platforms: Vec<cx_plugin::PlatformSpec> =
         detail.platforms.iter().map(|p| p.spec.clone()).collect();
+    let mut mcp_servers: Option<Vec<cx_plugin::McpServerSpec>> = None;
 
     if let Some(file) = patch {
         if let Some(rev) = file.revision {
@@ -175,6 +180,9 @@ pub fn apply_profile_updates(
         }
         if let Some(plats) = file.platforms {
             platforms = plats;
+        }
+        if let Some(mcps) = file.mcp_servers {
+            mcp_servers = Some(mcps);
         }
     }
 
@@ -224,6 +232,7 @@ pub fn apply_profile_updates(
         deny_hosts,
         fallback,
         platforms,
+        mcp_servers,
     })
 }
 
@@ -318,6 +327,33 @@ fn render_profile_detail(detail: &ProfileDetail) -> String {
             .collect();
         out.push_str(&format_table(
             &["ID", "PROVIDER", "PRESET", "RULES", "INJECT HOSTS", "SECRETS"],
+            &rows,
+        ));
+    }
+
+    if detail.mcp_servers.is_empty() {
+        writeln!(out, "\nMCP Servers:    (none)").unwrap();
+    } else {
+        writeln!(out, "\nMCP Servers:").unwrap();
+        let rows: Vec<Vec<String>> = detail
+            .mcp_servers
+            .iter()
+            .map(|m| {
+                vec![
+                    m.spec.id.clone(),
+                    if m.spec.enabled { "enabled" } else { "disabled" }.into(),
+                    serde_json::to_string(&m.spec.auth_mode)
+                        .unwrap_or_else(|_| "\"bearer\"".into())
+                        .trim_matches('"')
+                        .to_string(),
+                    m.spec.preset.clone().unwrap_or_else(|| "none".into()),
+                    m.spec.rules.len().to_string(),
+                    m.spec.url.clone(),
+                ]
+            })
+            .collect();
+        out.push_str(&format_table(
+            &["ID", "STATUS", "AUTH", "PRESET", "RULES", "URL"],
             &rows,
         ));
     }
@@ -827,6 +863,7 @@ mod tests {
                 available_inject_hosts: vec!["api.github.com".into()],
                 inject_hosts: vec!["api.github.com".into()],
                 server_tunnel_hosts: vec![],
+                mcp_endpoints: vec![],
                 preset_rules: vec![],
                 secret_fields: vec!["token".into()],
                 secrets: vec![SecretSlotStatus {
@@ -840,6 +877,7 @@ mod tests {
                     can_edit: true,
                 }],
             }],
+            mcp_servers: vec![],
         }
     }
 

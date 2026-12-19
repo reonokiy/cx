@@ -78,6 +78,8 @@ pub struct PlatformSimulateOpts {
     pub method: String,
     pub host: String,
     pub path: String,
+    pub mcp_method: Option<String>,
+    pub mcp_tool: Option<String>,
     pub json: bool,
 }
 
@@ -89,6 +91,8 @@ pub struct RuleAddOpts {
     pub methods: Option<Vec<String>>,
     pub hosts: Option<Vec<String>>,
     pub paths: Option<Vec<String>>,
+    pub mcp_methods: Option<Vec<String>>,
+    pub mcp_tools: Option<Vec<String>>,
     pub at: Option<usize>,
     pub json: bool,
 }
@@ -102,6 +106,8 @@ pub struct RuleUpdateOpts {
     pub methods: Option<Vec<String>>,
     pub hosts: Option<Vec<String>>,
     pub paths: Option<Vec<String>>,
+    pub mcp_methods: Option<Vec<String>>,
+    pub mcp_tools: Option<Vec<String>>,
     pub json: bool,
 }
 
@@ -117,6 +123,7 @@ fn profile_update_with_platforms(
         deny_hosts: detail.deny_hosts.clone(),
         fallback: detail.fallback,
         platforms,
+        mcp_servers: None,
     }
 }
 
@@ -501,6 +508,15 @@ fn render_platform_detail(detail: &PlatformDetail) -> String {
         .unwrap();
     }
 
+    if !detail.mcp_endpoints.is_empty() {
+        writeln!(
+            out,
+            "MCP endpoints:       {}",
+            detail.mcp_endpoints.join(", ")
+        )
+        .unwrap();
+    }
+
     if detail.spec.params.is_empty() {
         writeln!(out, "Params:              (defaults)").unwrap();
     } else {
@@ -808,6 +824,10 @@ pub struct SimulateResult {
     pub method: String,
     pub host: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
     pub decision: String,
     pub source: String,
     pub matched_rule_index: Option<usize>,
@@ -860,28 +880,43 @@ fn render_custom_rule_params(
             .iter()
             .map(|p| render_params(p, params))
             .collect(),
+        mcp_methods: rule
+            .mcp_methods
+            .iter()
+            .map(|m| render_params(m, params))
+            .collect(),
+        mcp_tools: rule
+            .mcp_tools
+            .iter()
+            .map(|t| render_params(t, params))
+            .collect(),
     }
 }
 
-fn single_rule_matches(
+pub(crate) fn single_rule_matches(
     rule: &PolicyRuleConfig,
     method: &str,
     host: &str,
     path_and_query: &str,
+    mcp_method: Option<&str>,
+    mcp_tool: Option<&str>,
 ) -> anyhow::Result<bool> {
     let probe = PolicyRuleConfig {
         effect: PolicyEffect::Allow,
         methods: rule.methods.clone(),
         hosts: rule.hosts.clone(),
         paths: rule.paths.clone(),
+        mcp_methods: rule.mcp_methods.clone(),
+        mcp_tools: rule.mcp_tools.clone(),
     };
     let compiled = CompiledPolicy::compile(&[probe])?;
     Ok(matches!(
-        compiled.evaluate(method, host, path_and_query),
+        compiled.evaluate_simulated(method, host, path_and_query, mcp_method, mcp_tool),
         PolicyDecision::Allow
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn simulate_platform_policy(
     profile_name: &str,
     profile_deny_hosts: &[String],
@@ -890,6 +925,8 @@ pub fn simulate_platform_policy(
     method_raw: &str,
     host_raw: &str,
     path_raw: &str,
+    mcp_method_raw: Option<&str>,
+    mcp_tool_raw: Option<&str>,
 ) -> anyhow::Result<SimulateResult> {
     let method = {
         let m = method_raw.trim().to_ascii_uppercase();
@@ -910,6 +947,15 @@ pub fn simulate_platform_policy(
         }
     };
     let path_only = path.split_once('?').map(|(p, _)| p).unwrap_or(&path);
+    let mcp_tool = mcp_tool_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mcp_method = mcp_method_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| mcp_tool.as_ref().map(|_| "tools/call".to_string()));
 
     let resolved_params = resolve_platform_params(&platform.spec.params, provider);
     let custom_rules: Vec<PolicyRuleConfig> = platform
@@ -923,13 +969,26 @@ pub fn simulate_platform_policy(
     combined.extend(platform.preset_rules.iter().cloned());
     combined.extend(custom_rules.iter().cloned());
     let compiled = CompiledPolicy::compile(&combined)?;
-    let policy_decision = compiled.evaluate(&method, &host, &path);
+    let policy_decision = compiled.evaluate_simulated(
+        &method,
+        &host,
+        &path,
+        mcp_method.as_deref(),
+        mcp_tool.as_deref(),
+    );
 
     let mut first_allow: Option<(&'static str, usize, PolicyRuleConfig)> = None;
     let mut deny_hit: Option<(&'static str, usize, PolicyRuleConfig)> = None;
 
     for (idx, rule) in platform.preset_rules.iter().enumerate() {
-        if !single_rule_matches(rule, &method, &host, &path)? {
+        if !single_rule_matches(
+            rule,
+            &method,
+            &host,
+            &path,
+            mcp_method.as_deref(),
+            mcp_tool.as_deref(),
+        )? {
             continue;
         }
         match rule.effect {
@@ -946,7 +1005,14 @@ pub fn simulate_platform_policy(
 
     if deny_hit.is_none() {
         for (idx, rule) in custom_rules.iter().enumerate() {
-            if !single_rule_matches(rule, &method, &host, &path)? {
+            if !single_rule_matches(
+                rule,
+                &method,
+                &host,
+                &path,
+                mcp_method.as_deref(),
+                mcp_tool.as_deref(),
+            )? {
                 continue;
             }
             match rule.effect {
@@ -1002,10 +1068,17 @@ pub fn simulate_platform_policy(
         .any(|pat| host_matches_pattern(&host, pat));
 
     let suggested_rule_cmd = (decision == "deny").then(|| {
-        format!(
+        let mut cmd = format!(
             "cx rule add -p {profile_name} --platform {} --effect allow --methods {method} --hosts {host} --paths {path_only}",
             platform.spec.id
-        )
+        );
+        if let Some(ref mm) = mcp_method {
+            let _ = write!(cmd, " --mcp-methods {mm}");
+        }
+        if let Some(ref mt) = mcp_tool {
+            let _ = write!(cmd, " --mcp-tools {mt}");
+        }
+        cmd
     });
 
     Ok(SimulateResult {
@@ -1015,6 +1088,8 @@ pub fn simulate_platform_policy(
         method,
         host,
         path,
+        mcp_method,
+        mcp_tool,
         decision,
         source,
         matched_rule_index,
@@ -1035,11 +1110,14 @@ pub async fn cmd_platform_simulate(opts: PlatformSimulateOpts) -> anyhow::Result
         opts.platform_id.as_deref(),
         Some(&opts.host),
     )?;
-    let needs_provider_defaults = plat
-        .spec
-        .rules
-        .iter()
-        .any(|r| r.hosts.iter().chain(r.paths.iter()).any(|s| s.contains("{{")));
+    let needs_provider_defaults = plat.spec.rules.iter().any(|r| {
+        r.hosts
+            .iter()
+            .chain(r.paths.iter())
+            .chain(r.mcp_methods.iter())
+            .chain(r.mcp_tools.iter())
+            .any(|s| s.contains("{{"))
+    });
     let provider = if needs_provider_defaults {
         api.get_console_context()
             .await
@@ -1056,6 +1134,8 @@ pub async fn cmd_platform_simulate(opts: PlatformSimulateOpts) -> anyhow::Result
         &opts.method,
         &opts.host,
         &opts.path,
+        opts.mcp_method.as_deref(),
+        opts.mcp_tool.as_deref(),
     )?;
     if opts.json {
         return print_json(&result);
@@ -1068,6 +1148,15 @@ pub async fn cmd_platform_simulate(opts: PlatformSimulateOpts) -> anyhow::Result
         result.preset.as_deref().unwrap_or("none")
     );
     println!("Request:  {} {}{}", result.method, result.host, result.path);
+    if result.mcp_method.is_some() || result.mcp_tool.is_some() {
+        let label = match (&result.mcp_method, &result.mcp_tool) {
+            (Some(m), Some(t)) => format!("{m}:{t}"),
+            (Some(m), None) => m.clone(),
+            (None, Some(t)) => format!("tools/call:{t}"),
+            (None, None) => unreachable!(),
+        };
+        println!("MCP:      {label}");
+    }
     println!("Decision: {}", result.decision);
     match result.matched_rule_index {
         Some(idx) => println!("Source:   {} rule #{idx} ({})", result.source, result.reason),
@@ -1123,7 +1212,16 @@ fn format_effect(effect: PolicyEffect) -> &'static str {
     }
 }
 
-fn render_rules_table(rules: &[PolicyRuleConfig]) -> String {
+fn format_rule_mcp(r: &PolicyRuleConfig) -> String {
+    match (r.mcp_methods.is_empty(), r.mcp_tools.is_empty()) {
+        (true, true) => "-".to_string(),
+        (false, true) => r.mcp_methods.join(", "),
+        (true, false) => format!("tools: {}", r.mcp_tools.join(", ")),
+        (false, false) => format!("{} [tools: {}]", r.mcp_methods.join(", "), r.mcp_tools.join(", ")),
+    }
+}
+
+pub(crate) fn render_rules_table(rules: &[PolicyRuleConfig]) -> String {
     let rows: Vec<Vec<String>> = rules
         .iter()
         .enumerate()
@@ -1149,10 +1247,11 @@ fn render_rules_table(rules: &[PolicyRuleConfig]) -> String {
                 methods,
                 hosts,
                 paths,
+                format_rule_mcp(r),
             ]
         })
         .collect();
-    format_table(&["#", "EFFECT", "METHODS", "HOSTS", "PATHS"], &rows)
+    format_table(&["#", "EFFECT", "METHODS", "HOSTS", "PATHS", "MCP"], &rows)
 }
 
 pub fn validate_1based_index(index: usize, len: usize, allow_end: bool) -> anyhow::Result<usize> {
@@ -1201,6 +1300,7 @@ pub fn insert_rule_at(
     Ok(pos + 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_rule_at(
     rules: &mut [PolicyRuleConfig],
     index_1based: usize,
@@ -1208,9 +1308,19 @@ pub fn update_rule_at(
     methods: Option<Vec<String>>,
     hosts: Option<Vec<String>>,
     paths: Option<Vec<String>>,
+    mcp_methods: Option<Vec<String>>,
+    mcp_tools: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
-    if effect.is_none() && methods.is_none() && hosts.is_none() && paths.is_none() {
-        bail!("no rule fields specified; pass --effect, --methods, --hosts, or --paths");
+    if effect.is_none()
+        && methods.is_none()
+        && hosts.is_none()
+        && paths.is_none()
+        && mcp_methods.is_none()
+        && mcp_tools.is_none()
+    {
+        bail!(
+            "no rule fields specified; pass --effect, --methods, --hosts, --paths, --mcp-methods, or --mcp-tools"
+        );
     }
     let idx = validate_1based_index(index_1based, rules.len(), false)?;
     let mut next = rules[idx].clone();
@@ -1225,6 +1335,12 @@ pub fn update_rule_at(
     }
     if let Some(p) = paths {
         next.paths = normalize_rule_paths(p);
+    }
+    if let Some(mm) = mcp_methods {
+        next.mcp_methods = clean_list(mm);
+    }
+    if let Some(mt) = mcp_tools {
+        next.mcp_tools = clean_list(mt);
     }
     CompiledPolicy::compile(std::slice::from_ref(&next))?;
     rules[idx] = next;
@@ -1330,6 +1446,8 @@ pub async fn cmd_rule_add(opts: RuleAddOpts) -> anyhow::Result<()> {
         methods: normalize_rule_methods(opts.methods.unwrap_or_default()),
         hosts: clean_list(opts.hosts.unwrap_or_default()),
         paths: normalize_rule_paths(opts.paths.unwrap_or_default()),
+        mcp_methods: clean_list(opts.mcp_methods.unwrap_or_default()),
+        mcp_tools: clean_list(opts.mcp_tools.unwrap_or_default()),
     };
     let mut rules = plat.spec.rules.clone();
     let idx = insert_rule_at(&mut rules, rule, opts.at)?;
@@ -1362,6 +1480,8 @@ pub async fn cmd_rule_update(opts: RuleUpdateOpts) -> anyhow::Result<()> {
         opts.methods,
         opts.hosts,
         opts.paths,
+        opts.mcp_methods,
+        opts.mcp_tools,
     )?;
     let updated = save_platform_rules(&api, &detail, &plat_id, rules).await?;
     let updated_plat = find_platform(&updated, &plat_id)?;
@@ -1468,6 +1588,7 @@ mod tests {
             secret_fields: vec!["token".into()],
             default_inject_hosts: vec!["api.github.com".into()],
             default_passthrough_hosts: vec![],
+            default_mcp_endpoints: vec![],
             presets: BTreeMap::from([
                 (
                     "readonly".into(),
@@ -1476,6 +1597,8 @@ mod tests {
                         methods: vec!["GET".into(), "HEAD".into()],
                         hosts: vec!["api.github.com".into()],
                         paths: vec!["/**".into()],
+                        mcp_methods: vec![],
+                        mcp_tools: vec![],
                     }],
                 ),
                 (
@@ -1485,6 +1608,8 @@ mod tests {
                         methods: vec!["*".into()],
                         hosts: vec!["api.github.com".into()],
                         paths: vec!["/**".into()],
+                        mcp_methods: vec![],
+                        mcp_tools: vec![],
                     }],
                 ),
             ]),
@@ -1519,6 +1644,7 @@ mod tests {
             secret_fields: vec!["token".into()],
             default_inject_hosts: vec![],
             default_passthrough_hosts: vec![],
+            default_mcp_endpoints: vec![],
             presets: BTreeMap::from([(
                 "full".into(),
                 vec![PolicyRuleConfig {
@@ -1526,6 +1652,8 @@ mod tests {
                     methods: vec!["*".into()],
                     hosts: vec!["{{host}}".into()],
                     paths: vec!["/**".into()],
+                    mcp_methods: vec![],
+                    mcp_tools: vec![],
                 }],
             )]),
         }
@@ -1556,6 +1684,7 @@ mod tests {
             available_inject_hosts: inject_hosts.iter().map(|s| (*s).to_string()).collect(),
             inject_hosts: inject_hosts.iter().map(|s| (*s).to_string()).collect(),
             server_tunnel_hosts: vec![],
+            mcp_endpoints: vec![],
             preset_rules,
             secret_fields: vec!["token".into()],
             secrets: vec![],
@@ -1622,6 +1751,8 @@ mod tests {
             methods: vec!["GET".into(), "HEAD".into()],
             hosts: vec!["api.github.com".into()],
             paths: vec!["/repos/org/**".into()],
+            mcp_methods: vec![],
+            mcp_tools: vec![],
         }];
         let custom_rules = vec![
             PolicyRuleConfig {
@@ -1629,12 +1760,16 @@ mod tests {
                 methods: vec!["POST".into()],
                 hosts: vec!["api.github.com".into()],
                 paths: vec!["/repos/org/*/issues".into()],
+                mcp_methods: vec![],
+                mcp_tools: vec![],
             },
             PolicyRuleConfig {
                 effect: PolicyEffect::Deny,
                 methods: vec!["*".into()],
                 hosts: vec!["api.github.com".into()],
                 paths: vec!["/repos/org/secret/**".into()],
+                mcp_methods: vec![],
+                mcp_tools: vec![],
             },
         ];
         let plat = sample_platform_detail(
@@ -1652,6 +1787,8 @@ mod tests {
             "GET",
             "api.github.com",
             "/repos/org/cx",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(r1.decision, "allow");
@@ -1667,6 +1804,8 @@ mod tests {
             "GET",
             "api.github.com",
             "/repos/org/secret/keys",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(r2.decision, "deny");
@@ -1681,6 +1820,8 @@ mod tests {
             "POST",
             "api.github.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(r3.decision, "allow");
@@ -1695,6 +1836,8 @@ mod tests {
             "DELETE",
             "api.github.com",
             "/repos/org/cx/issues/1",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(r4.decision, "deny");
@@ -1716,6 +1859,8 @@ mod tests {
             methods: vec!["POST".into()],
             hosts: vec!["{{api_host}}".into()],
             paths: vec!["/repos/org/*/issues".into()],
+            mcp_methods: vec![],
+            mcp_tools: vec![],
         }];
         let mut plat = sample_platform_detail(
             "github",
@@ -1733,6 +1878,8 @@ mod tests {
             "POST",
             "api.github.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(default_allow.decision, "allow");
@@ -1751,6 +1898,8 @@ mod tests {
             "POST",
             "ghe.example.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(default_deny.decision, "deny");
@@ -1766,6 +1915,8 @@ mod tests {
             "POST",
             "api.github.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(blank_override.decision, "allow");
@@ -1782,6 +1933,8 @@ mod tests {
             "POST",
             "ghe.example.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(overridden_allow.decision, "allow");
@@ -1798,6 +1951,8 @@ mod tests {
             "POST",
             "api.github.com",
             "/repos/org/cx/issues",
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(overridden_deny.decision, "deny");
@@ -1811,12 +1966,16 @@ mod tests {
             methods: vec!["GET".into()],
             hosts: vec!["api.github.com".into()],
             paths: vec!["/user".into()],
+            mcp_methods: vec![],
+            mcp_tools: vec![],
         };
         let r2 = PolicyRuleConfig {
             effect: PolicyEffect::Deny,
             methods: vec!["DELETE".into()],
             hosts: vec!["api.github.com".into()],
             paths: vec!["/**".into()],
+            mcp_methods: vec![],
+            mcp_tools: vec![],
         };
 
         assert_eq!(insert_rule_at(&mut rules, r1, None).unwrap(), 1);
@@ -1840,13 +1999,67 @@ mod tests {
             Some(vec!["get".into(), "head".into()]),
             None,
             None,
+            Some(vec!["tools/call".into()]),
+            Some(vec!["get_*".into()]),
         )
         .unwrap();
         assert_eq!(rules[0].methods, vec!["GET", "HEAD"]);
+        assert_eq!(rules[0].mcp_methods, vec!["tools/call"]);
+        assert_eq!(rules[0].mcp_tools, vec!["get_*"]);
 
         let removed = remove_rule_1based(&mut rules, 2).unwrap();
         assert_eq!(removed.effect, PolicyEffect::Deny);
         assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn simulate_mcp_method_and_tool_suggests_mcp_rule_flags() {
+        let preset_rules = vec![PolicyRuleConfig {
+            effect: PolicyEffect::Allow,
+            methods: vec!["POST".into()],
+            hosts: vec!["mcp.example.com".into()],
+            paths: vec!["/mcp".into()],
+            mcp_methods: vec!["tools/call".into()],
+            mcp_tools: vec!["get_*".into()],
+        }];
+        let plat = sample_platform_detail("ops-mcp", vec!["mcp.example.com"], preset_rules, vec![]);
+
+        let allowed = simulate_platform_policy(
+            "dev",
+            &[],
+            &plat,
+            None,
+            "POST",
+            "mcp.example.com",
+            "/mcp",
+            Some("tools/call"),
+            Some("get_status"),
+        )
+        .unwrap();
+        assert_eq!(allowed.decision, "allow");
+        assert_eq!(allowed.source, "preset");
+
+        let denied = simulate_platform_policy(
+            "dev",
+            &[],
+            &plat,
+            None,
+            "POST",
+            "mcp.example.com",
+            "/mcp",
+            None,
+            Some("delete_cluster"),
+        )
+        .unwrap();
+        assert_eq!(denied.decision, "deny");
+        assert_eq!(denied.mcp_method.as_deref(), Some("tools/call"));
+        assert!(
+            denied
+                .suggested_rule_cmd
+                .as_deref()
+                .unwrap()
+                .contains("--mcp-methods tools/call --mcp-tools delete_cluster")
+        );
     }
 
     #[test]
@@ -1867,6 +2080,7 @@ mod tests {
                 sample_platform_detail("github", vec!["api.github.com", "github.com"], vec![], vec![]),
                 sample_platform_detail("openai", vec!["api.openai.com"], vec![], vec![]),
             ],
+            mcp_servers: vec![],
         };
 
         let p = resolve_platform_in_profile(&profile, None, Some("api.openai.com")).unwrap();

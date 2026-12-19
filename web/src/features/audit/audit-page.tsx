@@ -666,14 +666,24 @@ export function AuditPage({
             ? (ev, openAllowRule) => {
                 if (!ev.platform_id) return
                 setSelected(null)
-                const navParams: Record<string, string> = {
-                  platform: ev.platform_id,
-                  sim_host: ev.target_host,
-                }
+                const isMcpTarget = (activeProfileMeta?.mcp_servers ?? []).some(
+                  (m) => m.id === ev.platform_id
+                )
+                const navParams: Record<string, string> = isMcpTarget
+                  ? {
+                      mcp: ev.platform_id,
+                      sim_host: ev.target_host,
+                    }
+                  : {
+                      platform: ev.platform_id,
+                      sim_host: ev.target_host,
+                    }
                 if (ev.http_method) navParams.sim_method = ev.http_method
                 if (ev.http_path) navParams.sim_path = ev.http_path
+                if (ev.mcp_method) navParams.sim_mcp_method = ev.mcp_method
+                if (ev.mcp_tool) navParams.sim_mcp_tool = ev.mcp_tool
                 if (openAllowRule) navParams.sim_allow = "1"
-                onNavigate("platforms", navParams)
+                onNavigate(isMcpTarget ? "mcp" : "platforms", navParams)
               }
             : undefined
         }

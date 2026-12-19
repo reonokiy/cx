@@ -37,6 +37,11 @@ const PlatformsPage = lazy(() =>
     default: m.PlatformsPage,
   }))
 )
+const McpPage = lazy(() =>
+  import("@/features/mcp/mcp-page").then((m) => ({
+    default: m.McpPage,
+  }))
+)
 const VirtualKeysPage = lazy(() =>
   import("@/features/keys/virtual-keys-tab").then((m) => ({
     default: m.VirtualKeysTab,
@@ -131,11 +136,17 @@ function AuthenticatedApp() {
               }
               openAdd={params.add === "1"}
               initialSim={
-                params.sim_method || params.sim_host || params.sim_path
+                params.sim_method ||
+                params.sim_host ||
+                params.sim_path ||
+                params.sim_mcp_method ||
+                params.sim_mcp_tool
                   ? {
                       method: params.sim_method,
                       host: params.sim_host,
                       path: params.sim_path,
+                      mcpMethod: params.sim_mcp_method,
+                      mcpTool: params.sim_mcp_tool,
                       openAllowRule: params.sim_allow === "1",
                     }
                   : undefined
@@ -148,6 +159,48 @@ function AuthenticatedApp() {
                   sim_method: undefined,
                   sim_host: undefined,
                   sim_path: undefined,
+                  sim_mcp_method: undefined,
+                  sim_mcp_tool: undefined,
+                  sim_allow: undefined,
+                })
+              }
+            />
+          )}
+          {route === "mcp" && (
+            <McpPage
+              initialMcp={params.mcp}
+              initialTab={
+                params.tab === "rules" ||
+                params.tab === "secrets" ||
+                params.tab === "settings"
+                  ? params.tab
+                  : undefined
+              }
+              initialSim={
+                params.sim_method ||
+                params.sim_host ||
+                params.sim_path ||
+                params.sim_mcp_method ||
+                params.sim_mcp_tool
+                  ? {
+                      method: params.sim_method,
+                      host: params.sim_host,
+                      path: params.sim_path,
+                      mcpMethod: params.sim_mcp_method,
+                      mcpTool: params.sim_mcp_tool,
+                      openAllowRule: params.sim_allow === "1",
+                    }
+                  : undefined
+              }
+              onMcpChange={(mcp) =>
+                replaceParams({
+                  mcp,
+                  tab: undefined,
+                  sim_method: undefined,
+                  sim_host: undefined,
+                  sim_path: undefined,
+                  sim_mcp_method: undefined,
+                  sim_mcp_tool: undefined,
                   sim_allow: undefined,
                 })
               }

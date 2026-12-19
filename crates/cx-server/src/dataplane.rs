@@ -8,8 +8,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use cx_crypto::{SessionClaims, SessionVerifier};
 use cx_plugin::{
-    InjectionContext, InjectionOutcome, PolicyDecision, ResolvedProfile, ResolvedSecretMap,
-    SecretBinding, SecretScope, UpstreamHttpRequest,
+    AuthInjector, CompiledPolicy, InjectionContext, InjectionOutcome, L7Target, PolicyDecision,
+    ResolvedProfile, ResolvedSecretMap, SecretBinding, SecretScope, UpstreamHttpRequest,
 };
 use cx_protocol::{
     AuthHello, ConnectAck, ConnectMeta, CxGatewayError, RequestMeta, ResponseMeta, RouteDecision,
@@ -31,6 +31,20 @@ use crate::ssrf::{SsrfPolicy, ssrf_safe_connect};
 use crate::store::{AuditEvent, ServerStore};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
+struct L7Owner<'a> {
+    id: &'a str,
+    policy: &'a CompiledPolicy,
+    secret_bindings: &'a BTreeMap<String, SecretBinding>,
+    injectors: &'a [Arc<dyn AuthInjector>],
+    allow_insecure_http: bool,
+}
+
+enum UpstreamBody {
+    Buffered(Bytes),
+    SseStream(hyper::body::Incoming),
+}
 
 pub struct AuthenticatedSession {
     pub claims: SessionClaims,
@@ -190,6 +204,7 @@ impl TunnelHandler for DataPlaneHandler {
                 &session,
                 "",
                 &meta,
+                None,
                 "deny",
                 Some(403),
                 "deny",
@@ -202,8 +217,12 @@ impl TunnelHandler for DataPlaneHandler {
         };
 
         let route = profile.routing.resolve(&meta.host, meta.port);
-        let owning_platform = profile.find_platform_for_l7_host(&meta.host);
-        let platform_id = owning_platform.map(|p| p.id.as_str()).unwrap_or("");
+        let target = profile.find_l7_target(&meta.host, meta.port, &meta.path_and_query);
+        let platform_id = match target {
+            Some(L7Target::Mcp(m)) => m.id.as_str(),
+            Some(L7Target::Platform(p)) => p.id.as_str(),
+            None => "",
+        };
 
         let route_tier = match route {
             RouteDecision::Inject => "inject",
@@ -217,6 +236,7 @@ impl TunnelHandler for DataPlaneHandler {
                     &session,
                     platform_id,
                     &meta,
+                    None,
                     "deny",
                     Some(403),
                     "deny",
@@ -229,7 +249,7 @@ impl TunnelHandler for DataPlaneHandler {
             }
         };
 
-        let Some(platform) = owning_platform else {
+        let Some(target) = target else {
             let reason = format!(
                 "no platform owns host '{}' in profile '{}'",
                 meta.host, profile.name
@@ -238,6 +258,7 @@ impl TunnelHandler for DataPlaneHandler {
                 &session,
                 "",
                 &meta,
+                None,
                 route_tier,
                 Some(403),
                 "deny",
@@ -249,17 +270,73 @@ impl TunnelHandler for DataPlaneHandler {
             return;
         };
 
-        // Evaluate policy strictly within the owning platform so rules never bleed across platforms.
-        if let PolicyDecision::Deny(reason) =
-            platform
-                .policy
-                .evaluate(&meta.method, &meta.host, &meta.path_and_query)
+        let owner = match target {
+            L7Target::Mcp(m) => L7Owner {
+                id: &m.id,
+                policy: &m.policy,
+                secret_bindings: &m.secret_bindings,
+                injectors: &m.injectors,
+                allow_insecure_http: m.spec.allow_insecure_http,
+            },
+            L7Target::Platform(p) => L7Owner {
+                id: &p.id,
+                policy: &p.policy,
+                secret_bindings: &p.secret_bindings,
+                injectors: &p.injectors,
+                allow_insecure_http: p.injectors.iter().any(|inj| {
+                    inj.allowed_schemes()
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("http"))
+                }),
+            },
+        };
+
+        if !meta.scheme.eq_ignore_ascii_case("https")
+            && !(meta.scheme.eq_ignore_ascii_case("http") && owner.allow_insecure_http)
         {
+            let reason = format!(
+                "insecure scheme '{}' disallowed for '{}'",
+                meta.scheme, owner.id
+            );
+            let effective_tier = if owner.injectors.is_empty() {
+                "server_http_passthrough"
+            } else {
+                route_tier
+            };
             self.record_l7_audit(
                 &session,
-                &platform.id,
+                owner.id,
                 &meta,
-                route_tier,
+                None,
+                effective_tier,
+                Some(400),
+                "deny",
+                Some(reason.clone()),
+                started,
+            )
+            .await;
+            let _ = write_l7_error(&mut send, 400, "INSECURE_SCHEME", &reason).await;
+            return;
+        }
+
+        let effective_route_tier = if owner.injectors.is_empty() {
+            "server_http_passthrough"
+        } else {
+            route_tier
+        };
+
+        // Fast pre-body HTTP policy check before buffering request body
+        if let Some(PolicyDecision::Deny(reason)) = owner.policy.evaluate_http_precheck(
+            &meta.method,
+            &meta.host,
+            &meta.path_and_query,
+        ) {
+            self.record_l7_audit(
+                &session,
+                owner.id,
+                &meta,
+                None,
+                effective_route_tier,
                 Some(403),
                 "deny",
                 Some(reason.clone()),
@@ -296,6 +373,30 @@ impl TunnelHandler for DataPlaneHandler {
             }
         }
 
+        // Full L7 + read-only JSON-RPC MCP policy check
+        let (policy_decision, mcp_audit) = owner.policy.evaluate_with_body(
+            &meta.method,
+            &meta.host,
+            &meta.path_and_query,
+            &req_body,
+        );
+        if let PolicyDecision::Deny(reason) = policy_decision {
+            self.record_l7_audit(
+                &session,
+                owner.id,
+                &meta,
+                mcp_audit.as_ref(),
+                effective_route_tier,
+                Some(403),
+                "deny",
+                Some(reason.clone()),
+                started,
+            )
+            .await;
+            let _ = write_l7_error(&mut send, 403, "POLICY_DENIED", &reason).await;
+            return;
+        }
+
         let mut upstream_req = UpstreamHttpRequest {
             method: meta.method.clone(),
             scheme: meta.scheme.clone(),
@@ -305,10 +406,14 @@ impl TunnelHandler for DataPlaneHandler {
             headers: meta.headers.clone(),
         };
 
-        // Platform-scoped secret injection (ONLY resolves & scrubs the owning platform's secrets)
+        // Platform/MCP-scoped secret injection (ONLY resolves & scrubs the owning target's secrets)
         let mut secrets_for_scrub: Vec<SecretString> = Vec::new();
-        if route == RouteDecision::Inject {
-            let matching_injectors: Vec<_> = platform
+        if owner.injectors.is_empty() {
+            upstream_req.headers.retain(|(_, v)| {
+                !std::str::from_utf8(v).is_ok_and(|s| s.contains("cx_mcp_"))
+            });
+        } else if route == RouteDecision::Inject {
+            let matching_injectors: Vec<_> = owner
                 .injectors
                 .iter()
                 .filter(|inj| inj.matches_target(&upstream_req.host, &upstream_req.scheme))
@@ -316,16 +421,17 @@ impl TunnelHandler for DataPlaneHandler {
 
             if !matching_injectors.is_empty() {
                 let secret_map = match self
-                    .resolve_secret_map(&platform.secret_bindings, &session.claims.uid)
+                    .resolve_secret_map(owner.secret_bindings, &session.claims.uid)
                     .await
                 {
                     Ok(m) => m,
                     Err(e) => {
                         self.record_l7_audit(
                             &session,
-                            &platform.id,
+                            owner.id,
                             &meta,
-                            route_tier,
+                            mcp_audit.as_ref(),
+                            effective_route_tier,
                             Some(502),
                             "deny",
                             Some(e.clone()),
@@ -338,19 +444,19 @@ impl TunnelHandler for DataPlaneHandler {
                 };
 
                 let empty_hashes = Vec::new();
-                let platform_vk_hashes = session
+                let target_vk_hashes = session
                     .allowed_vk_hashes
-                    .get(&platform.id)
+                    .get(owner.id)
                     .unwrap_or(&empty_hashes);
                 let ctx = InjectionContext {
-                    allowed_vk_hashes: platform_vk_hashes,
+                    allowed_vk_hashes: target_vk_hashes,
                 };
 
                 for inj in matching_injectors {
                     match inj.inject(&mut upstream_req, &ctx, &secret_map).await {
                         Ok(InjectionOutcome::Injected) => {
                             debug!(
-                                platform = %platform.id,
+                                platform = %owner.id,
                                 injector = inj.id(),
                                 host = %upstream_req.host,
                                 "credential injected"
@@ -361,9 +467,10 @@ impl TunnelHandler for DataPlaneHandler {
                             let msg = e.to_string();
                             self.record_l7_audit(
                                 &session,
-                                &platform.id,
+                                owner.id,
                                 &meta,
-                                route_tier,
+                                mcp_audit.as_ref(),
+                                effective_route_tier,
                                 Some(403),
                                 "deny",
                                 Some(msg.clone()),
@@ -382,7 +489,7 @@ impl TunnelHandler for DataPlaneHandler {
 
         // Forward upstream with SSRF-safe dialer and NO automatic redirects.
         match self.forward_upstream(&upstream_req, Bytes::from(req_body)).await {
-            Ok((status, mut resp_headers, resp_body)) => {
+            Ok((status, mut resp_headers, UpstreamBody::Buffered(resp_body))) => {
                 let secret_refs: Vec<&SecretString> = secrets_for_scrub.iter().collect();
                 scrub_headers(&mut resp_headers, &secret_refs);
                 let scrubbed_body = scrub_bytes(&resp_body, &secret_refs);
@@ -397,9 +504,10 @@ impl TunnelHandler for DataPlaneHandler {
 
                 self.record_l7_audit(
                     &session,
-                    &platform.id,
+                    owner.id,
                     &meta,
-                    route_tier,
+                    mcp_audit.as_ref(),
+                    effective_route_tier,
                     Some(status),
                     "allow",
                     None,
@@ -417,13 +525,68 @@ impl TunnelHandler for DataPlaneHandler {
                     let _ = send.finish();
                 }
             }
+            Ok((status, mut resp_headers, UpstreamBody::SseStream(mut incoming))) => {
+                let secret_refs: Vec<&SecretString> = secrets_for_scrub.iter().collect();
+                scrub_headers(&mut resp_headers, &secret_refs);
+                resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+
+                self.record_l7_audit(
+                    &session,
+                    owner.id,
+                    &meta,
+                    mcp_audit.as_ref(),
+                    effective_route_tier,
+                    Some(status),
+                    "allow",
+                    None,
+                    started,
+                )
+                .await;
+
+                let resp_meta = ResponseMeta {
+                    status,
+                    headers: resp_headers,
+                    cx_error: None,
+                };
+                if write_frame(&mut send, &resp_meta).await.is_err() {
+                    return;
+                }
+
+                let mut pending = Vec::new();
+                while let Some(frame_res) = incoming.frame().await {
+                    let Ok(frame) = frame_res else {
+                        break;
+                    };
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    if pending.len() + data.len() > MAX_SSE_EVENT_BYTES {
+                        warn!(host = %meta.host, "SSE event exceeded 8 MiB scrubbing buffer");
+                        break;
+                    }
+                    pending.extend_from_slice(&data);
+                    while let Some(boundary) = find_sse_event_boundary(&pending) {
+                        let event_bytes: Vec<u8> = pending.drain(..boundary).collect();
+                        let scrubbed = scrub_bytes(&event_bytes, &secret_refs);
+                        if send.write_all(&scrubbed).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    let scrubbed = scrub_bytes(&pending, &secret_refs);
+                    let _ = send.write_all(&scrubbed).await;
+                }
+                let _ = send.finish();
+            }
             Err(err) => {
                 let msg = err.to_string();
                 self.record_l7_audit(
                     &session,
-                    &platform.id,
+                    owner.id,
                     &meta,
-                    route_tier,
+                    mcp_audit.as_ref(),
+                    effective_route_tier,
                     Some(502),
                     "deny",
                     Some(msg.clone()),
@@ -526,7 +689,7 @@ impl DataPlaneHandler {
         &self,
         req: &UpstreamHttpRequest,
         body: Bytes,
-    ) -> anyhow::Result<(u16, Vec<(String, Vec<u8>)>, Bytes)> {
+    ) -> anyhow::Result<(u16, Vec<(String, Vec<u8>)>, UpstreamBody)> {
         let tcp = ssrf_safe_connect(&req.host, req.port, &self.ssrf_policy).await?;
 
         let method = Method::from_bytes(req.method.as_bytes())?;
@@ -591,8 +754,13 @@ impl DataPlaneHandler {
             }
             resp_headers.push((k.as_str().to_string(), v.as_bytes().to_vec()));
         }
-        let resp_body = resp.into_body().collect().await?.to_bytes();
-        Ok((status, resp_headers, resp_body))
+        let is_sse = is_sse_headers(&resp_headers);
+        if is_sse {
+            Ok((status, resp_headers, UpstreamBody::SseStream(resp.into_body())))
+        } else {
+            let resp_body = resp.into_body().collect().await?.to_bytes();
+            Ok((status, resp_headers, UpstreamBody::Buffered(resp_body)))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -601,6 +769,7 @@ impl DataPlaneHandler {
         session: &AuthenticatedSession,
         platform_id: &str,
         meta: &RequestMeta,
+        mcp_audit: Option<&(String, Option<String>)>,
         route_tier: &str,
         status_code: Option<u16>,
         decision: &str,
@@ -613,6 +782,10 @@ impl DataPlaneHandler {
             .map(|(p, _)| p)
             .unwrap_or(&meta.path_and_query)
             .to_string();
+        let (mcp_method, mcp_tool) = match mcp_audit {
+            Some((m, t)) => (Some(m.clone()), t.clone()),
+            None => (None, None),
+        };
         if let Err(e) = self
             .store
             .record_audit(&AuditEvent {
@@ -627,6 +800,8 @@ impl DataPlaneHandler {
                 target_port: meta.port,
                 http_method: Some(meta.method.clone()),
                 http_path: Some(path_only),
+                mcp_method,
+                mcp_tool,
                 status_code,
                 decision: decision.to_string(),
                 deny_reason,
@@ -662,6 +837,8 @@ impl DataPlaneHandler {
                 target_port: meta.port,
                 http_method: None,
                 http_path: None,
+                mcp_method: None,
+                mcp_tool: None,
                 status_code: None,
                 decision: decision.to_string(),
                 deny_reason,
@@ -673,6 +850,33 @@ impl DataPlaneHandler {
             warn!(error = %e, host = %meta.host, "failed to persist L4 audit event");
         }
     }
+}
+
+fn is_sse_headers(headers: &[(String, Vec<u8>)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && std::str::from_utf8(v)
+                .ok()
+                .and_then(|s| s.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < buf.len() {
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+            return Some(i + 2);
+        }
+        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some(i + 4);
+        }
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\r\r" {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
 }
 
 async fn write_l7_error(
@@ -708,4 +912,31 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_sse_headers_and_event_boundaries() {
+        assert!(is_sse_headers(&[(
+            "Content-Type".into(),
+            b"text/event-stream; charset=utf-8".to_vec()
+        )]));
+        assert!(!is_sse_headers(&[(
+            "content-type".into(),
+            b"application/json".to_vec()
+        )]));
+
+        assert_eq!(
+            find_sse_event_boundary(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n"),
+            Some(15)
+        );
+        assert_eq!(
+            find_sse_event_boundary(b"event: message\r\ndata: hello\r\n\r\n"),
+            Some(31)
+        );
+        assert_eq!(find_sse_event_boundary(b"data: partial\n"), None);
+    }
 }

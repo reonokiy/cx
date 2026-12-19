@@ -481,6 +481,15 @@ export function AppShell({
                       />
                     )}
                   </TabsTrigger>
+                  <TabsTrigger value="mcp" className="px-2.5">
+                    {t("nav.mcp")}
+                    {route === "mcp" && isDirty && (
+                      <CircleDot
+                        className="size-3 text-muted-foreground"
+                        aria-label={t("unsaved.banner")}
+                      />
+                    )}
+                  </TabsTrigger>
                   <TabsTrigger value="vkeys" className="px-2.5">
                     {t("nav.vkeys")}
                   </TabsTrigger>

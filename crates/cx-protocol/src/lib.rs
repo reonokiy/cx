@@ -304,6 +304,37 @@ pub struct ClientFileSpec {
     pub virtual_key_prefix: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+    #[default]
+    StreamableHttp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientMcpServerSpec {
+    /// Unique MCP alias within the profile (matches `^[a-z0-9][a-z0-9_-]{0,63}$`).
+    pub id: String,
+    /// Owning platform ID within the profile.
+    pub platform_id: String,
+    /// Full upstream Streamable HTTP MCP endpoint URL (e.g. `https://api.nokiy.net/mcp/grafana`).
+    pub url: String,
+    #[serde(default)]
+    pub transport: McpTransportKind,
+    /// HTTP header name presenting the virtual key on Tier 1 `inject` platforms (`None` on Tier 2b `http_passthrough_hosts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    /// Optional scheme prefix for `auth_header` (e.g. `"Bearer"`, or `""`/`None` for bare token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scheme: Option<String>,
+    /// Optional MCP protocol hint (`"auto"`, `"2026-07-28"`, `"2025-11-25"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Ephemeral virtual key for this platform in the current session.
+    #[serde(default)]
+    pub virtual_key: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientLaunchSpec {
     #[serde(default)]
@@ -312,6 +343,8 @@ pub struct ClientLaunchSpec {
     pub git_rewrites: Vec<GitRewriteRule>,
     #[serde(default)]
     pub files: Vec<ClientFileSpec>,
+    #[serde(default)]
+    pub mcp_servers: Vec<ClientMcpServerSpec>,
 }
 
 // --- Control Plane REST DTOs ---

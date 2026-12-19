@@ -1,0 +1,111 @@
+id = "mcp-http"
+name = "远程 MCP (Streamable HTTP)"
+icon = "blocks"
+version = "1.0.0"
+description = "Secretless remote Streamable HTTP MCP server with JSON-RPC tool-level policy and audit"
+allow_multiple = true
+
+[virtual_key]
+format = "random"
+prefix = "cx_mcp_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { required = true, label = "MCP 服务域名", description = "远程 MCP 服务域名（不含协议），例如 mcp.example.com 或 api.nokiy.net" }
+path = { default = "/mcp", label = "MCP 端点路径", description = "Streamable HTTP 端点路径（以 / 开头），例如 /mcp 或 /mcp/grafana" }
+header = { default = "Authorization", label = "鉴权请求头", description = "上游 MCP 服务接收凭据的 HTTP Header 名称" }
+inject_scheme = { default = "Bearer", label = "凭据前缀", description = "Header 值前缀（如 Bearer），留空则直接写入原始凭据" }
+
+[[mcp]]
+url = "https://{{host}}{{path}}"
+auth_header = "{{header}}"
+auth_scheme = "{{inject_scheme}}"
+
+[[inject]]
+id = "mcp-http-auth"
+hosts = ["{{host}}"]
+mode = "header"
+header = "{{header}}"
+inject_scheme = "{{inject_scheme}}"
+secret = "token"
+
+# Preset `discovery`: initialize & read schemas/lists only, zero `tools/call`
+[[presets.discovery]]
+effect = "allow"
+methods = ["GET", "DELETE"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/"]
+
+[[presets.discovery]]
+effect = "allow"
+methods = ["POST"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/"]
+mcp_methods = [
+    "initialize",
+    "notifications/*",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "prompts/list",
+    "completion/complete",
+    "logging/setLevel",
+]
+
+# Preset `readonly`: schema discovery + resource/prompt reads + read-only tool globs
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "DELETE"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/"]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["POST"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/"]
+mcp_methods = [
+    "initialize",
+    "notifications/*",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "prompts/list",
+    "prompts/get",
+    "completion/complete",
+    "logging/setLevel",
+]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["POST"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/"]
+mcp_methods = ["tools/call"]
+mcp_tools = [
+    "get_*",
+    "list_*",
+    "read_*",
+    "search_*",
+    "find_*",
+    "query_*",
+    "describe_*",
+    "fetch_*",
+    "inspect_*",
+    "show_*",
+    "count_*",
+    "check_*",
+    "status*",
+    "whoami*",
+]
+
+# Preset `full`: unrestricted MCP methods & tools on this endpoint
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["{{path}}", "{{path}}/", "{{path}}/**"]

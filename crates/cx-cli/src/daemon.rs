@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -6,29 +7,33 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use cx_crypto::{EphemeralCa, generate_random_token, hash_secret_hex};
+use cx_plugin::parse_mcp_endpoint_url;
 use cx_protocol::{
-    ClientLaunchSpec, ConnectMeta, CreateSessionRequest, CreateSessionResponse, RequestMeta,
-    RouteDecision, RoutingPolicy,
+    ClientLaunchSpec, ClientMcpServerSpec, ConnectMeta, CreateSessionRequest,
+    CreateSessionResponse, RequestMeta, ResponseMeta, RouteDecision, RoutingPolicy, read_frame,
 };
 use cx_tunnel::{QuicClientTlsOptions, QuicTuning, QuicTunnelClient};
-use http::{Method, Request, Response, StatusCode};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto as hyper_auto;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -36,11 +41,12 @@ use uuid::Uuid;
 use crate::cli::ShellArg;
 use crate::client_env::{
     FlockGuard, sync_client_files, verify_private_owned_dir, write_client_shims,
-    write_private_file_atomic,
+    write_daemon_mcpx_shim, write_private_file_atomic,
 };
 use crate::commands::{ClientCredentials, format_table, format_unix_ts};
 use crate::console_api::{
-    build_direct_http_client, ensure_ok, extract_url_host, print_json, send_control_request,
+    McpServerOverview, build_direct_http_client, ensure_ok, extract_url_host, print_json,
+    send_control_request, validate_id_segment,
 };
 use crate::proxy_fallback::{
     build_proxy_basic_auth, check_proxy_basic_auth, parse_host_port, proxy_auth_required_response,
@@ -79,6 +85,8 @@ pub struct DaemonStateFile {
     pub profile: String,
     pub proxy_addr: String,
     pub proxy_nonce: String,
+    #[serde(default)]
+    pub mcp_nonce: String,
     pub ca_bundle_path: PathBuf,
     pub ca_extra_path: PathBuf,
     pub started_at: i64,
@@ -86,6 +94,32 @@ pub struct DaemonStateFile {
     pub client: ClientLaunchSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shim_bin_dir: Option<PathBuf>,
+}
+
+type DaemonBody = BoxBody<Bytes, Infallible>;
+
+fn box_full_response(resp: Response<Full<Bytes>>) -> Response<DaemonBody> {
+    resp.map(|b| b.boxed())
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +240,17 @@ pub fn build_vk_translation_map(
             map.insert(init_f.virtual_key.clone(), curr_f.virtual_key.clone());
         }
     }
+    for init_m in &initial.mcp_servers {
+        if init_m.virtual_key.is_empty() {
+            continue;
+        }
+        if let Some(curr_m) = current.mcp_servers.iter().find(|m| m.id == init_m.id)
+            && !curr_m.virtual_key.is_empty()
+            && init_m.virtual_key != curr_m.virtual_key
+        {
+            map.insert(init_m.virtual_key.clone(), curr_m.virtual_key.clone());
+        }
+    }
     map
 }
 
@@ -308,6 +353,8 @@ struct ActiveDaemonSession {
     policy: RoutingPolicy,
     tunnel: QuicTunnelClient,
     vk_map: BTreeMap<String, String>,
+    mcp_servers: Vec<ClientMcpServerSpec>,
+    mcp_fingerprint: Option<String>,
 }
 
 pub struct DaemonSessionManager {
@@ -322,6 +369,7 @@ pub struct DaemonSessionManager {
     refresh_mutex: AsyncMutex<()>,
     renewals: AtomicU64,
     proxy_addr: SocketAddr,
+    mcp_nonce: String,
     started_at: i64,
 }
 
@@ -348,14 +396,21 @@ impl DaemonSessionManager {
         snap
     }
 
-    async fn refresh_if_stale(
+    async fn refresh_with_fingerprint(
         &self,
         expected_old_sid: &str,
+        mcp_fingerprint: Option<String>,
     ) -> anyhow::Result<Arc<ActiveDaemonSession>> {
         let _guard = self.refresh_mutex.lock().await;
         let current = self.current();
         if current.session_id != expected_old_sid {
-            return Ok(current);
+            if mcp_fingerprint.is_some()
+                && current.mcp_fingerprint.as_deref() != mcp_fingerprint.as_deref()
+            {
+                // Still proceed to refresh so newly added MCP servers get fresh virtual keys.
+            } else {
+                return Ok(current);
+            }
         }
 
         let new_session = create_session_direct(&self.http, &self.creds, &self.profile).await?;
@@ -373,6 +428,8 @@ impl DaemonSessionManager {
             policy: new_session.routing,
             tunnel: new_tunnel,
             vk_map,
+            mcp_servers: new_session.client.mcp_servers,
+            mcp_fingerprint,
         });
 
         let old_tunnel = {
@@ -398,6 +455,13 @@ impl DaemonSessionManager {
             "renewed cx daemon session"
         );
         Ok(next)
+    }
+
+    async fn refresh_if_stale(
+        &self,
+        expected_old_sid: &str,
+    ) -> anyhow::Result<Arc<ActiveDaemonSession>> {
+        self.refresh_with_fingerprint(expected_old_sid, None).await
     }
 
     pub fn health_response(&self) -> DaemonHealthResponse {
@@ -460,18 +524,16 @@ pub async fn start_daemon_proxy_with_creds(
         warn!(error = %e, "failed to sync client credential files");
     }
     let bin_dir = dir.join("bin");
-    let shim_bin_dir = match write_client_shims(&bin_dir, &session.client) {
-        Ok(true) => Some(bin_dir),
-        Ok(false) => None,
-        Err(e) => {
-            warn!(error = %e, "failed to write client shims");
-            None
-        }
-    };
+    if let Err(e) = write_client_shims(&bin_dir, &session.client) {
+        warn!(error = %e, "failed to write client shims");
+    }
+    write_daemon_mcpx_shim(&bin_dir)?;
+    let shim_bin_dir = Some(bin_dir);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = listener.local_addr()?;
     let proxy_nonce = generate_random_token("", 24);
+    let mcp_nonce = generate_random_token("", 24);
     let expected_auth = build_proxy_basic_auth(&proxy_nonce);
     let started_at = now_unix_secs();
 
@@ -481,6 +543,8 @@ pub async fn start_daemon_proxy_with_creds(
         policy: session.routing.clone(),
         tunnel,
         vk_map: BTreeMap::new(),
+        mcp_servers: session.client.mcp_servers.clone(),
+        mcp_fingerprint: None,
     });
 
     let mgr = Arc::new(DaemonSessionManager {
@@ -495,6 +559,7 @@ pub async fn start_daemon_proxy_with_creds(
         refresh_mutex: AsyncMutex::new(()),
         renewals: AtomicU64::new(0),
         proxy_addr,
+        mcp_nonce: mcp_nonce.clone(),
         started_at,
     });
 
@@ -579,6 +644,7 @@ pub async fn start_daemon_proxy_with_creds(
         profile,
         proxy_addr: proxy_addr.to_string(),
         proxy_nonce,
+        mcp_nonce,
         ca_bundle_path,
         ca_extra_path,
         started_at,
@@ -592,13 +658,361 @@ pub async fn start_daemon_proxy_with_creds(
     Ok((mgr, state, shutdown_tx))
 }
 
+fn json_error_body(status: StatusCode, code: &str, message: &str) -> Response<DaemonBody> {
+    let body = serde_json::json!({
+        "error": code,
+        "message": message,
+    });
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap_or_default())).boxed())
+        .unwrap()
+}
+
+fn compute_mcp_overview_fingerprint(overviews: &[McpServerOverview]) -> String {
+    let mut parts: Vec<String> = overviews
+        .iter()
+        .map(|m| {
+            format!(
+                "{}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+                m.id,
+                m.enabled,
+                m.url,
+                m.auth_mode,
+                m.effective_auth_header,
+                m.effective_auth_scheme,
+                m.protocol
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("\n")
+}
+
+async fn handle_daemon_mcp_request(
+    req: Request<Incoming>,
+    mgr: Arc<DaemonSessionManager>,
+) -> Response<DaemonBody> {
+    let raw_path = req.uri().path().to_string();
+    let rest = raw_path.strip_prefix("/__cx_mcp/").unwrap_or("");
+    let (nonce_seg, sub_path) = match rest.split_once('/') {
+        Some((n, s)) => (n, Some(s.trim_end_matches('/'))),
+        None => (rest, None),
+    };
+    if nonce_seg.is_empty() || nonce_seg != mgr.mcp_nonce {
+        return json_error_body(
+            StatusCode::FORBIDDEN,
+            "INVALID_MCP_NONCE",
+            "invalid daemon MCP capability nonce",
+        );
+    }
+
+    match sub_path.filter(|s| !s.is_empty()) {
+        None => {
+            if req.method() != Method::GET {
+                return json_error_body(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "METHOD_NOT_ALLOWED",
+                    "GET required to list active MCP servers",
+                );
+            }
+            let Ok(pseg) = validate_id_segment(&mgr.profile, "profile", "cx profile list") else {
+                return json_error_body(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_PROFILE",
+                    "invalid daemon profile name",
+                );
+            };
+            let mut snap = mgr.fresh_snapshot().await;
+            let list_url = format!("{}/v1/console/profiles/{pseg}/mcp", mgr.creds.server_url);
+            if let Ok(resp) = send_control_request(
+                mgr.http
+                    .get(list_url)
+                    .bearer_auth(&mgr.creds.access_token),
+                &mgr.creds.server_url,
+            )
+            .await
+                && resp.status().is_success()
+                && let Ok(overviews) = resp.json::<Vec<McpServerOverview>>().await
+            {
+                let fp = compute_mcp_overview_fingerprint(&overviews);
+                let missing_enabled = overviews
+                    .iter()
+                    .filter(|o| o.enabled)
+                    .any(|o| !snap.mcp_servers.iter().any(|m| m.id == o.id && m.url == o.url));
+                let stale_disabled = overviews
+                    .iter()
+                    .filter(|o| !o.enabled)
+                    .any(|o| snap.mcp_servers.iter().any(|m| m.id == o.id));
+                if (missing_enabled
+                    || stale_disabled
+                    || snap.mcp_fingerprint.as_deref() != Some(&fp))
+                    && let Ok(refreshed) = mgr
+                        .refresh_with_fingerprint(&snap.session_id, Some(fp))
+                        .await
+                {
+                    snap = refreshed;
+                }
+            }
+            let payload = serde_json::to_vec(&snap.mcp_servers).unwrap_or_else(|_| b"[]".to_vec());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(payload)).boxed())
+                .unwrap()
+        }
+        Some(target_seg) => {
+            if !matches!(
+                *req.method(),
+                Method::POST | Method::GET | Method::DELETE
+            ) {
+                return json_error_body(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "METHOD_NOT_ALLOWED",
+                    "MCP loopback endpoint accepts POST, GET, or DELETE",
+                );
+            }
+            let server_id = target_seg
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let mut snap = mgr.fresh_snapshot().await;
+            let mut found = snap.mcp_servers.iter().find(|m| m.id == server_id).cloned();
+            if found.is_none()
+                && let Ok(refreshed) = mgr.refresh_with_fingerprint(&snap.session_id, None).await
+            {
+                snap = refreshed;
+                found = snap.mcp_servers.iter().find(|m| m.id == server_id).cloned();
+            }
+            let Some(mcp_spec) = found else {
+                return json_error_body(
+                    StatusCode::NOT_FOUND,
+                    "UNKNOWN_MCP_SERVER",
+                    &format!(
+                        "MCP server '{server_id}' not found on profile '{}'",
+                        mgr.profile
+                    ),
+                );
+            };
+            let Ok(parsed) = parse_mcp_endpoint_url(&mcp_spec.url, true) else {
+                return json_error_body(
+                    StatusCode::BAD_GATEWAY,
+                    "INVALID_MCP_URL",
+                    "invalid upstream MCP server URL",
+                );
+            };
+
+            let method = req.method().as_str().to_string();
+            let mut headers = Vec::new();
+            let mut has_protocol_version = false;
+            for (k, v) in req.headers() {
+                let name = k.as_str();
+                if name.eq_ignore_ascii_case("host")
+                    || name.eq_ignore_ascii_case("connection")
+                    || name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    continue;
+                }
+                if mcp_spec
+                    .auth_header
+                    .as_deref()
+                    .is_some_and(|ah| !mcp_spec.virtual_key.is_empty() && name.eq_ignore_ascii_case(ah))
+                {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("mcp-protocol-version") {
+                    has_protocol_version = true;
+                }
+                headers.push((name.to_string(), v.as_bytes().to_vec()));
+            }
+            if !has_protocol_version
+                && let Some(ref pv) = mcp_spec.protocol
+                && !pv.trim().is_empty()
+            {
+                headers.push((
+                    "mcp-protocol-version".to_string(),
+                    pv.trim().as_bytes().to_vec(),
+                ));
+            }
+            headers.push((
+                "host".to_string(),
+                if (parsed.scheme == "https" && parsed.port == 443)
+                    || (parsed.scheme == "http" && parsed.port == 80)
+                {
+                    parsed.host.as_bytes().to_vec()
+                } else {
+                    format!("{}:{}", parsed.host, parsed.port).into_bytes()
+                },
+            ));
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return json_error_body(
+                        StatusCode::BAD_GATEWAY,
+                        "READ_BODY_FAILED",
+                        &format!("failed reading MCP client request body: {e}"),
+                    );
+                }
+            };
+
+            let mut attempted = false;
+            let (resp_meta, q_recv) = loop {
+                let mut iter_headers = headers.clone();
+                if let Some(ref hdr_name) = mcp_spec.auth_header
+                    && !mcp_spec.virtual_key.is_empty()
+                {
+                    let current_vk = snap
+                        .mcp_servers
+                        .iter()
+                        .find(|m| m.id == server_id)
+                        .map(|m| m.virtual_key.as_str())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&mcp_spec.virtual_key);
+                    let hdr_val = match mcp_spec.auth_scheme.as_deref() {
+                        Some(sc) if !sc.is_empty() => format!("{sc} {current_vk}"),
+                        _ => current_vk.to_string(),
+                    };
+                    iter_headers.push((hdr_name.clone(), hdr_val.into_bytes()));
+                }
+                let meta = RequestMeta {
+                    request_id: Uuid::new_v4().to_string(),
+                    method: method.clone(),
+                    scheme: parsed.scheme.clone(),
+                    host: parsed.host.clone(),
+                    port: parsed.port,
+                    path_and_query: parsed.path_and_query.clone(),
+                    headers: iter_headers,
+                    profile_hint: Some(mgr.profile.clone()),
+                };
+                match snap.tunnel.open_l7_stream(&meta).await {
+                    Ok((mut q_send, mut q_recv)) => {
+                        if !body_bytes.is_empty()
+                            && let Err(e) = q_send.write_all(&body_bytes).await
+                        {
+                            if !attempted
+                                && let Ok(snap2) =
+                                    mgr.refresh_if_stale(&snap.session_id).await
+                            {
+                                snap = snap2;
+                                attempted = true;
+                                continue;
+                            }
+                            return json_error_body(
+                                StatusCode::BAD_GATEWAY,
+                                "QUIC_WRITE_FAILED",
+                                &format!("failed writing MCP request to QUIC tunnel: {e}"),
+                            );
+                        }
+                        let _ = q_send.finish();
+                        match read_frame::<_, ResponseMeta>(&mut q_recv).await {
+                            Ok(rm) => break (rm, q_recv),
+                            Err(e)
+                                if !attempted
+                                    && let Ok(snap2) =
+                                        mgr.refresh_if_stale(&snap.session_id).await =>
+                            {
+                                snap = snap2;
+                                attempted = true;
+                                debug!(error = %e, "retrying daemon MCP request on renewed session");
+                                continue;
+                            }
+                            Err(e) => {
+                                return json_error_body(
+                                    StatusCode::BAD_GATEWAY,
+                                    "QUIC_READ_FAILED",
+                                    &format!("failed reading MCP response meta: {e}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(first_err) if !attempted => {
+                        attempted = true;
+                        let Ok(snap2) = mgr.refresh_if_stale(&snap.session_id).await else {
+                            return json_error_body(
+                                StatusCode::BAD_GATEWAY,
+                                "QUIC_STREAM_FAILED",
+                                &format!("failed opening QUIC L7 stream: {first_err}"),
+                            );
+                        };
+                        snap = snap2;
+                    }
+                    Err(e) => {
+                        return json_error_body(
+                            StatusCode::BAD_GATEWAY,
+                            "QUIC_STREAM_FAILED",
+                            &format!("failed opening QUIC L7 stream: {e}"),
+                        );
+                    }
+                }
+            };
+
+            let status = StatusCode::from_u16(resp_meta.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_meta.headers {
+                if k.eq_ignore_ascii_case("transfer-encoding")
+                    || k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("connection")
+                {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) =
+                    (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_bytes(v))
+                {
+                    builder = builder.header(hn, hv);
+                }
+            }
+
+            let (tx, rx) = mpsc::channel::<Bytes>(32);
+            tokio::spawn(async move {
+                let mut q_recv = q_recv;
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match q_recv.read(&mut buf).await {
+                        Ok(Some(0)) => continue,
+                        Ok(Some(n)) => {
+                            if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            });
+
+            builder
+                .body(ChannelBody { rx }.boxed())
+                .unwrap_or_else(|_| {
+                    json_error_body(
+                        StatusCode::BAD_GATEWAY,
+                        "RESPONSE_BUILD_ERROR",
+                        "failed constructing HTTP MCP response",
+                    )
+                })
+        }
+    }
+}
+
 async fn handle_daemon_proxy_request(
     req: Request<Incoming>,
     mgr: Arc<DaemonSessionManager>,
     expected_auth: &str,
-) -> Response<Full<Bytes>> {
+) -> Response<DaemonBody> {
+    if req.uri().scheme().is_none()
+        && req.uri().path().starts_with("/__cx_mcp/")
+        && req
+            .uri()
+            .host()
+            .is_none_or(|h| matches!(h, "127.0.0.1" | "::1" | "[::1]" | "localhost"))
+    {
+        return handle_daemon_mcp_request(req, mgr).await;
+    }
+
     if !check_proxy_basic_auth(&req, expected_auth) {
-        return proxy_auth_required_response();
+        return box_full_response(proxy_auth_required_response());
     }
 
     if req.method() == Method::GET && req.uri().path() == "/__cx_healthz" {
@@ -612,7 +1026,7 @@ async fn handle_daemon_proxy_request(
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(body)))
+                .body(Full::new(Bytes::from(body)).boxed())
                 .unwrap();
         }
     }
@@ -622,7 +1036,7 @@ async fn handle_daemon_proxy_request(
         let Some((host, port)) = parse_host_port(authority, 443) else {
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from("invalid CONNECT authority")))
+                .body(Full::new(Bytes::from("invalid CONNECT authority")).boxed())
                 .unwrap();
         };
 
@@ -638,7 +1052,7 @@ async fn handle_daemon_proxy_request(
 
         return Response::builder()
             .status(StatusCode::OK)
-            .body(Full::new(Bytes::new()))
+            .body(Full::new(Bytes::new()).boxed())
             .unwrap();
     }
 
@@ -658,16 +1072,19 @@ async fn handle_daemon_proxy_request(
     match snap.policy.resolve(&host, port) {
         RouteDecision::Deny => {
             warn!(host = %host, port, "plain HTTP request denied by policy");
-            error_response(StatusCode::FORBIDDEN, &format!("denied by routing policy ({host})"))
+            box_full_response(error_response(
+                StatusCode::FORBIDDEN,
+                &format!("denied by routing policy ({host})"),
+            ))
         }
         RouteDecision::Inject | RouteDecision::ServerHttpPassthrough => {
-            forward_daemon_http(&mgr, req, "http", &host, port).await
+            box_full_response(forward_daemon_http(&mgr, req, "http", &host, port).await)
         }
         RouteDecision::ClientPassthrough | RouteDecision::ServerTunnel => {
-            error_response(
+            box_full_response(error_response(
                 StatusCode::BAD_GATEWAY,
                 "plain HTTP forwarding requires inject or server_http_passthrough policy",
-            )
+            ))
         }
     }
 }
@@ -959,6 +1376,7 @@ pub async fn ensure_daemon_running(
     if let Some(mut existing) = read_state_file(&dir)
         && existing.server_url == creds.server_url
         && existing.profile == profile
+        && !existing.mcp_nonce.is_empty()
         && existing.ca_bundle_path.exists()
         && existing.ca_extra_path.exists()
         && let Some(health) = probe_daemon_health(&existing).await
@@ -967,11 +1385,11 @@ pub async fn ensure_daemon_running(
             warn!(error = %e, "failed to sync client credential files");
         }
         let bin_dir = dir.join("bin");
-        match write_client_shims(&bin_dir, &existing.client) {
-            Ok(true) => existing.shim_bin_dir = Some(bin_dir),
-            Ok(false) => existing.shim_bin_dir = None,
-            Err(e) => warn!(error = %e, "failed to refresh client shims"),
+        if let Err(e) = write_client_shims(&bin_dir, &existing.client) {
+            warn!(error = %e, "failed to refresh client shims");
         }
+        write_daemon_mcpx_shim(&bin_dir)?;
+        existing.shim_bin_dir = Some(bin_dir);
         return Ok((existing, health, false));
     }
 
@@ -1190,7 +1608,7 @@ async fn collect_all_daemon_statuses(creds: Option<&ClientCredentials>) -> anyho
     Ok(entries)
 }
 
-fn resolve_profile_for_creds(
+pub(crate) fn resolve_profile_for_creds(
     explicit: Option<String>,
     creds: &ClientCredentials,
 ) -> anyhow::Result<String> {
@@ -1276,6 +1694,13 @@ pub fn render_activate_script(
     kv_exports.push(("NODE_EXTRA_CA_CERTS".to_string(), extra_str));
     kv_exports.push(("CX_ACTIVE_PROFILE".to_string(), state.profile.clone()));
     kv_exports.push(("CX_ACTIVE_PROXY".to_string(), state.proxy_addr.clone()));
+    kv_exports.push(("CX_BIN".to_string(), self_exe.to_string()));
+    if !state.mcp_nonce.is_empty() {
+        kv_exports.push((
+            "CX_MCP_DAEMON_ENDPOINT".to_string(),
+            format!("http://{}/__cx_mcp/{}", state.proxy_addr, state.mcp_nonce),
+        ));
+    }
     let shim_dir_str = state
         .shim_bin_dir
         .as_ref()
@@ -1831,6 +2256,7 @@ mod tests {
                 virtual_key: "fj_file_1".into(),
                 virtual_key_prefix: "fj_cx_".into(),
             }],
+            mcp_servers: vec![],
         };
         let rotated = ClientLaunchSpec {
             env_inject: BTreeMap::from([
@@ -1853,6 +2279,7 @@ mod tests {
                 virtual_key: "fj_file_2".into(),
                 virtual_key_prefix: "fj_cx_".into(),
             }],
+            mcp_servers: vec![],
         };
         let map = build_vk_translation_map(&init, &rotated);
         assert_eq!(map.get("gho_init_1").map(String::as_str), Some("gho_rot_2"));
@@ -1875,6 +2302,7 @@ mod tests {
             profile: "default".into(),
             proxy_addr: "127.0.0.1:43125".into(),
             proxy_nonce: "nonce123".into(),
+            mcp_nonce: "mcpnonce123".into(),
             ca_bundle_path: PathBuf::from("/tmp/cx-test/ca-bundle.pem"),
             ca_extra_path: PathBuf::from("/tmp/cx-test/ca-extra.pem"),
             started_at: 1_700_000_000,
@@ -1888,6 +2316,7 @@ mod tests {
                     virtual_key: "fj_cx_test456".into(),
                 }],
                 files: vec![],
+                mcp_servers: vec![],
             },
             shim_bin_dir: Some(PathBuf::from("/tmp/cx-test/bin")),
         }

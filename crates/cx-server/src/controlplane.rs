@@ -1056,12 +1056,23 @@ async fn create_virtual_key(
             "token cannot access this profile".into(),
         ));
     }
-    let platform = match req.platform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(plat_id) => profile.platforms.get(plat_id).ok_or((
-            StatusCode::NOT_FOUND,
-            format!("platform '{}' not found in profile '{}'", plat_id, profile.name),
-        ))?,
-        None if profile.platforms.len() == 1 => profile.platforms.values().next().unwrap(),
+    let (target_id, vk_spec) = match req.platform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(plat_id) => {
+            if let Some(plat) = profile.platforms.get(plat_id) {
+                (&plat.id, &plat.virtual_key)
+            } else if let Some(mcp) = profile.mcp_servers.get(plat_id) {
+                (&mcp.id, &mcp.virtual_key)
+            } else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("platform '{}' not found in profile '{}'", plat_id, profile.name),
+                ));
+            }
+        }
+        None if profile.platforms.len() == 1 => {
+            let plat = profile.platforms.values().next().unwrap();
+            (&plat.id, &plat.virtual_key)
+        }
         None if profile.platforms.is_empty() => {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1079,7 +1090,7 @@ async fn create_virtual_key(
         }
     };
 
-    let vk = platform.virtual_key.generate();
+    let vk = vk_spec.generate();
     let expires_at = req
         .ttl_secs
         .map(|seconds| {
@@ -1092,7 +1103,7 @@ async fn create_virtual_key(
         .transpose()?;
     let id = state
         .store
-        .create_virtual_key(&principal.user.id, &profile.name, &platform.id, &vk, expires_at)
+        .create_virtual_key(&principal.user.id, &profile.name, target_id, &vk, expires_at)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -1100,7 +1111,7 @@ async fn create_virtual_key(
         id,
         virtual_key: vk,
         profile: profile.name.clone(),
-        platform: platform.id.clone(),
+        platform: target_id.clone(),
         expires_at,
     }))
 }
@@ -1318,6 +1329,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![
                     PlatformSpec {
                         id: "github".into(),

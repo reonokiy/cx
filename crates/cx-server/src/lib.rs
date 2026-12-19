@@ -79,6 +79,7 @@ async fn seed_default_profile_if_empty(
         deny_hosts: vec![],
         fallback: DefaultRouteAction::ClientPassthrough,
         platforms: vec![],
+        mcp_servers: vec![],
     };
 
     let rev = uuid::Uuid::new_v4().to_string();
@@ -106,6 +107,7 @@ async fn seed_dev_profile_if_empty(store: &Arc<dyn ServerStore>) -> anyhow::Resu
         allowed_users: vec![],
         deny_hosts: vec![],
         fallback: DefaultRouteAction::ClientPassthrough,
+        mcp_servers: vec![],
         platforms: vec![
             PlatformSpec {
                 id: "github".into(),
@@ -126,6 +128,8 @@ async fn seed_dev_profile_if_empty(store: &Arc<dyn ServerStore>) -> anyhow::Resu
                     methods: vec!["GET".into()],
                     hosts: vec!["api.github.com".into()],
                     paths: vec!["/repos/example/internal/**".into()],
+                    mcp_methods: vec![],
+                    mcp_tools: vec![],
                 }],
                 routing: PlatformRoutingOverride::default(),
                 allow_insecure_http: false,
@@ -468,6 +472,7 @@ mod tests {
                     allowed_users: vec![],
                     deny_hosts: vec![],
                     fallback: DefaultRouteAction::ClientPassthrough,
+                    mcp_servers: vec![],
                     platforms: vec![PlatformSpec {
                         id: "github".into(),
                         provider_id: "github".into(),
@@ -620,6 +625,7 @@ paths = ["/**"]
                     allowed_users: vec![],
                     deny_hosts: vec![],
                     fallback: DefaultRouteAction::ClientPassthrough,
+                    mcp_servers: vec![],
                     platforms: vec![
                         PlatformSpec {
                             id: "saas-a".into(),

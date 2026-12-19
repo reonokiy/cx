@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog"
 import {
   Field,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -59,6 +60,8 @@ interface RuleFormValues {
   methods: string[]
   hostsText: string
   pathsText: string
+  mcpMethodsText: string
+  mcpToolsText: string
 }
 
 interface RuleEditorDialogProps {
@@ -93,6 +96,8 @@ export function RuleEditorDialog({
       methods: z.array(z.string()).max(100, t("rule.errMaxMethods")),
       hostsText: lineListSchema,
       pathsText: lineListSchema,
+      mcpMethodsText: lineListSchema,
+      mcpToolsText: lineListSchema,
     })
   }, [t])
 
@@ -103,6 +108,8 @@ export function RuleEditorDialog({
       methods: normalizeMethods(rule?.methods),
       hostsText: rule?.hosts.join("\n") ?? "",
       pathsText: rule?.paths.join("\n") ?? "",
+      mcpMethodsText: rule?.mcp_methods?.join("\n") ?? "",
+      mcpToolsText: rule?.mcp_tools?.join("\n") ?? "",
     },
   })
 
@@ -113,6 +120,8 @@ export function RuleEditorDialog({
         methods: normalizeMethods(rule?.methods),
         hostsText: rule?.hosts.join("\n") ?? "",
         pathsText: rule?.paths.join("\n") ?? "",
+        mcpMethodsText: rule?.mcp_methods?.join("\n") ?? "",
+        mcpToolsText: rule?.mcp_tools?.join("\n") ?? "",
       })
     }
   }, [open, rule, form])
@@ -133,17 +142,23 @@ export function RuleEditorDialog({
   }
 
   function handleSave(values: RuleFormValues) {
+    const mcpMethods = splitLines(values.mcpMethodsText)
+    const mcpTools = splitLines(values.mcpToolsText)
     onSubmitRule({
       effect: values.effect as PolicyEffect,
       methods: normalizeMethods(values.methods),
       hosts: splitLines(values.hostsText),
       paths: splitLines(values.pathsText),
+      ...(mcpMethods.length > 0 ? { mcp_methods: mcpMethods } : {}),
+      ...(mcpTools.length > 0 ? { mcp_tools: mcpTools } : {}),
     })
     onOpenChange(false)
   }
 
   const hostsError = form.formState.errors.hostsText
   const pathsError = form.formState.errors.pathsText
+  const mcpMethodsError = form.formState.errors.mcpMethodsText
+  const mcpToolsError = form.formState.errors.mcpToolsText
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -273,6 +288,44 @@ export function RuleEditorDialog({
                   {...form.register("pathsText")}
                 />
                 {pathsError && <FieldError errors={[pathsError]} />}
+              </Field>
+
+              {/* Optional MCP Method Globs */}
+              <Field data-invalid={Boolean(mcpMethodsError) || undefined}>
+                <FieldLabel htmlFor="rule-mcp-methods">
+                  {t("rule.mcpMethods")}
+                </FieldLabel>
+                <Textarea
+                  id="rule-mcp-methods"
+                  rows={2}
+                  aria-invalid={Boolean(mcpMethodsError) || undefined}
+                  className="font-mono text-xs"
+                  placeholder={"initialize\nnotifications/*\ntools/list\ntools/call"}
+                  {...form.register("mcpMethodsText")}
+                />
+                <FieldDescription className="text-xs">
+                  {t("rule.mcpMethodsHint")}
+                </FieldDescription>
+                {mcpMethodsError && <FieldError errors={[mcpMethodsError]} />}
+              </Field>
+
+              {/* Optional MCP Tool Globs */}
+              <Field data-invalid={Boolean(mcpToolsError) || undefined}>
+                <FieldLabel htmlFor="rule-mcp-tools">
+                  {t("rule.mcpTools")}
+                </FieldLabel>
+                <Textarea
+                  id="rule-mcp-tools"
+                  rows={2}
+                  aria-invalid={Boolean(mcpToolsError) || undefined}
+                  className="font-mono text-xs"
+                  placeholder={"read_*\nget_status"}
+                  {...form.register("mcpToolsText")}
+                />
+                <FieldDescription className="text-xs">
+                  {t("rule.mcpToolsHint")}
+                </FieldDescription>
+                {mcpToolsError && <FieldError errors={[mcpToolsError]} />}
               </Field>
             </FieldGroup>
           </ScrollArea>

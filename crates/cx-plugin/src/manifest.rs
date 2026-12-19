@@ -8,6 +8,7 @@ pub const BUILTIN_GITHUB_TOML: &str = include_str!("../../../providers/github.to
 pub const BUILTIN_OPENAI_TOML: &str = include_str!("../../../providers/openai.toml");
 pub const BUILTIN_FORGEJO_TOML: &str = include_str!("../../../providers/forgejo.toml");
 pub const BUILTIN_HUGGINGFACE_TOML: &str = include_str!("../../../providers/huggingface.toml");
+pub const BUILTIN_MCP_HTTP_TOML: &str = include_str!("../../../providers/mcp-http.toml");
 pub const BUILTIN_GENERIC_HTTP_TOML: &str = include_str!("../../../providers/generic-http.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
@@ -44,6 +45,9 @@ pub struct ProviderManifest {
     /// Optional declarative client config/credential file merge rules (e.g. `$XDG_DATA_HOME/forgejo-cli/keys.json`).
     #[serde(default)]
     pub files: Vec<FileRuleTemplate>,
+    /// Optional declarative remote MCP server endpoints (Streamable HTTP) exposed via `cx mcp stdio`.
+    #[serde(default)]
+    pub mcp: Vec<McpEndpointTemplate>,
     /// Tier 1 credential injection rules. Their hosts are automatically aggregated
     /// as the provider's Tier 1 `inject_hosts` (single source of truth).
     #[serde(default)]
@@ -172,6 +176,22 @@ pub struct FileRuleTemplate {
     pub defaults: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpEndpointTemplate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub transport: cx_protocol::McpTransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
 fn default_file_format() -> ClientFileFormat {
     ClientFileFormat::JsonMerge
 }
@@ -231,7 +251,7 @@ pub enum PolicyEffect {
     Deny,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyRuleConfig {
     pub effect: PolicyEffect,
@@ -241,6 +261,10 @@ pub struct PolicyRuleConfig {
     pub hosts: Vec<String>,
     #[serde(default = "default_wildcard_paths")]
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tools: Vec<String>,
 }
 
 fn default_wildcard_methods() -> Vec<String> {
@@ -249,6 +273,169 @@ fn default_wildcard_methods() -> Vec<String> {
 
 fn default_wildcard_paths() -> Vec<String> {
     vec!["/**".into()]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mcp_preset() -> Option<String> {
+    Some("readonly".into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthMode {
+    #[default]
+    Bearer,
+    Header,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerSpec {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub auth_mode: McpAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<crate::registry::SecretBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default = "default_mcp_preset")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<PolicyRuleConfig>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+pub fn build_mcp_preset_rules(
+    preset: Option<&str>,
+    host: &str,
+    path_only: &str,
+) -> Result<Vec<PolicyRuleConfig>, String> {
+    let Some(name) = preset.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if name.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    let base = path_only.trim_end_matches('/');
+    let (exact_paths, full_paths) = if base.is_empty() {
+        (vec!["/".to_string()], vec!["/**".to_string()])
+    } else {
+        (
+            vec![base.to_string(), format!("{base}/")],
+            vec![base.to_string(), format!("{base}/"), format!("{base}/**")],
+        )
+    };
+
+    match name {
+        "discovery" => Ok(vec![
+            PolicyRuleConfig {
+                effect: PolicyEffect::Allow,
+                methods: vec!["GET".into(), "DELETE".into()],
+                hosts: vec![host_lc.clone()],
+                paths: exact_paths.clone(),
+                mcp_methods: vec![],
+                mcp_tools: vec![],
+            },
+            PolicyRuleConfig {
+                effect: PolicyEffect::Allow,
+                methods: vec!["POST".into()],
+                hosts: vec![host_lc],
+                paths: exact_paths,
+                mcp_methods: vec![
+                    "initialize".into(),
+                    "notifications/*".into(),
+                    "ping".into(),
+                    "tools/list".into(),
+                    "resources/list".into(),
+                    "resources/templates/list".into(),
+                    "prompts/list".into(),
+                    "completion/complete".into(),
+                    "logging/setLevel".into(),
+                ],
+                mcp_tools: vec![],
+            },
+        ]),
+        "readonly" => Ok(vec![
+            PolicyRuleConfig {
+                effect: PolicyEffect::Allow,
+                methods: vec!["GET".into(), "DELETE".into()],
+                hosts: vec![host_lc.clone()],
+                paths: exact_paths.clone(),
+                mcp_methods: vec![],
+                mcp_tools: vec![],
+            },
+            PolicyRuleConfig {
+                effect: PolicyEffect::Allow,
+                methods: vec!["POST".into()],
+                hosts: vec![host_lc.clone()],
+                paths: exact_paths.clone(),
+                mcp_methods: vec![
+                    "initialize".into(),
+                    "notifications/*".into(),
+                    "ping".into(),
+                    "tools/list".into(),
+                    "resources/list".into(),
+                    "resources/templates/list".into(),
+                    "resources/read".into(),
+                    "prompts/list".into(),
+                    "prompts/get".into(),
+                    "completion/complete".into(),
+                    "logging/setLevel".into(),
+                ],
+                mcp_tools: vec![],
+            },
+            PolicyRuleConfig {
+                effect: PolicyEffect::Allow,
+                methods: vec!["POST".into()],
+                hosts: vec![host_lc],
+                paths: exact_paths,
+                mcp_methods: vec!["tools/call".into()],
+                mcp_tools: vec![
+                    "get_*".into(),
+                    "list_*".into(),
+                    "read_*".into(),
+                    "search_*".into(),
+                    "find_*".into(),
+                    "query_*".into(),
+                    "describe_*".into(),
+                    "fetch_*".into(),
+                    "inspect_*".into(),
+                    "show_*".into(),
+                    "count_*".into(),
+                    "check_*".into(),
+                    "status*".into(),
+                    "whoami*".into(),
+                ],
+            },
+        ]),
+        "full" => Ok(vec![PolicyRuleConfig {
+            effect: PolicyEffect::Allow,
+            methods: vec!["*".into()],
+            hosts: vec![host_lc],
+            paths: full_paths,
+            mcp_methods: vec![],
+            mcp_tools: vec![],
+        }]),
+        other => Err(format!("unknown MCP policy preset '{other}'")),
+    }
 }
 
 /// Interpolate both short `{{key}}` and legacy `{{params.key}}` placeholders.

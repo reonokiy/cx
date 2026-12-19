@@ -6,6 +6,7 @@ import {
   type CreateScopedTokenRequest,
   type CreateVirtualKeyRequest,
   type CustomProviderManifestPayload,
+  type McpServerSpec,
   type UpdateProfileInput,
   type UpsertSecretRequest,
 } from "@/lib/api"
@@ -263,6 +264,50 @@ export function useDeleteCustomProviderMutation() {
         queryClient.invalidateQueries({ queryKey: queryKeys.consoleContext }),
         queryClient.invalidateQueries({ queryKey: queryKeys.customProviders }),
       ])
+    },
+  })
+}
+
+export function useCreateMcpServerMutation(profile: string) {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: McpServerSpec) =>
+      api!.createMcpServer(profile, payload),
+    onSuccess: async () => {
+      await refreshContext()
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.profileDetail(profile),
+      })
+    },
+  })
+}
+
+export function useUpdateMcpServerMutation(profile: string) {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, spec }: { id: string; spec: McpServerSpec }) =>
+      api!.updateMcpServer(profile, id, spec),
+    onSuccess: async () => {
+      await refreshContext()
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.profileDetail(profile),
+      })
+    },
+  })
+}
+
+export function useDeleteMcpServerMutation(profile: string) {
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api!.deleteMcpServer(profile, id),
+    onSuccess: async () => {
+      await refreshContext()
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.profileDetail(profile),
+      })
     },
   })
 }

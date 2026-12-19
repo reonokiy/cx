@@ -4,10 +4,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use cx_crypto::{VirtualKeySpec, VirtualKeySpecError};
+use cx_crypto::{VirtualKeyCharset, VirtualKeyFormat, VirtualKeySpec, VirtualKeySpecError};
 use cx_protocol::{
-    ClientFileRoot, ClientFileSpec, ClientLaunchSpec, DefaultRouteAction, GitRewriteRule,
-    RoutingPolicy, host_matches_pattern,
+    ClientFileRoot, ClientFileSpec, ClientLaunchSpec, ClientMcpServerSpec, DefaultRouteAction,
+    GitRewriteRule, McpTransportKind, RoutingPolicy, host_matches_pattern,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,9 +18,12 @@ use crate::injector::{
 };
 use crate::manifest::{
     BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
-    BUILTIN_HUGGINGFACE_TOML, BUILTIN_OPENAI_TOML, FileRuleTemplate, InjectMode, InjectRuleConfig,
-    PolicyRuleConfig, ProviderManifest, render_client_template, render_params,
+    BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML, BUILTIN_OPENAI_TOML, FileRuleTemplate,
+    InjectMode, InjectRuleConfig, McpAuthMode, McpEndpointTemplate, McpServerSpec,
+    PolicyRuleConfig, ProviderManifest, build_mcp_preset_rules, render_client_template,
+    render_params,
 };
+use crate::mcp::{is_valid_mcp_alias, parse_mcp_endpoint_url};
 use crate::policy::{CompiledPolicy, PolicyCompileError};
 use crate::validator::{
     HostPatternValidator, ValidationError, pattern_is_subset_of, patterns_overlap,
@@ -66,6 +69,12 @@ pub enum PluginError {
     #[error("file target '{target}' claimed by both platform '{first_platform}' and '{second_platform}'")]
     FileTargetConflict {
         target: String,
+        first_platform: String,
+        second_platform: String,
+    },
+    #[error("MCP alias '{id}' claimed by both platform '{first_platform}' and '{second_platform}'")]
+    McpIdConflict {
+        id: String,
         first_platform: String,
         second_platform: String,
     },
@@ -188,6 +197,56 @@ pub struct ProfileSpec {
     pub fallback: DefaultRouteAction,
     #[serde(default)]
     pub platforms: Vec<PlatformSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServerSpec>,
+}
+
+pub struct ResolvedMcpServer {
+    pub spec: McpServerSpec,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub url: String,
+    pub enabled: bool,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path_only: String,
+    pub path_and_query: String,
+    pub auth_mode: McpAuthMode,
+    pub effective_auth_header: Option<String>,
+    pub effective_auth_scheme: Option<String>,
+    pub secret_bindings: BTreeMap<String, SecretBinding>,
+    pub secret_fields: Vec<String>,
+    pub virtual_key: VirtualKeySpec,
+    pub injectors: Vec<Arc<dyn AuthInjector>>,
+    pub policy: CompiledPolicy,
+    pub preset: Option<String>,
+    pub preset_rules: Vec<PolicyRuleConfig>,
+    pub custom_rules: Vec<PolicyRuleConfig>,
+}
+
+pub enum L7Target<'a> {
+    Mcp(&'a ResolvedMcpServer),
+    Platform(&'a ResolvedPlatform),
+}
+
+pub fn mcp_path_matches(base_path: &str, req_path_only: &str) -> bool {
+    let base = base_path.trim_end_matches('/');
+    if base.is_empty() {
+        return true;
+    }
+    req_path_only == base || req_path_only.starts_with(&format!("{base}/"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMcpEndpoint {
+    pub id: String,
+    pub url: String,
+    pub transport: McpTransportKind,
+    pub auth_header: Option<String>,
+    pub auth_scheme: Option<String>,
+    pub protocol: Option<String>,
 }
 
 pub struct ResolvedPlatform {
@@ -207,6 +266,7 @@ pub struct ResolvedPlatform {
     pub env_template: BTreeMap<String, String>,
     pub git_template: Vec<(String, Vec<String>, String)>,
     pub file_template: Vec<FileRuleTemplate>,
+    pub mcp_endpoints: Vec<ResolvedMcpEndpoint>,
     pub injectors: Vec<Arc<dyn AuthInjector>>,
     pub policy: CompiledPolicy,
     pub preset: Option<String>,
@@ -245,18 +305,26 @@ pub struct ResolvedProfile {
     pub name: String,
     pub description: String,
     pub platforms: BTreeMap<String, ResolvedPlatform>,
+    pub mcp_servers: BTreeMap<String, ResolvedMcpServer>,
     pub routing: RoutingPolicy,
     pub allowed_groups: Vec<String>,
     pub allowed_users: Vec<String>,
 }
 
 impl ResolvedProfile {
-    /// Generate a fresh per-platform ephemeral virtual key for a new QUIC session.
+    /// Generate fresh per-platform and per-MCP-server ephemeral virtual keys for a new QUIC session.
     pub fn generate_ephemeral_virtual_keys(&self) -> BTreeMap<String, String> {
-        self.platforms
+        let mut vks: BTreeMap<String, String> = self
+            .platforms
             .iter()
             .map(|(id, p)| (id.clone(), p.virtual_key.generate()))
-            .collect()
+            .collect();
+        for (id, mcp) in &self.mcp_servers {
+            if mcp.enabled && !mcp.injectors.is_empty() {
+                vks.insert(id.clone(), mcp.virtual_key.generate());
+            }
+        }
+        vks
     }
 
     /// Merge all attached platforms' client launch instructions using each platform's virtual key.
@@ -267,6 +335,7 @@ impl ResolvedProfile {
         let mut env_inject = BTreeMap::new();
         let mut git_rewrites = Vec::new();
         let mut files = Vec::new();
+        let mut mcp_servers = Vec::new();
 
         for (id, platform) in &self.platforms {
             let Some(vk) = virtual_keys.get(id) else {
@@ -304,13 +373,81 @@ impl ResolvedProfile {
                     virtual_key_prefix: platform.virtual_key.prefix.clone(),
                 });
             }
+            for mcp in &platform.mcp_endpoints {
+                mcp_servers.push(ClientMcpServerSpec {
+                    id: mcp.id.clone(),
+                    platform_id: platform.id.clone(),
+                    url: mcp.url.clone(),
+                    transport: mcp.transport,
+                    auth_header: mcp.auth_header.clone(),
+                    auth_scheme: mcp.auth_scheme.clone(),
+                    protocol: mcp.protocol.clone(),
+                    virtual_key: if mcp.auth_header.is_some() {
+                        vk.clone()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+        }
+
+        for (id, mcp) in &self.mcp_servers {
+            if !mcp.enabled {
+                continue;
+            }
+            let vk = if mcp.injectors.is_empty() {
+                String::new()
+            } else {
+                match virtual_keys.get(id) {
+                    Some(v) => v.clone(),
+                    None => continue,
+                }
+            };
+            mcp_servers.push(ClientMcpServerSpec {
+                id: mcp.id.clone(),
+                platform_id: mcp.id.clone(),
+                url: mcp.url.clone(),
+                transport: McpTransportKind::StreamableHttp,
+                auth_header: mcp.effective_auth_header.clone(),
+                auth_scheme: mcp.effective_auth_scheme.clone(),
+                protocol: mcp.spec.protocol.clone(),
+                virtual_key: vk,
+            });
         }
 
         ClientLaunchSpec {
             env_inject,
             git_rewrites,
             files,
+            mcp_servers,
         }
+    }
+
+    pub fn find_l7_target(
+        &self,
+        host: &str,
+        port: u16,
+        path_and_query: &str,
+    ) -> Option<L7Target<'_>> {
+        let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+        let req_path_only = path_and_query
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(path_and_query);
+        if let Some(mcp) = self
+            .mcp_servers
+            .values()
+            .filter(|m| {
+                m.enabled
+                    && m.host == host_clean
+                    && m.port == port
+                    && mcp_path_matches(&m.path_only, req_path_only)
+            })
+            .max_by_key(|m| m.path_only.trim_end_matches('/').len())
+        {
+            return Some(L7Target::Mcp(mcp));
+        }
+        self.find_platform_for_l7_host(host).map(L7Target::Platform)
     }
 
     pub fn find_platform_for_l7_host(&self, host: &str) -> Option<&ResolvedPlatform> {
@@ -382,6 +519,8 @@ pub struct ProviderCatalogEntry {
     pub secret_fields: Vec<String>,
     pub default_inject_hosts: Vec<String>,
     pub default_passthrough_hosts: Vec<String>,
+    #[serde(default)]
+    pub default_mcp_endpoints: Vec<String>,
     pub presets: BTreeMap<String, Vec<PolicyRuleConfig>>,
 }
 
@@ -502,6 +641,11 @@ impl ProviderRegistry {
             .iter()
             .map(|h| render_params(h, &defaults))
             .collect();
+        let default_mcp_endpoints = manifest
+            .mcp
+            .iter()
+            .map(|m| render_params(&m.url, &defaults).replace("{{platform_id}}", &manifest.id))
+            .collect();
 
         ProviderCatalogEntry {
             id: manifest.id.clone(),
@@ -515,6 +659,7 @@ impl ProviderRegistry {
             secret_fields,
             default_inject_hosts,
             default_passthrough_hosts,
+            default_mcp_endpoints,
             presets: manifest.presets.clone(),
         }
     }
@@ -666,6 +811,39 @@ impl ProviderRegistry {
                 .validate_tunnel_host(&render_params(h, &host_rule_params))?;
         }
 
+        let manifest_inject_hosts: Vec<String> = manifest
+            .inject
+            .iter()
+            .flat_map(|inj| inj.hosts.iter())
+            .map(|h| {
+                render_params(h, &host_rule_params)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let manifest_http_passthrough_hosts: Vec<String> = manifest
+            .http_passthrough_hosts
+            .iter()
+            .map(|h| {
+                render_params(h, &host_rule_params)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let manifest_platform_id = if is_valid_mcp_alias(&manifest.id) {
+            manifest.id.clone()
+        } else {
+            manifest.id.replace('.', "-")
+        };
+        resolve_mcp_endpoints_inner(
+            &manifest.mcp,
+            &manifest_platform_id,
+            &host_rule_params,
+            &manifest_inject_hosts,
+            &manifest_http_passthrough_hosts,
+            false,
+        )?;
+
         for (preset_name, rules) in &manifest.presets {
             if preset_name.trim().is_empty() {
                 return Err(PluginError::InvalidManifest(
@@ -771,6 +949,38 @@ impl ProviderRegistry {
         for h in &manifest.http_passthrough_hosts {
             validator.validate_tunnel_host(&render_params(h, &params))?;
         }
+        let manifest_inject_hosts: Vec<String> = manifest
+            .inject
+            .iter()
+            .flat_map(|inj| inj.hosts.iter())
+            .map(|h| {
+                render_params(h, &params)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let manifest_http_passthrough_hosts: Vec<String> = manifest
+            .http_passthrough_hosts
+            .iter()
+            .map(|h| {
+                render_params(h, &params)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let manifest_platform_id = if is_valid_mcp_alias(&manifest.id) {
+            manifest.id.clone()
+        } else {
+            manifest.id.replace('.', "-")
+        };
+        resolve_mcp_endpoints_inner(
+            &manifest.mcp,
+            &manifest_platform_id,
+            &params,
+            &manifest_inject_hosts,
+            &manifest_http_passthrough_hosts,
+            false,
+        )?;
         for rules in manifest.presets.values() {
             let rendered: Vec<PolicyRuleConfig> = rules
                 .iter()
@@ -794,6 +1004,7 @@ impl ProviderRegistry {
         let mut claimed_git_hosts: BTreeMap<String, String> = BTreeMap::new(); // git_host -> platform_id
         let mut claimed_file_targets: BTreeMap<(ClientFileRoot, String, Vec<String>), String> =
             BTreeMap::new();
+        let mut claimed_mcp_ids: BTreeMap<String, String> = BTreeMap::new();
 
         // Aggregated 3-tier routing across all platforms
         let mut agg_inject_hosts = Vec::new();
@@ -895,6 +1106,18 @@ impl ProviderRegistry {
                 }
             }
 
+            for mcp in &resolved.mcp_endpoints {
+                if let Some(first_platform) =
+                    claimed_mcp_ids.insert(mcp.id.clone(), resolved.id.clone())
+                {
+                    return Err(PluginError::McpIdConflict {
+                        id: mcp.id.clone(),
+                        first_platform,
+                        second_platform: resolved.id.clone(),
+                    });
+                }
+            }
+
             for h in &resolved.server_tunnel_hosts {
                 if seen_tunnel.insert(h.clone()) {
                     agg_tunnel_hosts.push(h.clone());
@@ -917,6 +1140,67 @@ impl ProviderRegistry {
             deny_hosts.push(self.validator.validate_tunnel_host(raw)?);
         }
 
+        let mut mcp_servers = BTreeMap::new();
+        let mut seen_mcp_endpoints: BTreeSet<(String, String, u16, String)> = BTreeSet::new();
+        for mspec in &spec.mcp_servers {
+            if platforms.contains_key(&mspec.id) {
+                return Err(PluginError::DuplicatePlatformId(mspec.id.clone()));
+            }
+            if let Some(first_platform) = claimed_mcp_ids.get(&mspec.id) {
+                return Err(PluginError::McpIdConflict {
+                    id: mspec.id.clone(),
+                    first_platform: first_platform.clone(),
+                    second_platform: mspec.id.clone(),
+                });
+            }
+
+            let resolved_mcp = self.resolve_mcp_server(&spec.name, mspec, &deny_hosts)?;
+            claimed_mcp_ids.insert(resolved_mcp.id.clone(), resolved_mcp.id.clone());
+
+            if resolved_mcp.enabled {
+                let norm_path = {
+                    let b = resolved_mcp.path_only.trim_end_matches('/');
+                    if b.is_empty() {
+                        "/".to_string()
+                    } else {
+                        b.to_string()
+                    }
+                };
+                let ep_key = (
+                    resolved_mcp.scheme.clone(),
+                    resolved_mcp.host.clone(),
+                    resolved_mcp.port,
+                    norm_path,
+                );
+                if !seen_mcp_endpoints.insert(ep_key) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "duplicate MCP endpoint '{}://{}:{}{}' in profile '{}'",
+                        resolved_mcp.scheme,
+                        resolved_mcp.host,
+                        resolved_mcp.port,
+                        resolved_mcp.path_only,
+                        spec.name
+                    )));
+                }
+
+                if !resolved_mcp.injectors.is_empty() {
+                    if seen_inject.insert(resolved_mcp.host.clone()) {
+                        agg_inject_hosts.push(resolved_mcp.host.clone());
+                    }
+                    agg_http_passthrough_hosts
+                        .retain(|h| !h.eq_ignore_ascii_case(&resolved_mcp.host));
+                } else if !agg_inject_hosts
+                    .iter()
+                    .any(|p| host_matches_pattern(&resolved_mcp.host, p))
+                    && seen_http_passthrough.insert(resolved_mcp.host.clone())
+                {
+                    agg_http_passthrough_hosts.push(resolved_mcp.host.clone());
+                }
+            }
+
+            mcp_servers.insert(resolved_mcp.id.clone(), resolved_mcp);
+        }
+
         let routing = RoutingPolicy {
             deny_hosts,
             inject_hosts: agg_inject_hosts,
@@ -930,9 +1214,263 @@ impl ProviderRegistry {
             name: spec.name.clone(),
             description: spec.description.clone(),
             platforms,
+            mcp_servers,
             routing,
             allowed_groups: spec.allowed_groups.clone(),
             allowed_users: spec.allowed_users.clone(),
+        })
+    }
+
+    fn resolve_mcp_server(
+        &self,
+        profile_name: &str,
+        spec: &McpServerSpec,
+        deny_hosts: &[String],
+    ) -> Result<ResolvedMcpServer, PluginError> {
+        let id = spec.id.trim().to_string();
+        if !is_valid_mcp_alias(&id) {
+            return Err(PluginError::InvalidManifest(format!(
+                "MCP server ID '{}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$ and not be a reserved command name",
+                spec.id
+            )));
+        }
+
+        let url = spec.url.trim().to_string();
+        let parsed = parse_mcp_endpoint_url(&url, spec.allow_insecure_http)
+            .map_err(PluginError::InvalidManifest)?;
+        if parsed.host.contains('*') {
+            return Err(PluginError::InvalidManifest(format!(
+                "MCP server '{id}' URL host '{}' cannot contain wildcards",
+                parsed.host
+            )));
+        }
+        let host = self.validator.validate_inject_host(&parsed.host)?;
+        if deny_hosts.iter().any(|d| host_matches_pattern(&host, d)) {
+            return Err(PluginError::InvalidManifest(format!(
+                "MCP server '{id}' host '{host}' overlaps profile deny_hosts"
+            )));
+        }
+
+        let path_only = parsed
+            .path_and_query
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(&parsed.path_and_query)
+            .to_string();
+
+        if let Some(ref proto) = spec.protocol {
+            let trimmed = proto.trim();
+            if !trimmed.is_empty()
+                && !matches!(trimmed, "auto" | "2026-07-28" | "2025-11-25")
+            {
+                return Err(PluginError::InvalidManifest(format!(
+                    "unsupported MCP protocol '{trimmed}' (expected auto, 2026-07-28, or 2025-11-25)"
+                )));
+            }
+        }
+
+        let (effective_auth_header, effective_auth_scheme, secret_bindings, secret_fields, injectors) =
+            match spec.auth_mode {
+                McpAuthMode::None => (None, None, BTreeMap::new(), Vec::new(), Vec::new()),
+                McpAuthMode::Bearer | McpAuthMode::Header => {
+                    let hdr = match spec.auth_mode {
+                        McpAuthMode::Bearer => spec
+                            .auth_header
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Authorization")
+                            .to_string(),
+                        McpAuthMode::Header => spec
+                            .auth_header
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                PluginError::InvalidManifest(format!(
+                                    "MCP server '{id}' with auth_mode=header requires non-empty auth_header"
+                                ))
+                            })?
+                            .to_string(),
+                        McpAuthMode::None => unreachable!(),
+                    };
+                    validate_http_header_name(&hdr)?;
+                    let hdr_lc = hdr.to_ascii_lowercase();
+                    if matches!(
+                        hdr_lc.as_str(),
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "connection"
+                            | "mcp-session-id"
+                            | "mcp-protocol-version"
+                    ) {
+                        return Err(PluginError::InvalidHeaderName(
+                            hdr,
+                            "header is reserved by HTTP/MCP transport".into(),
+                        ));
+                    }
+
+                    let scheme = match (spec.auth_mode, spec.auth_scheme.as_deref()) {
+                        (McpAuthMode::Bearer, None) => Some("Bearer".to_string()),
+                        (_, Some(raw)) => {
+                            if has_newline_or_nul(raw) {
+                                return Err(PluginError::InvalidManifest(
+                                    "MCP auth_scheme contains control characters".into(),
+                                ));
+                            }
+                            let trimmed = raw.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        }
+                        (McpAuthMode::Header, None) => None,
+                        (McpAuthMode::None, _) => None,
+                    };
+
+                    let binding = spec.secret.clone().unwrap_or_else(|| SecretBinding::Db {
+                        scope: SecretScope::Shared,
+                        name: format!("{profile_name}/mcp/{id}"),
+                        field: Some("token".into()),
+                    });
+                    if let SecretBinding::Db { ref name, .. } = binding
+                        && (name.trim().is_empty() || name.len() > 128)
+                    {
+                        return Err(PluginError::InvalidManifest(format!(
+                            "MCP server '{id}' DB secret name must be 1..=128 chars"
+                        )));
+                    }
+
+                    let inj: Arc<dyn AuthInjector> = Arc::new(HeaderTokenInjector {
+                        id: format!("mcp:{id}"),
+                        hosts: vec![host.clone()],
+                        schemes: if spec.allow_insecure_http {
+                            vec!["https".into(), "http".into()]
+                        } else {
+                            vec!["https".into()]
+                        },
+                        header: hdr.clone(),
+                        inject_scheme: scheme.clone().unwrap_or_default(),
+                        secret_field: "token".into(),
+                    });
+
+                    (
+                        Some(hdr),
+                        scheme,
+                        BTreeMap::from([("token".into(), binding)]),
+                        vec!["token".into()],
+                        vec![inj],
+                    )
+                }
+            };
+
+        let preset = spec
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(str::to_string);
+        let preset_rules = build_mcp_preset_rules(preset.as_deref(), &host, &path_only)
+            .map_err(|msg| PluginError::UnknownPreset(id.clone(), msg))?;
+
+        let base = path_only.trim_end_matches('/');
+        let default_paths = if base.is_empty() {
+            vec!["/**".to_string()]
+        } else {
+            vec![base.to_string(), format!("{base}/"), format!("{base}/**")]
+        };
+        let base_slash = if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}/")
+        };
+
+        let mut custom_rules = Vec::with_capacity(spec.rules.len());
+        for raw_rule in &spec.rules {
+            let hosts = if raw_rule.hosts.is_empty() {
+                vec![host.clone()]
+            } else {
+                let mut normalized = Vec::with_capacity(raw_rule.hosts.len());
+                for h in &raw_rule.hosts {
+                    let h_clean = h.trim_end_matches('.').to_ascii_lowercase();
+                    if !pattern_is_subset_of(&h_clean, std::slice::from_ref(&host)) {
+                        return Err(PluginError::InvalidManifest(format!(
+                            "MCP server '{id}' rule host '{h}' is outside endpoint host '{host}'"
+                        )));
+                    }
+                    normalized.push(h_clean);
+                }
+                normalized
+            };
+
+            let paths = if raw_rule.paths.is_empty() {
+                default_paths.clone()
+            } else {
+                if !base.is_empty() {
+                    for p in &raw_rule.paths {
+                        if p != base && !p.starts_with(&base_slash) {
+                            return Err(PluginError::InvalidManifest(format!(
+                                "MCP server '{id}' rule path '{p}' escapes endpoint path '{path_only}'"
+                            )));
+                        }
+                    }
+                }
+                raw_rule.paths.clone()
+            };
+
+            custom_rules.push(PolicyRuleConfig {
+                effect: raw_rule.effect,
+                methods: raw_rule.methods.clone(),
+                hosts,
+                paths,
+                mcp_methods: raw_rule.mcp_methods.clone(),
+                mcp_tools: raw_rule.mcp_tools.clone(),
+            });
+        }
+
+        let mut all_rules = Vec::with_capacity(preset_rules.len() + custom_rules.len());
+        all_rules.extend(preset_rules.iter().cloned());
+        all_rules.extend(custom_rules.iter().cloned());
+        let policy = CompiledPolicy::compile(&all_rules)?;
+
+        let virtual_key = VirtualKeySpec {
+            format: VirtualKeyFormat::Random,
+            prefix: "cx_mcp_".into(),
+            suffix: String::new(),
+            length: 32,
+            charset: VirtualKeyCharset::Alnum,
+        };
+
+        let mut clean_spec = spec.clone();
+        clean_spec.id = id.clone();
+        clean_spec.url = url.clone();
+        clean_spec.preset = preset.clone();
+
+        Ok(ResolvedMcpServer {
+            spec: clean_spec,
+            id: id.clone(),
+            name: if spec.name.trim().is_empty() {
+                id
+            } else {
+                spec.name.trim().to_string()
+            },
+            description: spec.description.trim().to_string(),
+            url,
+            enabled: spec.enabled,
+            scheme: parsed.scheme,
+            host,
+            port: parsed.port,
+            path_only,
+            path_and_query: parsed.path_and_query,
+            auth_mode: spec.auth_mode,
+            effective_auth_header,
+            effective_auth_scheme,
+            secret_bindings,
+            secret_fields,
+            virtual_key,
+            injectors,
+            policy,
+            preset,
+            preset_rules,
+            custom_rules,
         })
     }
 
@@ -1082,6 +1620,15 @@ impl ProviderRegistry {
             })
             .collect();
 
+        let mcp_endpoints = resolve_mcp_endpoints_inner(
+            &manifest.mcp,
+            &spec.id,
+            &resolved_params,
+            &inject_hosts,
+            &server_http_passthrough_hosts,
+            spec.allow_insecure_http,
+        )?;
+
         Ok(ResolvedPlatform {
             id: spec.id.clone(),
             provider_id: manifest.id.clone(),
@@ -1099,6 +1646,7 @@ impl ProviderRegistry {
             env_template: manifest.env.clone(),
             git_template,
             file_template: manifest.files.clone(),
+            mcp_endpoints,
             injectors,
             policy,
             preset: spec.preset.clone(),
@@ -1118,6 +1666,7 @@ impl ProviderRegistry {
                 ("builtin:openai.toml", BUILTIN_OPENAI_TOML),
                 ("builtin:forgejo.toml", BUILTIN_FORGEJO_TOML),
                 ("builtin:huggingface.toml", BUILTIN_HUGGINGFACE_TOML),
+                ("builtin:mcp-http.toml", BUILTIN_MCP_HTTP_TOML),
                 ("builtin:generic-http.toml", BUILTIN_GENERIC_HTTP_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
@@ -1424,6 +1973,112 @@ fn parse_manifest(source: &str, raw: &str) -> Result<ProviderManifest, PluginErr
     Ok(manifest)
 }
 
+fn resolve_mcp_endpoints_inner(
+    templates: &[McpEndpointTemplate],
+    platform_id: &str,
+    params: &BTreeMap<String, String>,
+    inject_hosts: &[String],
+    http_passthrough_hosts: &[String],
+    allow_insecure_http: bool,
+) -> Result<Vec<ResolvedMcpEndpoint>, PluginError> {
+    if templates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut render_map = params.clone();
+    render_map.insert("platform_id".into(), platform_id.to_string());
+
+    let mut seen_aliases = BTreeSet::new();
+    let mut out = Vec::with_capacity(templates.len());
+    for tpl in templates {
+        let alias = match &tpl.id {
+            Some(raw) => render_params(raw, &render_map).trim().to_string(),
+            None => platform_id.to_string(),
+        };
+        if !is_valid_mcp_alias(&alias) {
+            return Err(PluginError::InvalidManifest(format!(
+                "MCP alias '{alias}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$ (without dots) and not be a reserved command name"
+            )));
+        }
+        if !seen_aliases.insert(alias.clone()) {
+            return Err(PluginError::InvalidManifest(format!(
+                "duplicate MCP alias '{alias}' within platform '{platform_id}'"
+            )));
+        }
+
+        let url = render_params(&tpl.url, &render_map).trim().to_string();
+        let parsed = parse_mcp_endpoint_url(&url, allow_insecure_http)
+            .map_err(PluginError::InvalidManifest)?;
+
+        let matches_inject = inject_hosts
+            .iter()
+            .any(|p| host_matches_pattern(&parsed.host, p));
+        let matches_passthrough = http_passthrough_hosts
+            .iter()
+            .any(|p| host_matches_pattern(&parsed.host, p));
+        if !matches_inject && !matches_passthrough {
+            return Err(PluginError::InvalidManifest(format!(
+                "MCP endpoint host '{}' is outside platform '{platform_id}' L7 inject or http_passthrough hosts",
+                parsed.host
+            )));
+        }
+
+        let (auth_header, auth_scheme) = if matches_inject {
+            let hdr = tpl
+                .auth_header
+                .as_deref()
+                .map(|h| render_params(h, &render_map).trim().to_string())
+                .filter(|h| !h.is_empty());
+            if let Some(ref name) = hdr {
+                validate_http_header_name(name)?;
+            }
+            let scheme = if hdr.is_some() {
+                tpl.auth_scheme
+                    .as_deref()
+                    .map(|s| {
+                        let rendered = render_params(s, &render_map);
+                        if has_newline_or_nul(&rendered) {
+                            Err(PluginError::InvalidManifest(
+                                "MCP auth_scheme contains control characters".into(),
+                            ))
+                        } else {
+                            Ok(rendered.trim().to_string())
+                        }
+                    })
+                    .transpose()?
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            (hdr, scheme)
+        } else {
+            (None, None)
+        };
+
+        let protocol = tpl
+            .protocol
+            .as_deref()
+            .map(|p| render_params(p, &render_map).trim().to_string())
+            .filter(|p| !p.is_empty());
+        if let Some(ref proto) = protocol
+            && !matches!(proto.as_str(), "auto" | "2026-07-28" | "2025-11-25")
+        {
+            return Err(PluginError::InvalidManifest(format!(
+                "unsupported MCP protocol '{proto}' (expected auto, 2026-07-28, or 2025-11-25)"
+            )));
+        }
+
+        out.push(ResolvedMcpEndpoint {
+            id: alias,
+            url,
+            transport: tpl.transport,
+            auth_header,
+            auth_scheme,
+            protocol,
+        });
+    }
+    Ok(out)
+}
+
 fn render_policy_rule(
     rule: &PolicyRuleConfig,
     params: &BTreeMap<String, String>,
@@ -1440,6 +2095,16 @@ fn render_policy_rule(
             .paths
             .iter()
             .map(|p| render_params(p, params))
+            .collect(),
+        mcp_methods: rule
+            .mcp_methods
+            .iter()
+            .map(|m| render_params(m, params))
+            .collect(),
+        mcp_tools: rule
+            .mcp_tools
+            .iter()
+            .map(|t| render_params(t, params))
             .collect(),
     }
 }
@@ -1551,6 +2216,7 @@ mod tests {
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![
                     PlatformSpec {
                         id: "github".into(),
@@ -1689,6 +2355,7 @@ mod tests {
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![
                 PlatformSpec {
                     id: "github".into(),
@@ -1727,6 +2394,7 @@ mod tests {
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![
                 PlatformSpec {
                     id: "svc-a".into(),
@@ -1762,6 +2430,7 @@ mod tests {
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![
                 PlatformSpec {
                     id: "svc-a".into(),
@@ -1806,6 +2475,7 @@ mod tests {
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![PlatformSpec {
                 id: "github".into(),
                 provider_id: "github".into(),
@@ -1855,12 +2525,19 @@ mod tests {
         assert!(!hf.allow_multiple);
         assert_eq!(hf.source, ProviderSource::Builtin);
 
+        let mcp = catalog.iter().find(|p| p.id == "mcp-http").unwrap();
+        assert_eq!(mcp.name, "远程 MCP (Streamable HTTP)");
+        assert_eq!(mcp.icon.as_deref(), Some("blocks"));
+        assert!(mcp.allow_multiple);
+        assert_eq!(mcp.source, ProviderSource::Builtin);
+
         let providers_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers");
         for file_name in [
             "forgejo.toml",
             "generic-http.toml",
             "github.toml",
             "huggingface.toml",
+            "mcp-http.toml",
             "openai.toml",
         ] {
             ProviderRegistry::validate_manifest_file(
@@ -1928,6 +2605,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![PlatformSpec {
                 id: "forgejo".into(),
                 provider_id: "forgejo".into(),
@@ -1951,6 +2629,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![
                     PlatformSpec {
                         id: "github".into(),
@@ -2049,6 +2728,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "forgejo".into(),
                     provider_id: "forgejo".into(),
@@ -2163,6 +2843,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "forgejo-nokiy".into(),
                     provider_id: "forgejo".into(),
@@ -2185,6 +2866,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![
                 PlatformSpec {
                     id: "fj-a".into(),
@@ -2224,6 +2906,7 @@ icon = "data:image/png;base64,iVBORw0KGgo="
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![
                     PlatformSpec {
                         id: "fj-a".into(),
@@ -2323,6 +3006,7 @@ value = { token = "{{virtual_key}}" }
             allowed_users: vec![],
             deny_hosts: vec![],
             fallback: DefaultRouteAction::ClientPassthrough,
+            mcp_servers: vec![],
             platforms: vec![
                 PlatformSpec {
                     id: "file-p1".into(),
@@ -2367,6 +3051,7 @@ value = { token = "{{virtual_key}}" }
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "github".into(),
                     provider_id: "github".into(),
@@ -2394,6 +3079,7 @@ value = { token = "{{virtual_key}}" }
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "github".into(),
                     provider_id: "github".into(),
@@ -2480,6 +3166,7 @@ value = { token = "{{virtual_key}}" }
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "huggingface".into(),
                     provider_id: "huggingface".into(),
@@ -2589,6 +3276,7 @@ value = { token = "{{virtual_key}}" }
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![PlatformSpec {
                     id: "huggingface".into(),
                     provider_id: "huggingface".into(),
@@ -3001,7 +3689,7 @@ paths = ["/**"]
 
         // reload() preserves custom providers
         let count = reg.reload().unwrap();
-        assert_eq!(count, 7); // 5 builtins + file-svc + custom-git
+        assert_eq!(count, 8); // 6 builtins + file-svc + custom-git
         assert!(
             reg.list_provider_catalog()
                 .iter()
@@ -3036,6 +3724,7 @@ secret = "token"
                 allowed_users: vec![],
                 deny_hosts: vec![],
                 fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
                 platforms: vec![
                     PlatformSpec {
                         id: "gl-a".into(),
@@ -3160,5 +3849,290 @@ secret = "token"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_http_provider_resolves_endpoints_presets_and_rejects_conflicts() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "mcp-dev".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
+                platforms: vec![
+                    PlatformSpec {
+                        id: "grafana-mcp".into(),
+                        provider_id: "mcp-http".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "api.internal.nokiy.net".into()),
+                            ("path".into(), "/mcp/grafana".into()),
+                        ]),
+                        secrets: BTreeMap::from([(
+                            "token".into(),
+                            SecretBinding::Env {
+                                var: "GRAFANA_TOKEN".into(),
+                            },
+                        )]),
+                        virtual_key_override: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                    PlatformSpec {
+                        id: "telegram-mcp".into(),
+                        provider_id: "mcp-http".into(),
+                        params: BTreeMap::from([
+                            ("host".into(), "mcp-tg.internal.nokiy.net".into()),
+                            ("path".into(), "/mcp".into()),
+                        ]),
+                        secrets: BTreeMap::new(),
+                        virtual_key_override: None,
+                        preset: Some("discovery".into()),
+                        rules: vec![],
+                        routing: PlatformRoutingOverride::default(),
+                        allow_insecure_http: false,
+                    },
+                ],
+            })
+            .unwrap();
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.mcp_servers.len(), 2);
+        let grafana = launch
+            .mcp_servers
+            .iter()
+            .find(|m| m.id == "grafana-mcp")
+            .unwrap();
+        assert_eq!(grafana.url, "https://api.internal.nokiy.net/mcp/grafana");
+        assert_eq!(grafana.auth_header.as_deref(), Some("Authorization"));
+        assert_eq!(grafana.auth_scheme.as_deref(), Some("Bearer"));
+        assert_eq!(grafana.virtual_key, vks["grafana-mcp"]);
+
+        // Out-of-scope custom [[mcp]] host must be rejected
+        let bad_custom = r#"
+id = "bad-mcp"
+[[inject]]
+hosts = ["mcp.example.com"]
+mode = "bearer"
+secret = "token"
+[[mcp]]
+url = "https://evil.example.org/mcp"
+"#;
+        assert!(matches!(
+            reg.validate_custom_manifest(bad_custom),
+            Err(PluginError::InvalidManifest(_))
+        ));
+
+        // Reserved mcpx alias must be rejected
+        let bad_alias = reg.resolve_profile(&ProfileSpec {
+            name: "bad-alias".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::Deny,
+            mcp_servers: vec![],
+            platforms: vec![PlatformSpec {
+                id: "servers".into(),
+                provider_id: "mcp-http".into(),
+                params: BTreeMap::from([("host".into(), "mcp.example.com".into())]),
+                secrets: BTreeMap::new(),
+                virtual_key_override: None,
+                preset: Some("readonly".into()),
+                rules: vec![],
+                routing: PlatformRoutingOverride::default(),
+                allow_insecure_http: false,
+            }],
+        });
+        assert!(matches!(bad_alias, Err(PluginError::InvalidManifest(_))));
+    }
+
+    #[test]
+    fn first_class_mcp_servers_support_shared_hosts_auth_modes_and_isolation() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "mcp-first-class".into(),
+                description: String::new(),
+                allowed_groups: vec!["eng".into()],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![],
+                mcp_servers: vec![
+                    McpServerSpec {
+                        id: "tg-mcp".into(),
+                        name: "Telegram MCP".into(),
+                        description: String::new(),
+                        url: "https://mcp.nokiy.net/telegram".into(),
+                        enabled: true,
+                        auth_mode: McpAuthMode::Bearer,
+                        auth_header: None,
+                        auth_scheme: None,
+                        secret: None,
+                        protocol: None,
+                        preset: Some("readonly".into()),
+                        rules: vec![PolicyRuleConfig {
+                            effect: crate::PolicyEffect::Deny,
+                            methods: vec!["POST".into()],
+                            hosts: vec![],
+                            paths: vec![],
+                            mcp_methods: vec!["tools/call".into()],
+                            mcp_tools: vec!["send_*".into()],
+                        }],
+                        allow_insecure_http: false,
+                    },
+                    McpServerSpec {
+                        id: "grafana-mcp".into(),
+                        name: "Grafana MCP".into(),
+                        description: String::new(),
+                        url: "https://mcp.nokiy.net/grafana".into(),
+                        enabled: true,
+                        auth_mode: McpAuthMode::Header,
+                        auth_header: Some("X-API-Key".into()),
+                        auth_scheme: None,
+                        secret: Some(SecretBinding::Env {
+                            var: "GRAFANA_MCP_KEY".into(),
+                        }),
+                        protocol: Some("2026-07-28".into()),
+                        preset: Some("discovery".into()),
+                        rules: vec![],
+                        allow_insecure_http: false,
+                    },
+                    McpServerSpec {
+                        id: "docs-public".into(),
+                        name: "Public Docs MCP".into(),
+                        description: String::new(),
+                        url: "https://mcp.nokiy.net/public".into(),
+                        enabled: true,
+                        auth_mode: McpAuthMode::None,
+                        auth_header: None,
+                        auth_scheme: None,
+                        secret: None,
+                        protocol: None,
+                        preset: Some("full".into()),
+                        rules: vec![],
+                        allow_insecure_http: false,
+                    },
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(profile.mcp_servers.len(), 3);
+        assert_eq!(profile.routing.inject_hosts, vec!["mcp.nokiy.net"]);
+        assert!(profile.routing.server_http_passthrough_hosts.is_empty());
+
+        match profile.find_l7_target("mcp.nokiy.net", 443, "/telegram") {
+            Some(L7Target::Mcp(m)) => assert_eq!(m.id, "tg-mcp"),
+            _ => panic!("expected tg-mcp for /telegram"),
+        }
+        match profile.find_l7_target("mcp.nokiy.net", 443, "/grafana/sse") {
+            Some(L7Target::Mcp(m)) => {
+                assert_eq!(m.id, "grafana-mcp");
+                assert_eq!(m.effective_auth_header.as_deref(), Some("X-API-Key"));
+                assert_eq!(m.effective_auth_scheme, None);
+            }
+            _ => panic!("expected grafana-mcp for /grafana/sse"),
+        }
+        match profile.find_l7_target("mcp.nokiy.net", 443, "/public") {
+            Some(L7Target::Mcp(m)) => {
+                assert_eq!(m.id, "docs-public");
+                assert!(m.injectors.is_empty());
+            }
+            _ => panic!("expected docs-public for /public"),
+        }
+        assert!(profile.find_l7_target("mcp.nokiy.net", 443, "/unknown").is_none());
+
+        let vks = profile.generate_ephemeral_virtual_keys();
+        assert!(vks.contains_key("tg-mcp"));
+        assert!(vks.contains_key("grafana-mcp"));
+        assert!(!vks.contains_key("docs-public"));
+
+        let launch = profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.mcp_servers.len(), 3);
+
+        // Duplicate (host, port, path) rejected
+        let dup_url = reg.resolve_profile(&ProfileSpec {
+            name: "dup-ep".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::Deny,
+            platforms: vec![],
+            mcp_servers: vec![
+                McpServerSpec {
+                    id: "mcp-a".into(),
+                    name: String::new(),
+                    description: String::new(),
+                    url: "https://mcp.example.com/ops/".into(),
+                    enabled: true,
+                    auth_mode: McpAuthMode::None,
+                    auth_header: None,
+                    auth_scheme: None,
+                    secret: None,
+                    protocol: None,
+                    preset: Some("full".into()),
+                    rules: vec![],
+                    allow_insecure_http: false,
+                },
+                McpServerSpec {
+                    id: "mcp-b".into(),
+                    name: String::new(),
+                    description: String::new(),
+                    url: "https://mcp.example.com/ops".into(),
+                    enabled: true,
+                    auth_mode: McpAuthMode::None,
+                    auth_header: None,
+                    auth_scheme: None,
+                    secret: None,
+                    protocol: None,
+                    preset: Some("full".into()),
+                    rules: vec![],
+                    allow_insecure_http: false,
+                },
+            ],
+        });
+        assert!(matches!(dup_url, Err(PluginError::InvalidManifest(_))));
+
+        // Rule path escaping base path rejected
+        let escape_path = reg.resolve_profile(&ProfileSpec {
+            name: "escape".into(),
+            description: String::new(),
+            allowed_groups: vec!["eng".into()],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::Deny,
+            platforms: vec![],
+            mcp_servers: vec![McpServerSpec {
+                id: "mcp-a".into(),
+                name: String::new(),
+                description: String::new(),
+                url: "https://mcp.example.com/ops".into(),
+                enabled: true,
+                auth_mode: McpAuthMode::None,
+                auth_header: None,
+                auth_scheme: None,
+                secret: None,
+                protocol: None,
+                preset: Some("readonly".into()),
+                rules: vec![PolicyRuleConfig {
+                    effect: crate::PolicyEffect::Allow,
+                    methods: vec!["POST".into()],
+                    hosts: vec![],
+                    paths: vec!["/docs/**".into()],
+                    mcp_methods: vec![],
+                    mcp_tools: vec![],
+                }],
+                allow_insecure_http: false,
+            }],
+        });
+        assert!(matches!(escape_path, Err(PluginError::InvalidManifest(_))));
     }
 }

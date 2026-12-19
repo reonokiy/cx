@@ -10,8 +10,9 @@ use axum::{Json, Router};
 use chrono::Utc;
 use cx_crypto::{generate_random_token, hash_secret_hex};
 use cx_plugin::{
-    PlatformSpec, PolicyRuleConfig, ProfileSpec, ProviderCatalogEntry, ProviderManifest,
-    ProviderRegistry, ProviderSource, ResolvedProfile, SecretBinding, SecretScope,
+    McpAuthMode, McpServerSpec, PlatformSpec, PolicyRuleConfig, ProfileSpec, ProviderCatalogEntry,
+    ProviderManifest, ProviderRegistry, ProviderSource, ResolvedMcpServer, ResolvedProfile,
+    SecretBinding, SecretScope,
 };
 use cx_protocol::DefaultRouteAction;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,16 @@ pub fn router() -> Router<Arc<ControlPlaneState>> {
         .route(
             "/v1/console/profiles/{profile}",
             get(get_profile).put(update_profile).delete(delete_profile),
+        )
+        .route(
+            "/v1/console/profiles/{profile}/mcp",
+            get(list_mcp_servers).post(create_mcp_server),
+        )
+        .route(
+            "/v1/console/profiles/{profile}/mcp/{id}",
+            get(get_mcp_server)
+                .put(update_mcp_server)
+                .delete(delete_mcp_server),
         )
         .route("/v1/console/audit", get(audit))
 }
@@ -264,6 +275,28 @@ struct PlatformOverview {
     custom_rule_count: usize,
     inject_hosts: Vec<String>,
     server_tunnel_hosts: Vec<String>,
+    #[serde(default)]
+    mcp_endpoints: Vec<String>,
+    secrets: Vec<SecretSlotStatus>,
+}
+
+#[derive(Serialize)]
+struct McpServerOverview {
+    id: String,
+    name: String,
+    description: String,
+    url: String,
+    host: String,
+    port: u16,
+    path: String,
+    enabled: bool,
+    auth_mode: McpAuthMode,
+    effective_auth_header: Option<String>,
+    effective_auth_scheme: Option<String>,
+    preset: Option<String>,
+    custom_rule_count: usize,
+    protocol: Option<String>,
+    allow_insecure_http: bool,
     secrets: Vec<SecretSlotStatus>,
 }
 
@@ -279,6 +312,8 @@ struct ProfileOverview {
     updated_by: String,
     updated_at: i64,
     platforms: Vec<PlatformOverview>,
+    #[serde(default)]
+    mcp_servers: Vec<McpServerOverview>,
 }
 
 #[derive(Serialize)]
@@ -293,14 +328,15 @@ struct ConsoleContext {
     shared_secrets: Vec<SecretMeta>,
 }
 
-fn build_secret_statuses(
-    platform: &cx_plugin::ResolvedPlatform,
+fn build_slot_statuses(
+    secret_fields: &[String],
+    secret_bindings: &BTreeMap<String, SecretBinding>,
     secret_index: &HashMap<(SecretScope, String), i64>,
     admin: bool,
     can_write_personal: bool,
 ) -> Vec<SecretSlotStatus> {
-    let mut slots: Vec<String> = platform.secret_fields.clone();
-    for slot in platform.secret_bindings.keys() {
+    let mut slots: Vec<String> = secret_fields.to_vec();
+    for slot in secret_bindings.keys() {
         if !slots.contains(slot) {
             slots.push(slot.clone());
         }
@@ -308,7 +344,7 @@ fn build_secret_statuses(
 
     slots
         .into_iter()
-        .map(|slot| match platform.secret_bindings.get(&slot) {
+        .map(|slot| match secret_bindings.get(&slot) {
             Some(SecretBinding::Db { scope, name, field }) => {
                 let updated_at = secret_index.get(&(*scope, name.clone())).copied();
                 let can_edit = match scope {
@@ -358,6 +394,62 @@ fn build_secret_statuses(
             },
         })
         .collect()
+}
+
+fn build_secret_statuses(
+    platform: &cx_plugin::ResolvedPlatform,
+    secret_index: &HashMap<(SecretScope, String), i64>,
+    admin: bool,
+    can_write_personal: bool,
+) -> Vec<SecretSlotStatus> {
+    build_slot_statuses(
+        &platform.secret_fields,
+        &platform.secret_bindings,
+        secret_index,
+        admin,
+        can_write_personal,
+    )
+}
+
+fn build_mcp_secret_statuses(
+    mcp: &ResolvedMcpServer,
+    secret_index: &HashMap<(SecretScope, String), i64>,
+    admin: bool,
+    can_write_personal: bool,
+) -> Vec<SecretSlotStatus> {
+    build_slot_statuses(
+        &mcp.secret_fields,
+        &mcp.secret_bindings,
+        secret_index,
+        admin,
+        can_write_personal,
+    )
+}
+
+fn build_mcp_overview(
+    mcp: &ResolvedMcpServer,
+    secret_index: &HashMap<(SecretScope, String), i64>,
+    admin: bool,
+    can_write_personal: bool,
+) -> McpServerOverview {
+    McpServerOverview {
+        id: mcp.id.clone(),
+        name: mcp.name.clone(),
+        description: mcp.description.clone(),
+        url: mcp.url.clone(),
+        host: mcp.host.clone(),
+        port: mcp.port,
+        path: mcp.path_only.clone(),
+        enabled: mcp.enabled,
+        auth_mode: mcp.auth_mode,
+        effective_auth_header: mcp.effective_auth_header.clone(),
+        effective_auth_scheme: mcp.effective_auth_scheme.clone(),
+        preset: mcp.preset.clone(),
+        custom_rule_count: mcp.custom_rules.len(),
+        protocol: mcp.spec.protocol.clone(),
+        allow_insecure_http: mcp.spec.allow_insecure_http,
+        secrets: build_mcp_secret_statuses(mcp, secret_index, admin, can_write_personal),
+    }
 }
 
 async fn context(
@@ -418,12 +510,26 @@ async fn context(
                 custom_rule_count: plat.custom_rules.len(),
                 inject_hosts: plat.inject_hosts.clone(),
                 server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
+                mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
                 secrets: build_secret_statuses(
                     plat,
                     &secret_index,
                     admin,
                     can_write_personal && permitted,
                 ),
+            })
+            .collect();
+
+        let mcp_servers = resolved
+            .mcp_servers
+            .values()
+            .map(|mcp| {
+                build_mcp_overview(
+                    mcp,
+                    &secret_index,
+                    admin,
+                    can_write_personal && permitted,
+                )
             })
             .collect();
 
@@ -438,6 +544,7 @@ async fn context(
             updated_by: stored.updated_by,
             updated_at: stored.updated_at,
             platforms,
+            mcp_servers,
         });
     }
 
@@ -461,6 +568,21 @@ struct PlatformDetail {
     available_inject_hosts: Vec<String>,
     inject_hosts: Vec<String>,
     server_tunnel_hosts: Vec<String>,
+    #[serde(default)]
+    mcp_endpoints: Vec<String>,
+    preset_rules: Vec<PolicyRuleConfig>,
+    secret_fields: Vec<String>,
+    secrets: Vec<SecretSlotStatus>,
+}
+
+#[derive(Serialize)]
+struct McpServerDetail {
+    spec: McpServerSpec,
+    host: String,
+    port: u16,
+    path: String,
+    effective_auth_header: Option<String>,
+    effective_auth_scheme: Option<String>,
     preset_rules: Vec<PolicyRuleConfig>,
     secret_fields: Vec<String>,
     secrets: Vec<SecretSlotStatus>,
@@ -480,6 +602,27 @@ struct ProfileDetail {
     updated_at: i64,
     created_at: i64,
     platforms: Vec<PlatformDetail>,
+    #[serde(default)]
+    mcp_servers: Vec<McpServerDetail>,
+}
+
+fn build_mcp_detail(
+    mcp: &ResolvedMcpServer,
+    secret_index: &HashMap<(SecretScope, String), i64>,
+    admin: bool,
+    can_write_personal: bool,
+) -> McpServerDetail {
+    McpServerDetail {
+        spec: mcp.spec.clone(),
+        host: mcp.host.clone(),
+        port: mcp.port,
+        path: mcp.path_only.clone(),
+        effective_auth_header: mcp.effective_auth_header.clone(),
+        effective_auth_scheme: mcp.effective_auth_scheme.clone(),
+        preset_rules: mcp.preset_rules.clone(),
+        secret_fields: mcp.secret_fields.clone(),
+        secrets: build_mcp_secret_statuses(mcp, secret_index, admin, can_write_personal),
+    }
 }
 
 fn build_profile_detail(
@@ -509,6 +652,7 @@ fn build_profile_detail(
                 available_inject_hosts: plat.available_inject_hosts.clone(),
                 inject_hosts: plat.inject_hosts.clone(),
                 server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
+                mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
                 preset_rules: plat.preset_rules.clone(),
                 secret_fields: plat.secret_fields.clone(),
                 secrets: build_secret_statuses(
@@ -518,6 +662,19 @@ fn build_profile_detail(
                     can_write_personal && permitted,
                 ),
             })
+        })
+        .collect();
+
+    let mcp_servers = resolved
+        .mcp_servers
+        .values()
+        .map(|mcp| {
+            build_mcp_detail(
+                mcp,
+                secret_index,
+                admin,
+                can_write_personal && permitted,
+            )
         })
         .collect();
 
@@ -534,6 +691,7 @@ fn build_profile_detail(
         updated_at: stored.updated_at,
         created_at: stored.created_at,
         platforms,
+        mcp_servers,
     }
 }
 
@@ -605,6 +763,8 @@ struct CreateProfileInput {
     fallback: DefaultRouteAction,
     #[serde(default)]
     platforms: Vec<PlatformSpec>,
+    #[serde(default)]
+    mcp_servers: Vec<McpServerSpec>,
 }
 
 #[derive(Deserialize)]
@@ -623,6 +783,35 @@ struct UpdateProfileInput {
     fallback: DefaultRouteAction,
     #[serde(default)]
     platforms: Vec<PlatformSpec>,
+    #[serde(default)]
+    mcp_servers: Option<Vec<McpServerSpec>>,
+}
+
+fn validate_rules_within_limits(owner: &str, rules: &[PolicyRuleConfig]) -> Result<(), ApiError> {
+    if rules.len() > 250
+        || rules.iter().any(|rule| {
+            [
+                &rule.hosts,
+                &rule.paths,
+                &rule.methods,
+                &rule.mcp_methods,
+                &rule.mcp_tools,
+            ]
+            .iter()
+            .any(|parts| {
+                parts.len() > 100
+                    || parts
+                        .iter()
+                        .any(|value| value.len() > 1024 || value.trim().is_empty())
+            })
+        })
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{owner} policy exceeds rule limits or contains empty match values"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_profile_limits(spec: &ProfileSpec) -> Result<(), ApiError> {
@@ -638,27 +827,14 @@ fn validate_profile_limits(spec: &ProfileSpec) -> Result<(), ApiError> {
             "profile exceeds maximum of 64 attached platforms".into(),
         ));
     }
+    if spec.mcp_servers.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "profile exceeds maximum of 64 configured MCP servers".into(),
+        ));
+    }
     for plat in &spec.platforms {
-        if plat.rules.len() > 250
-            || plat.rules.iter().any(|rule| {
-                [&rule.hosts, &rule.paths, &rule.methods]
-                    .iter()
-                    .any(|parts| {
-                        parts.len() > 100
-                            || parts
-                                .iter()
-                                .any(|value| value.len() > 1024 || value.trim().is_empty())
-                    })
-            })
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "platform '{}' policy exceeds rule limits or contains empty match values",
-                    plat.id
-                ),
-            ));
-        }
+        validate_rules_within_limits(&format!("platform '{}'", plat.id), &plat.rules)?;
         for (slot, binding) in &plat.secrets {
             if let SecretBinding::Db { name, .. } = binding {
                 if name.trim().is_empty() || name.len() > 128 {
@@ -673,7 +849,132 @@ fn validate_profile_limits(spec: &ProfileSpec) -> Result<(), ApiError> {
             }
         }
     }
+    for mcp in &spec.mcp_servers {
+        validate_rules_within_limits(&format!("MCP server '{}'", mcp.id), &mcp.rules)?;
+        if let Some(SecretBinding::Db { name, .. }) = &mcp.secret
+            && (name.trim().is_empty() || name.len() > 128)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "MCP server '{}' secret must have a non-empty name (<=128 chars)",
+                    mcp.id
+                ),
+            ));
+        }
+    }
     Ok(())
+}
+
+fn trim_non_empty(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn trim_optional_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_mcp_server_spec(mut spec: McpServerSpec) -> McpServerSpec {
+    spec.id = spec.id.trim().to_string();
+    spec.name = spec.name.trim().to_string();
+    spec.description = spec.description.trim().to_string();
+    spec.url = spec.url.trim().to_string();
+    spec.auth_header = trim_optional_string(spec.auth_header);
+    spec.auth_scheme = spec.auth_scheme.map(|s| s.trim().to_string());
+    spec.protocol = trim_optional_string(spec.protocol);
+    spec.preset = trim_optional_string(spec.preset);
+    spec
+}
+
+async fn load_secret_index(
+    state: &ControlPlaneState,
+    user_id: &str,
+) -> Result<HashMap<(SecretScope, String), i64>, ApiError> {
+    let secret_meta = state
+        .store
+        .list_secret_metadata(user_id)
+        .await
+        .map_err(store_error)?;
+    Ok(secret_meta
+        .into_iter()
+        .map(|m| ((m.scope, m.name), m.updated_at))
+        .collect())
+}
+
+async fn load_profile_for_read(
+    state: &ControlPlaneState,
+    headers: &HeaderMap,
+    profile_name: &str,
+) -> Result<(AuthPrincipal, bool, bool, Arc<ResolvedProfile>), ApiError> {
+    let principal = authenticate_request(state, headers).await?;
+    let admin = is_admin(state, &principal);
+    let resolved = state
+        .profiles
+        .load()
+        .get(profile_name)
+        .cloned()
+        .ok_or((StatusCode::NOT_FOUND, "profile not found".into()))?;
+    let permitted = resolved.user_has_access(
+        &principal.user.id,
+        &principal.user.email,
+        &principal.user.groups,
+    ) && principal
+        .allowed_profiles
+        .as_ref()
+        .is_none_or(|p| p.contains(&resolved.name));
+    if !admin && !permitted {
+        return Err((StatusCode::FORBIDDEN, "forbidden for this profile".into()));
+    }
+    Ok((principal, admin, permitted, resolved))
+}
+
+async fn mutate_profile_with_reload<F>(
+    state: &ControlPlaneState,
+    profile_name: &str,
+    actor: &str,
+    expected_revision: Option<&str>,
+    mutator: F,
+) -> Result<(StoredProfile, Arc<ResolvedProfile>), ApiError>
+where
+    F: FnOnce(&StoredProfile) -> Result<ProfileSpec, ApiError>,
+{
+    let new_revision = Uuid::new_v4().to_string();
+    let _guard = state.profile_write.lock().await;
+    let existing = state
+        .store
+        .get_profile(profile_name)
+        .await
+        .map_err(store_error)?
+        .ok_or((StatusCode::NOT_FOUND, "profile not found".into()))?;
+    let spec = mutator(&existing)?;
+    validate_profile_limits(&spec)?;
+    let resolved = state
+        .registry
+        .resolve_profile(&spec)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let expected = expected_revision.unwrap_or(&existing.revision);
+    let Some(stored) = state
+        .store
+        .update_profile(&spec, expected, &new_revision, actor)
+        .await
+        .map_err(store_error)?
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "profile changed since it was opened. Reload and try again.".into(),
+        ));
+    };
+    let resolved_arc = Arc::new(resolved);
+    let mut next = (**state.profiles.load()).clone();
+    next.insert(profile_name.to_string(), Arc::clone(&resolved_arc));
+    state.profiles.store(Arc::new(next));
+    Ok((stored, resolved_arc))
 }
 
 async fn create_profile(
@@ -685,26 +986,16 @@ async fn create_profile(
     let spec = ProfileSpec {
         name: input.name.trim().to_string(),
         description: input.description.trim().to_string(),
-        allowed_groups: input
-            .allowed_groups
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        allowed_users: input
-            .allowed_users
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        deny_hosts: input
-            .deny_hosts
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        allowed_groups: trim_non_empty(input.allowed_groups),
+        allowed_users: trim_non_empty(input.allowed_users),
+        deny_hosts: trim_non_empty(input.deny_hosts),
         fallback: input.fallback,
         platforms: input.platforms,
+        mcp_servers: input
+            .mcp_servers
+            .into_iter()
+            .map(normalize_mcp_server_spec)
+            .collect(),
     };
     validate_profile_limits(&spec)?;
 
@@ -737,15 +1028,7 @@ async fn create_profile(
         (stored, resolved_arc)
     };
 
-    let secret_meta = state
-        .store
-        .list_secret_metadata(&uid)
-        .await
-        .map_err(store_error)?;
-    let secret_index: HashMap<(SecretScope, String), i64> = secret_meta
-        .into_iter()
-        .map(|m| ((m.scope, m.name), m.updated_at))
-        .collect();
+    let secret_index = load_secret_index(&state, &uid).await?;
     let permitted = resolved_arc.user_has_access(&uid, &actor, &groups);
 
     Ok((
@@ -768,79 +1051,37 @@ async fn update_profile(
     Json(input): Json<UpdateProfileInput>,
 ) -> Result<Json<ProfileDetail>, ApiError> {
     let principal = require_admin(&state, &headers).await?;
-    let spec = ProfileSpec {
-        name: profile_name.clone(),
-        description: input.description.trim().to_string(),
-        allowed_groups: input
-            .allowed_groups
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        allowed_users: input
-            .allowed_users
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        deny_hosts: input
-            .deny_hosts
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        fallback: input.fallback,
-        platforms: input.platforms,
-    };
-    validate_profile_limits(&spec)?;
-
-    let new_revision = Uuid::new_v4().to_string();
     let actor = principal.user.email.clone();
     let uid = principal.user.id.clone();
     let groups = principal.user.groups.clone();
 
-    let (stored, resolved_arc) = {
-        let _guard = state.profile_write.lock().await;
-        if state
-            .store
-            .get_profile(&profile_name)
-            .await
-            .map_err(store_error)?
-            .is_none()
-        {
-            return Err((StatusCode::NOT_FOUND, "profile not found".into()));
-        }
-        let resolved = state
-            .registry
-            .resolve_profile(&spec)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-        let Some(stored) = state
-            .store
-            .update_profile(&spec, &input.revision, &new_revision, &actor)
-            .await
-            .map_err(store_error)?
-        else {
-            return Err((
-                StatusCode::CONFLICT,
-                "profile changed since it was opened. Reload and try again.".into(),
-            ));
-        };
-        let resolved_arc = Arc::new(resolved);
-        let mut next = (**state.profiles.load()).clone();
-        next.insert(profile_name, Arc::clone(&resolved_arc));
-        state.profiles.store(Arc::new(next));
-        (stored, resolved_arc)
-    };
+    let expected_revision = input.revision.clone();
+    let mut_profile_name = profile_name.clone();
+    let (stored, resolved_arc) = mutate_profile_with_reload(
+        &state,
+        &profile_name,
+        &actor,
+        Some(&expected_revision),
+        move |existing| {
+            let mcp_servers = match input.mcp_servers {
+                Some(list) => list.into_iter().map(normalize_mcp_server_spec).collect(),
+                None => existing.spec.mcp_servers.clone(),
+            };
+            Ok(ProfileSpec {
+                name: mut_profile_name,
+                description: input.description.trim().to_string(),
+                allowed_groups: trim_non_empty(input.allowed_groups),
+                allowed_users: trim_non_empty(input.allowed_users),
+                deny_hosts: trim_non_empty(input.deny_hosts),
+                fallback: input.fallback,
+                platforms: input.platforms,
+                mcp_servers,
+            })
+        },
+    )
+    .await?;
 
-    let secret_meta = state
-        .store
-        .list_secret_metadata(&uid)
-        .await
-        .map_err(store_error)?;
-    let secret_index: HashMap<(SecretScope, String), i64> = secret_meta
-        .into_iter()
-        .map(|m| ((m.scope, m.name), m.updated_at))
-        .collect();
+    let secret_index = load_secret_index(&state, &uid).await?;
     let permitted = resolved_arc.user_has_access(&uid, &actor, &groups);
 
     Ok(Json(build_profile_detail(
@@ -871,6 +1112,179 @@ async fn delete_profile(
     let mut next = (**state.profiles.load()).clone();
     next.remove(&profile_name);
     state.profiles.store(Arc::new(next));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_mcp_servers(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(profile_name): Path<String>,
+) -> Result<Json<Vec<McpServerOverview>>, ApiError> {
+    let (principal, admin, permitted, resolved) =
+        load_profile_for_read(&state, &headers, &profile_name).await?;
+    let secret_index = load_secret_index(&state, &principal.user.id).await?;
+    let can_write_personal = principal.allowed_profiles.is_none() && permitted;
+    let items = resolved
+        .mcp_servers
+        .values()
+        .map(|mcp| build_mcp_overview(mcp, &secret_index, admin, can_write_personal))
+        .collect();
+    Ok(Json(items))
+}
+
+async fn get_mcp_server(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, mcp_id)): Path<(String, String)>,
+) -> Result<Json<McpServerDetail>, ApiError> {
+    let (principal, admin, permitted, resolved) =
+        load_profile_for_read(&state, &headers, &profile_name).await?;
+    let mcp = resolved.mcp_servers.get(&mcp_id).ok_or((
+        StatusCode::NOT_FOUND,
+        format!("MCP server '{mcp_id}' not found in profile '{profile_name}'"),
+    ))?;
+    let secret_index = load_secret_index(&state, &principal.user.id).await?;
+    let can_write_personal = principal.allowed_profiles.is_none() && permitted;
+    Ok(Json(build_mcp_detail(
+        mcp,
+        &secret_index,
+        admin,
+        can_write_personal,
+    )))
+}
+
+async fn create_mcp_server(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(profile_name): Path<String>,
+    Json(input): Json<McpServerSpec>,
+) -> Result<(StatusCode, Json<McpServerDetail>), ApiError> {
+    let principal = require_admin(&state, &headers).await?;
+    let actor = principal.user.email.clone();
+    let uid = principal.user.id.clone();
+    let groups = principal.user.groups.clone();
+    let spec_input = normalize_mcp_server_spec(input);
+    let target_id = spec_input.id.clone();
+    if target_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "MCP server id cannot be empty".into()));
+    }
+
+    let mcp_id_for_check = target_id.clone();
+    let (_, resolved_arc) =
+        mutate_profile_with_reload(&state, &profile_name, &actor, None, move |existing| {
+            if existing
+                .spec
+                .mcp_servers
+                .iter()
+                .any(|m| m.id == mcp_id_for_check)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "MCP server '{mcp_id_for_check}' already exists in profile '{}'",
+                        existing.spec.name
+                    ),
+                ));
+            }
+            let mut next = existing.spec.clone();
+            next.mcp_servers.push(spec_input);
+            Ok(next)
+        })
+        .await?;
+
+    let mcp = resolved_arc.mcp_servers.get(&target_id).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "created MCP server missing from resolved profile".into(),
+    ))?;
+    let secret_index = load_secret_index(&state, &uid).await?;
+    let permitted = resolved_arc.user_has_access(&uid, &actor, &groups);
+    Ok((
+        StatusCode::CREATED,
+        Json(build_mcp_detail(mcp, &secret_index, true, permitted)),
+    ))
+}
+
+async fn update_mcp_server(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, mcp_id)): Path<(String, String)>,
+    Json(input): Json<McpServerSpec>,
+) -> Result<Json<McpServerDetail>, ApiError> {
+    let principal = require_admin(&state, &headers).await?;
+    let actor = principal.user.email.clone();
+    let uid = principal.user.id.clone();
+    let groups = principal.user.groups.clone();
+    let mut spec_input = normalize_mcp_server_spec(input);
+    if spec_input.id.is_empty() {
+        spec_input.id = mcp_id.clone();
+    } else if spec_input.id != mcp_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "MCP server id '{}' does not match URL path id '{}'",
+                spec_input.id, mcp_id
+            ),
+        ));
+    }
+
+    let path_id = mcp_id.clone();
+    let (_, resolved_arc) =
+        mutate_profile_with_reload(&state, &profile_name, &actor, None, move |existing| {
+            let mut next = existing.spec.clone();
+            let Some(pos) = next.mcp_servers.iter().position(|m| m.id == path_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "MCP server '{path_id}' not found in profile '{}'",
+                        existing.spec.name
+                    ),
+                ));
+            };
+            next.mcp_servers[pos] = spec_input;
+            Ok(next)
+        })
+        .await?;
+
+    let mcp = resolved_arc.mcp_servers.get(&mcp_id).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "updated MCP server missing from resolved profile".into(),
+    ))?;
+    let secret_index = load_secret_index(&state, &uid).await?;
+    let permitted = resolved_arc.user_has_access(&uid, &actor, &groups);
+    Ok(Json(build_mcp_detail(
+        mcp,
+        &secret_index,
+        true,
+        permitted,
+    )))
+}
+
+async fn delete_mcp_server(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, mcp_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let principal = require_admin(&state, &headers).await?;
+    let actor = principal.user.email.clone();
+    let path_id = mcp_id.clone();
+
+    mutate_profile_with_reload(&state, &profile_name, &actor, None, move |existing| {
+        let mut next = existing.spec.clone();
+        let before = next.mcp_servers.len();
+        next.mcp_servers.retain(|m| m.id != path_id);
+        if next.mcp_servers.len() == before {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!(
+                    "MCP server '{path_id}' not found in profile '{}'",
+                    existing.spec.name
+                ),
+            ));
+        }
+        Ok(next)
+    })
+    .await?;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2544,5 +2958,196 @@ secret = "token"
                 .iter()
                 .any(|p| p["id"] == "custom-forge")
         );
+    }
+
+    #[tokio::test]
+    async fn console_mcp_server_crud_shared_hosts_and_rbac() {
+        let providers_dir =
+            std::env::temp_dir().join(format!("cx-mcp-crud-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&providers_dir).unwrap();
+        let env = spawn_custom_provider_test_server(Some(providers_dir)).await;
+        let client = reqwest::Client::new();
+
+        // Create base profile allowing eng group
+        let create_prof = client
+            .post(format!("{}/v1/console/profiles", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "name": "mcp-ops",
+                "description": "MCP profile",
+                "allowed_groups": ["eng"],
+                "platforms": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_prof.status(), reqwest::StatusCode::CREATED);
+
+        // Add two MCP servers sharing the same host across distinct paths with different auth modes
+        let ops_resp = client
+            .post(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "id": "ops-mcp",
+                "name": "Ops MCP",
+                "url": "https://gateway.example.com/ops/mcp",
+                "auth_mode": "bearer",
+                "secret": { "source": "db", "scope": "shared", "name": "ops_tok" },
+                "preset": "readonly"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ops_resp.status(), reqwest::StatusCode::CREATED);
+        let ops_detail: serde_json::Value = ops_resp.json().await.unwrap();
+        assert_eq!(ops_detail["spec"]["id"], "ops-mcp");
+        assert_eq!(ops_detail["path"], "/ops/mcp");
+        assert_eq!(ops_detail["effective_auth_header"], "Authorization");
+
+        let docs_resp = client
+            .post(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "id": "docs-mcp",
+                "name": "Docs MCP",
+                "url": "https://gateway.example.com/docs/mcp",
+                "auth_mode": "header",
+                "auth_header": "X-API-Key",
+                "auth_scheme": "",
+                "secret": { "source": "db", "scope": "shared", "name": "docs_key" },
+                "preset": "discovery"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(docs_resp.status(), reqwest::StatusCode::CREATED);
+
+        // Duplicate endpoint path (even with trailing slash) on the same host returns 400
+        let overlap_resp = client
+            .post(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "id": "overlap-mcp",
+                "url": "https://gateway.example.com/ops/mcp/",
+                "auth_mode": "none",
+                "preset": "none"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overlap_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Permitted non-admin member can GET list & detail, but cannot mutate
+        let member_list: Vec<serde_json::Value> = client
+            .get(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.member_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(member_list.len(), 2);
+
+        let member_get = client
+            .get(format!(
+                "{}/v1/console/profiles/mcp-ops/mcp/docs-mcp",
+                env.base_url
+            ))
+            .bearer_auth(&env.member_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_get.status(), reqwest::StatusCode::OK);
+
+        let member_post = client
+            .post(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.member_token)
+            .json(&serde_json::json!({
+                "id": "forbidden-mcp",
+                "url": "https://other.example.com/mcp",
+                "auth_mode": "none",
+                "preset": "none"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(member_post.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Updating profile metadata without `mcp_servers` preserves existing MCP servers
+        let profile_before: serde_json::Value = client
+            .get(format!("{}/v1/console/profiles/mcp-ops", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(profile_before["mcp_servers"].as_array().unwrap().len(), 2);
+
+        let put_profile = client
+            .put(format!("{}/v1/console/profiles/mcp-ops", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "revision": profile_before["revision"],
+                "description": "Updated description only",
+                "allowed_groups": ["eng"],
+                "platforms": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_profile.status(), reqwest::StatusCode::OK);
+        let profile_after: serde_json::Value = put_profile.json().await.unwrap();
+        assert_eq!(profile_after["mcp_servers"].as_array().unwrap().len(), 2);
+
+        // PUT update and DELETE cleanup
+        let update_ops = client
+            .put(format!(
+                "{}/v1/console/profiles/mcp-ops/mcp/ops-mcp",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .json(&serde_json::json!({
+                "id": "ops-mcp",
+                "name": "Ops MCP Updated",
+                "url": "https://gateway.example.com/ops/mcp",
+                "enabled": false,
+                "auth_mode": "none",
+                "preset": "full"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update_ops.status(), reqwest::StatusCode::OK);
+        let updated_ops: serde_json::Value = update_ops.json().await.unwrap();
+        assert_eq!(updated_ops["spec"]["enabled"], false);
+        assert_eq!(updated_ops["spec"]["auth_mode"], "none");
+
+        let del_docs = client
+            .delete(format!(
+                "{}/v1/console/profiles/mcp-ops/mcp/docs-mcp",
+                env.base_url
+            ))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_docs.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let remaining: Vec<serde_json::Value> = client
+            .get(format!("{}/v1/console/profiles/mcp-ops/mcp", env.base_url))
+            .bearer_auth(&env.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], "ops-mcp");
     }
 }

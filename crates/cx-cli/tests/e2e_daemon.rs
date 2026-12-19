@@ -156,6 +156,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
             routing: PlatformRoutingOverride::default(),
             allow_insecure_http: false,
         }],
+        mcp_servers: vec![],
     };
 
     let server_cfg = ServerFileConfig {
@@ -233,6 +234,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
                 allow_insecure_http: false,
             },
         ],
+        mcp_servers: vec![],
     };
 
     let store: Arc<dyn ServerStore> = Arc::new(MemoryStore::new(None));
@@ -304,6 +306,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
                     env_inject: BTreeMap::from([("GH_TOKEN".into(), "gho_other".into())]),
                     git_rewrites: vec![],
                     files: vec![],
+                    mcp_servers: vec![],
                 },
             );
             assert_eq!(map.get(&initial_gh_vk).map(String::as_str), Some("gho_other"));

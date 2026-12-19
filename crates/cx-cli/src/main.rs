@@ -1,7 +1,7 @@
 use clap::Parser;
 use cx_cli::cli::{
-    AuditAction, Cli, Commands, DaemonAction, KeyAction, PlatformAction, ProfileAction,
-    ProviderAction, RuleAction, SecretAction, SessionAction, TokenAction,
+    AuditAction, Cli, Commands, DaemonAction, KeyAction, McpAction, McpRuleAction, PlatformAction,
+    ProfileAction, ProviderAction, RuleAction, SecretAction, SessionAction, TokenAction,
     resolve_manifest_file_arg, resolve_provider_update_args, split_brace_aware_csv,
 };
 use cx_cli::commands::{
@@ -30,6 +30,12 @@ use cx_cli::manage_profile::{
     cmd_profile_show, cmd_profile_update, cmd_provider_apply, cmd_provider_create,
     cmd_provider_delete, cmd_provider_list, cmd_provider_show, cmd_provider_update,
     cmd_provider_validate,
+};
+use cx_cli::mcp::{
+    McpAddOpts, McpCallOpts, McpRuleAddOpts, McpSimulateOpts, McpUpdateOpts, cmd_mcp_add,
+    cmd_mcp_call, cmd_mcp_config, cmd_mcp_list, cmd_mcp_remove, cmd_mcp_rule_add,
+    cmd_mcp_rule_clear, cmd_mcp_rule_list, cmd_mcp_rule_preset, cmd_mcp_rule_remove, cmd_mcp_show,
+    cmd_mcp_simulate, cmd_mcp_stdio, cmd_mcp_tools, cmd_mcp_update, cmd_shim_mcpx,
 };
 use cx_cli::netns::{run_netns_init, run_netns_probe};
 use tracing_subscriber::EnvFilter;
@@ -170,6 +176,10 @@ async fn dispatch_command(command: Commands) -> anyhow::Result<i32> {
         } => cmd_activate(shell, profile, soft, timeout_secs).await,
         Commands::Daemon { action } => {
             dispatch_daemon(action).await?;
+            Ok(0)
+        }
+        Commands::Mcp { action } => {
+            dispatch_mcp(action).await?;
             Ok(0)
         }
         Commands::DaemonServe {
@@ -411,6 +421,8 @@ async fn dispatch_platform(action: PlatformAction) -> anyhow::Result<()> {
             method,
             host,
             path,
+            mcp_method,
+            mcp_tool,
             json,
         } => {
             cmd_platform_simulate(PlatformSimulateOpts {
@@ -419,6 +431,8 @@ async fn dispatch_platform(action: PlatformAction) -> anyhow::Result<()> {
                 method,
                 host,
                 path,
+                mcp_method,
+                mcp_tool,
                 json,
             })
             .await
@@ -441,6 +455,8 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
             methods,
             hosts,
             paths,
+            mcp_methods,
+            mcp_tools,
             at,
             json,
         } => {
@@ -451,6 +467,8 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
                 methods,
                 hosts,
                 paths: paths.map(split_brace_aware_csv),
+                mcp_methods: mcp_methods.map(split_brace_aware_csv),
+                mcp_tools: mcp_tools.map(split_brace_aware_csv),
                 at,
                 json,
             })
@@ -464,6 +482,8 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
             methods,
             hosts,
             paths,
+            mcp_methods,
+            mcp_tools,
             json,
         } => {
             cmd_rule_update(RuleUpdateOpts {
@@ -474,6 +494,8 @@ async fn dispatch_rule(action: RuleAction) -> anyhow::Result<()> {
                 methods,
                 hosts,
                 paths: paths.map(split_brace_aware_csv),
+                mcp_methods: mcp_methods.map(split_brace_aware_csv),
+                mcp_tools: mcp_tools.map(split_brace_aware_csv),
                 json,
             })
             .await
@@ -582,5 +604,213 @@ async fn dispatch_daemon(action: DaemonAction) -> anyhow::Result<()> {
         DaemonAction::Start { profile, json } => cmd_daemon_start(profile, json).await,
         DaemonAction::Stop { profile, all } => cmd_daemon_stop(profile, all).await,
         DaemonAction::Restart { profile, json } => cmd_daemon_restart(profile, json).await,
+    }
+}
+
+async fn dispatch_mcp(action: McpAction) -> anyhow::Result<()> {
+    match action {
+        McpAction::List { profile, json } => cmd_mcp_list(profile, json).await,
+        McpAction::Show {
+            id,
+            profile,
+            export,
+            json,
+        } => cmd_mcp_show(id, profile, export, json).await,
+        McpAction::Add {
+            id,
+            url,
+            name,
+            description,
+            auth_mode,
+            auth_header,
+            auth_scheme,
+            secret_scope,
+            secret_name,
+            secret_field,
+            secret_env,
+            secret_value_stdin,
+            secret_value_env,
+            preset,
+            protocol,
+            allow_insecure_http,
+            disabled,
+            profile,
+            json,
+        } => {
+            cmd_mcp_add(McpAddOpts {
+                id,
+                url,
+                name,
+                description,
+                auth_mode: auth_mode.into(),
+                auth_header,
+                auth_scheme,
+                secret_scope: secret_scope.map(Into::into),
+                secret_name,
+                secret_field,
+                secret_env,
+                secret_value_stdin,
+                secret_value_env,
+                preset,
+                protocol,
+                allow_insecure_http,
+                enabled: !disabled,
+                profile,
+                json,
+            })
+            .await
+        }
+        McpAction::Update {
+            id,
+            url,
+            name,
+            description,
+            auth_mode,
+            auth_header,
+            auth_scheme,
+            secret_scope,
+            secret_name,
+            secret_field,
+            secret_env,
+            secret_value_stdin,
+            secret_value_env,
+            clear_secret,
+            preset,
+            protocol,
+            allow_insecure_http,
+            enable,
+            disable,
+            profile,
+            json,
+        } => {
+            let enabled = if enable {
+                Some(true)
+            } else if disable {
+                Some(false)
+            } else {
+                None
+            };
+            cmd_mcp_update(McpUpdateOpts {
+                id,
+                url,
+                name,
+                description,
+                auth_mode: auth_mode.map(Into::into),
+                auth_header,
+                auth_scheme,
+                secret_scope: secret_scope.map(Into::into),
+                secret_name,
+                secret_field,
+                secret_env,
+                secret_value_stdin,
+                secret_value_env,
+                clear_secret,
+                preset,
+                protocol,
+                allow_insecure_http,
+                enabled,
+                profile,
+                json,
+            })
+            .await
+        }
+        McpAction::Remove { id, profile } => cmd_mcp_remove(id, profile).await,
+        McpAction::Rule { action } => dispatch_mcp_rule(action).await,
+        McpAction::Simulate {
+            id,
+            mcp_method,
+            mcp_tool,
+            method,
+            path,
+            profile,
+            json,
+        } => {
+            cmd_mcp_simulate(McpSimulateOpts {
+                id,
+                mcp_method,
+                mcp_tool,
+                method,
+                path,
+                profile,
+                json,
+            })
+            .await
+        }
+        McpAction::Tools { id, profile, json } => cmd_mcp_tools(id, profile, json).await,
+        McpAction::Call {
+            id,
+            tool,
+            args_json,
+            kv_args,
+            profile,
+            json,
+        } => {
+            cmd_mcp_call(McpCallOpts {
+                id,
+                tool,
+                args_json,
+                kv_args,
+                profile,
+                json,
+            })
+            .await
+        }
+        McpAction::Stdio { id, profile } => cmd_mcp_stdio(id, profile).await,
+        McpAction::Config {
+            client,
+            id,
+            profile,
+        } => cmd_mcp_config(client, id, profile).await,
+        McpAction::ShimMcpx { args } => cmd_shim_mcpx(args).await,
+    }
+}
+
+async fn dispatch_mcp_rule(action: McpRuleAction) -> anyhow::Result<()> {
+    match action {
+        McpRuleAction::List {
+            id,
+            profile,
+            include_preset,
+            json,
+        } => cmd_mcp_rule_list(id, profile, include_preset, json).await,
+        McpRuleAction::Add {
+            id,
+            profile,
+            effect,
+            methods,
+            hosts,
+            paths,
+            mcp_methods,
+            mcp_tools,
+            at,
+            json,
+        } => {
+            cmd_mcp_rule_add(McpRuleAddOpts {
+                id,
+                profile,
+                effect: effect.into(),
+                methods,
+                hosts,
+                paths: paths.map(split_brace_aware_csv),
+                mcp_methods: mcp_methods.map(split_brace_aware_csv),
+                mcp_tools: mcp_tools.map(split_brace_aware_csv),
+                at,
+                json,
+            })
+            .await
+        }
+        McpRuleAction::Remove {
+            id,
+            index,
+            profile,
+            json,
+        } => cmd_mcp_rule_remove(id, index, profile, json).await,
+        McpRuleAction::Clear { id, profile, json } => cmd_mcp_rule_clear(id, profile, json).await,
+        McpRuleAction::Preset {
+            id,
+            preset,
+            profile,
+            json,
+        } => cmd_mcp_rule_preset(id, preset, profile, json).await,
     }
 }

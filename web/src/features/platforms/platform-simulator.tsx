@@ -36,6 +36,8 @@ export function PlatformSimulator({
   initialMethod,
   initialHost,
   initialPath,
+  initialMcpMethod,
+  initialMcpTool,
   fromAudit = false,
   onResultChange,
   onCreateAllowRule,
@@ -47,6 +49,8 @@ export function PlatformSimulator({
   initialMethod?: string
   initialHost?: string
   initialPath?: string
+  initialMcpMethod?: string
+  initialMcpTool?: string
   fromAudit?: boolean
   onResultChange?: (result: PolicySimulationResult) => void
   onCreateAllowRule?: (prefill: PolicyRule) => void
@@ -60,6 +64,8 @@ export function PlatformSimulator({
   )
   const [host, setHost] = useState(initialHost || defaultHost)
   const [path, setPath] = useState(initialPath || "/")
+  const [mcpMethod, setMcpMethod] = useState(initialMcpMethod || "")
+  const [mcpTool, setMcpTool] = useState(initialMcpTool || "")
 
   useEffect(() => {
     setHost(initialHost || defaultHost)
@@ -80,6 +86,18 @@ export function PlatformSimulator({
     }
   }, [initialPath])
 
+  useEffect(() => {
+    if (initialMcpMethod !== undefined) {
+      setMcpMethod(initialMcpMethod)
+    }
+  }, [initialMcpMethod])
+
+  useEffect(() => {
+    if (initialMcpTool !== undefined) {
+      setMcpTool(initialMcpTool)
+    }
+  }, [initialMcpTool])
+
   const result = useMemo(
     () =>
       simulatePlatformPolicy(
@@ -90,10 +108,22 @@ export function PlatformSimulator({
           method,
           host,
           path,
+          mcpMethod,
+          mcpTool,
         },
         locale
       ),
-    [presetName, presetRules, customRules, method, host, path, locale]
+    [
+      presetName,
+      presetRules,
+      customRules,
+      method,
+      host,
+      path,
+      mcpMethod,
+      mcpTool,
+      locale,
+    ]
   )
 
   useEffect(() => {
@@ -150,6 +180,25 @@ export function PlatformSimulator({
           />
         </ButtonGroup>
 
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <Input
+            id="sim-mcp-method"
+            aria-label={t("sim.mcpMethod")}
+            value={mcpMethod}
+            onChange={(e) => setMcpMethod(e.target.value)}
+            placeholder={t("sim.mcpMethodPlaceholder")}
+            className="font-mono text-xs"
+          />
+          <Input
+            id="sim-mcp-tool"
+            aria-label={t("sim.mcpTool")}
+            value={mcpTool}
+            onChange={(e) => setMcpTool(e.target.value)}
+            placeholder={t("sim.mcpToolPlaceholder")}
+            className="font-mono text-xs"
+          />
+        </div>
+
         <Alert
           variant={result.decision === "deny" ? "destructive" : "default"}
           className={cn(canCreateAllow && "pr-2.5 sm:pr-40")}
@@ -169,14 +218,18 @@ export function PlatformSimulator({
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() =>
+                onClick={() => {
+                  const cleanMcpMethod = mcpMethod.trim()
+                  const cleanMcpTool = mcpTool.trim()
                   onCreateAllowRule({
                     effect: "allow",
                     methods: [method],
                     hosts: host.trim() ? [host.trim()] : [],
                     paths: [path.trim().split("?")[0] || "/"],
+                    ...(cleanMcpMethod ? { mcp_methods: [cleanMcpMethod] } : {}),
+                    ...(cleanMcpTool ? { mcp_tools: [cleanMcpTool] } : {}),
                   })
-                }
+                }}
               >
                 <Plus data-icon="inline-start" />
                 {t("auditDetail.createAllowRule")}

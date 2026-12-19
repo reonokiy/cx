@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use clap::{Parser, Subcommand, ValueEnum, ValueHint};
-use cx_plugin::{PolicyEffect, ProviderSource, SecretScope};
+use cx_plugin::{McpAuthMode, PolicyEffect, ProviderSource, SecretScope};
 use cx_protocol::DefaultRouteAction;
 
 use crate::runner::InterceptMode;
@@ -121,6 +121,23 @@ impl From<PolicyEffectArg> for PolicyEffect {
         match v {
             PolicyEffectArg::Allow => PolicyEffect::Allow,
             PolicyEffectArg::Deny => PolicyEffect::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum McpAuthModeArg {
+    Bearer,
+    Header,
+    None,
+}
+
+impl From<McpAuthModeArg> for McpAuthMode {
+    fn from(v: McpAuthModeArg) -> Self {
+        match v {
+            McpAuthModeArg::Bearer => McpAuthMode::Bearer,
+            McpAuthModeArg::Header => McpAuthMode::Header,
+            McpAuthModeArg::None => McpAuthMode::None,
         }
     }
 }
@@ -252,6 +269,11 @@ pub enum Commands {
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
+    },
+    /// Manage server-stored MCP servers and run live tools, calls, and stdio bridges
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Execute a command with transparent secretless credential injection
     #[command(
@@ -659,6 +681,12 @@ pub enum PlatformAction {
         /// Request path
         #[arg(long, default_value = "/", value_name = "PATH")]
         path: String,
+        /// Optional JSON-RPC MCP method to simulate (e.g. `tools/list`, `tools/call`)
+        #[arg(long = "mcp-method", value_name = "METHOD")]
+        mcp_method: Option<String>,
+        /// Optional MCP tool name to simulate when method is `tools/call`
+        #[arg(long = "mcp-tool", value_name = "TOOL")]
+        mcp_tool: Option<String>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -702,6 +730,12 @@ pub enum RuleAction {
         /// Path globs (comma-separated or repeatable; defaults to /**)
         #[arg(long, value_name = "P1,P2")]
         paths: Option<Vec<String>>,
+        /// Optional MCP JSON-RPC method globs (comma-separated or repeatable)
+        #[arg(long = "mcp-methods", value_name = "M1,M2")]
+        mcp_methods: Option<Vec<String>>,
+        /// Optional MCP tool name globs for `tools/call` (comma-separated or repeatable)
+        #[arg(long = "mcp-tools", value_name = "T1,T2")]
+        mcp_tools: Option<Vec<String>>,
         /// 1-based position to insert at (defaults to appending at end)
         #[arg(long, value_name = "1_BASED_INDEX")]
         at: Option<usize>,
@@ -731,6 +765,12 @@ pub enum RuleAction {
         /// Replace path globs (comma-separated or repeatable)
         #[arg(long, value_name = "P1,P2")]
         paths: Option<Vec<String>>,
+        /// Replace MCP JSON-RPC method globs (pass `""` to clear)
+        #[arg(long = "mcp-methods", value_name = "M1,M2")]
+        mcp_methods: Option<Vec<String>>,
+        /// Replace MCP tool name globs (pass `""` to clear)
+        #[arg(long = "mcp-tools", value_name = "T1,T2")]
+        mcp_tools: Option<Vec<String>>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -985,6 +1025,335 @@ pub enum DaemonAction {
         /// Output JSON
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpRuleAction {
+    /// List rules configured on a server-stored MCP server
+    List {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Include expanded preset rules in output
+        #[arg(long = "include-preset")]
+        include_preset: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a custom MCP policy rule (admin)
+    Add {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Rule effect
+        #[arg(long, value_enum)]
+        effect: PolicyEffectArg,
+        /// HTTP methods (comma-separated; defaults to *)
+        #[arg(long, value_delimiter = ',', value_name = "M1,M2")]
+        methods: Option<Vec<String>>,
+        /// Target host patterns (defaults to endpoint host)
+        #[arg(long, value_delimiter = ',', value_name = "H1,H2")]
+        hosts: Option<Vec<String>>,
+        /// Path globs scoped to the MCP endpoint (defaults to endpoint paths)
+        #[arg(long, value_name = "P1,P2")]
+        paths: Option<Vec<String>>,
+        /// MCP JSON-RPC method globs (comma-separated or repeatable)
+        #[arg(long = "mcp-methods", value_name = "M1,M2")]
+        mcp_methods: Option<Vec<String>>,
+        /// MCP tool name globs for `tools/call` (comma-separated or repeatable)
+        #[arg(long = "mcp-tools", value_name = "T1,T2")]
+        mcp_tools: Option<Vec<String>>,
+        /// 1-based position to insert at (defaults to appending at end)
+        #[arg(long, value_name = "1_BASED_INDEX")]
+        at: Option<usize>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a custom rule by 1-based index (admin)
+    Remove {
+        /// MCP server ID
+        id: String,
+        /// 1-based rule index
+        index: usize,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear all custom rules from an MCP server (admin)
+    Clear {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change the policy preset on an MCP server (`discovery`, `readonly`, `full`, or `none`) (admin)
+    Preset {
+        /// MCP server ID
+        id: String,
+        /// Preset name (`discovery`, `readonly`, `full`, or `none`)
+        preset: String,
+        /// Profile name (defaults to default profile)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// List server-stored MCP servers configured on a profile
+    List {
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed configuration, credentials, and rules for an MCP server
+    Show {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Export McpServerSpec JSON
+        #[arg(long)]
+        export: bool,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a first-class MCP server directly on cx-server (admin)
+    Add {
+        /// MCP server ID
+        id: String,
+        /// Upstream Streamable HTTP MCP endpoint URL
+        #[arg(long, value_name = "URL")]
+        url: String,
+        /// Human-friendly display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional description
+        #[arg(long)]
+        description: Option<String>,
+        /// Upstream authentication injection mode
+        #[arg(long = "auth-mode", value_enum, default_value_t = McpAuthModeArg::Bearer)]
+        auth_mode: McpAuthModeArg,
+        /// Upstream HTTP header name (required for `--auth-mode header`)
+        #[arg(long = "auth-header", value_name = "HEADER")]
+        auth_header: Option<String>,
+        /// Optional header scheme prefix (defaults to `Bearer` for `--auth-mode bearer`, empty for `header`)
+        #[arg(long = "auth-scheme", value_name = "SCHEME")]
+        auth_scheme: Option<String>,
+        /// Encrypted DB secret scope (defaults to shared)
+        #[arg(long = "secret-scope", value_enum)]
+        secret_scope: Option<SecretScopeArg>,
+        /// Encrypted DB secret name (defaults to `{profile}/mcp/{id}`)
+        #[arg(long = "secret-name", value_name = "NAME")]
+        secret_name: Option<String>,
+        /// Encrypted DB secret field key (defaults to `token`)
+        #[arg(long = "secret-field", value_name = "FIELD")]
+        secret_field: Option<String>,
+        /// Bind upstream secret to a server environment variable instead of DB
+        #[arg(long = "secret-env", value_name = "ENV_VAR", conflicts_with_all = ["secret_scope", "secret_name", "secret_field", "secret_value_stdin", "secret_value_env"])]
+        secret_env: Option<String>,
+        /// Upload the secret token value from stdin into the bound DB secret
+        #[arg(long = "secret-value-stdin", conflicts_with = "secret_value_env")]
+        secret_value_stdin: bool,
+        /// Upload the secret token value from a local env var into the bound DB secret
+        #[arg(long = "secret-value-env", value_name = "ENV_VAR")]
+        secret_value_env: Option<String>,
+        /// Policy preset (`discovery`, `readonly`, `full`, or `none`)
+        #[arg(long, value_name = "PRESET|none")]
+        preset: Option<String>,
+        /// Default `Mcp-Protocol-Version` header value
+        #[arg(long, value_name = "VERSION")]
+        protocol: Option<String>,
+        /// Allow plaintext `http://` upstream endpoint
+        #[arg(long = "allow-insecure-http")]
+        allow_insecure_http: bool,
+        /// Create disabled (retained on server without routing traffic)
+        #[arg(long)]
+        disabled: bool,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a server-stored MCP server on cx-server (admin)
+    Update {
+        /// MCP server ID
+        id: String,
+        /// Upstream Streamable HTTP MCP endpoint URL
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Description
+        #[arg(long)]
+        description: Option<String>,
+        /// Upstream authentication injection mode
+        #[arg(long = "auth-mode", value_enum)]
+        auth_mode: Option<McpAuthModeArg>,
+        /// Upstream HTTP header name
+        #[arg(long = "auth-header", value_name = "HEADER")]
+        auth_header: Option<String>,
+        /// Header scheme prefix
+        #[arg(long = "auth-scheme", value_name = "SCHEME")]
+        auth_scheme: Option<String>,
+        /// Encrypted DB secret scope
+        #[arg(long = "secret-scope", value_enum, conflicts_with = "clear_secret")]
+        secret_scope: Option<SecretScopeArg>,
+        /// Encrypted DB secret name
+        #[arg(long = "secret-name", value_name = "NAME", conflicts_with = "clear_secret")]
+        secret_name: Option<String>,
+        /// Encrypted DB secret field key
+        #[arg(long = "secret-field", value_name = "FIELD", conflicts_with = "clear_secret")]
+        secret_field: Option<String>,
+        /// Bind upstream secret to a server environment variable
+        #[arg(long = "secret-env", value_name = "ENV_VAR", conflicts_with_all = ["secret_scope", "secret_name", "secret_field", "secret_value_stdin", "secret_value_env", "clear_secret"])]
+        secret_env: Option<String>,
+        /// Upload secret value from stdin into DB secret
+        #[arg(long = "secret-value-stdin", conflicts_with = "secret_value_env")]
+        secret_value_stdin: bool,
+        /// Upload secret value from env var into DB secret
+        #[arg(long = "secret-value-env", value_name = "ENV_VAR")]
+        secret_value_env: Option<String>,
+        /// Clear explicit secret binding
+        #[arg(long = "clear-secret")]
+        clear_secret: bool,
+        /// Policy preset (`discovery`, `readonly`, `full`, or `none`)
+        #[arg(long, value_name = "PRESET|none")]
+        preset: Option<String>,
+        /// Default `Mcp-Protocol-Version` header value (pass empty string to clear)
+        #[arg(long, value_name = "VERSION")]
+        protocol: Option<String>,
+        /// Enable or disable plaintext `http://` upstream injection (`true` / `false`)
+        #[arg(long = "allow-insecure-http", value_name = "BOOL")]
+        allow_insecure_http: Option<bool>,
+        /// Enable this MCP server
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable this MCP server
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an MCP server from a profile (admin)
+    Remove {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Manage policy rules on a server-stored MCP server (admin)
+    Rule {
+        #[command(subcommand)]
+        action: McpRuleAction,
+    },
+    /// Simulate whether an MCP JSON-RPC request would be allowed or denied
+    Simulate {
+        /// MCP server ID
+        id: String,
+        /// MCP JSON-RPC method (e.g. tools/list, tools/call)
+        #[arg(long = "mcp-method", value_name = "METHOD")]
+        mcp_method: String,
+        /// Optional MCP tool name for tools/call
+        #[arg(long = "mcp-tool", value_name = "TOOL")]
+        mcp_tool: Option<String>,
+        /// HTTP method
+        #[arg(long, default_value = "POST")]
+        method: String,
+        /// Override request path (defaults to the MCP server endpoint path)
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List live tools from an MCP server over the cx QUIC tunnel (zero local files)
+    Tools {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke a live tool on an MCP server over the cx QUIC tunnel
+    Call {
+        /// MCP server ID
+        id: String,
+        /// Tool name exposed by the MCP server
+        tool: String,
+        /// JSON object arguments string
+        #[arg(long = "args", value_name = "JSON")]
+        args_json: Option<String>,
+        /// Key=value tool arguments (e.g. query=hello count=5)
+        #[arg(value_name = "KEY=VALUE")]
+        kv_args: Vec<String>,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a secretless 1:1 local stdio bridge for a single MCP server over cx QUIC tunnel
+    Stdio {
+        /// MCP server ID
+        id: String,
+        /// Profile name (defaults to saved default profile or CX_PROFILE)
+        #[arg(short, long, env = "CX_PROFILE", value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Print secretless per-server MCP client snippets to stdout (writes zero local files)
+    Config {
+        /// Target client configuration format
+        #[arg(value_enum)]
+        client: crate::mcp::McpClientTarget,
+        /// Optional MCP server ID (omit to print separate per-server entries for all enabled servers)
+        id: Option<String>,
+        /// Pin a specific profile in generated args (`--profile NAME`)
+        #[arg(short, long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Internal runtime shim entrypoint invoked by activated shell `mcpx` wrapper
+    #[command(name = "__shim-mcpx", hide = true)]
+    ShimMcpx {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 

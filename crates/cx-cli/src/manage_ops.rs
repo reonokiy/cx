@@ -584,7 +584,7 @@ pub fn escape_csv_cell(raw: &str) -> String {
 
 pub fn format_audit_csv(events: &[AuditEntry]) -> String {
     let mut out = String::from(
-        "id,occurred_at,decision,http_method,target_host,target_port,http_path,status_code,latency_ms,user_email,profile_name,route_tier,client_ip,session_id,deny_reason\n",
+        "id,occurred_at,decision,http_method,target_host,target_port,http_path,mcp_method,mcp_tool,status_code,latency_ms,user_email,profile_name,route_tier,client_ip,session_id,deny_reason\n",
     );
     for e in events {
         let id = e.id.to_string();
@@ -592,6 +592,8 @@ pub fn format_audit_csv(events: &[AuditEntry]) -> String {
         let method = e.http_method.as_deref().unwrap_or("TCP");
         let port = e.target_port.to_string();
         let path = e.http_path.as_deref().unwrap_or("");
+        let mcp_method = e.mcp_method.as_deref().unwrap_or("");
+        let mcp_tool = e.mcp_tool.as_deref().unwrap_or("");
         let status = e
             .status_code
             .map(|c| c.to_string())
@@ -607,6 +609,8 @@ pub fn format_audit_csv(events: &[AuditEntry]) -> String {
             e.target_host.as_str(),
             port.as_str(),
             path,
+            mcp_method,
+            mcp_tool,
             status.as_str(),
             latency.as_str(),
             e.user_email.as_str(),
@@ -698,11 +702,18 @@ pub async fn cmd_audit_list(opts: AuditListOpts) -> anyhow::Result<()> {
             } else {
                 format!(":{}", e.target_port)
             };
+            let mcp_suffix = match (&e.mcp_method, &e.mcp_tool) {
+                (Some(m), Some(t)) => format!(" [{m}:{t}]"),
+                (Some(m), None) => format!(" [{m}]"),
+                (None, Some(t)) => format!(" [tools/call:{t}]"),
+                (None, None) => String::new(),
+            };
             let target = format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 e.target_host,
                 port_part,
-                e.http_path.as_deref().unwrap_or("")
+                e.http_path.as_deref().unwrap_or(""),
+                mcp_suffix
             );
             vec![
                 e.id.to_string(),
@@ -788,6 +799,12 @@ pub async fn cmd_audit_show(event_id: i64, json: bool) -> anyhow::Result<()> {
         ev.http_path.as_deref().unwrap_or("")
     )
     .unwrap();
+    if let Some(ref m) = ev.mcp_method {
+        writeln!(out, "MCP method: {m}").unwrap();
+    }
+    if let Some(ref t) = ev.mcp_tool {
+        writeln!(out, "MCP tool:   {t}").unwrap();
+    }
     writeln!(out, "Latency:    {} ms", ev.latency_ms).unwrap();
     writeln!(out, "Profile:    {}", ev.profile_name).unwrap();
     writeln!(
@@ -857,6 +874,8 @@ mod tests {
             target_port: 443,
             http_method: Some("POST".into()),
             http_path: Some("/repos/org/repo,1/issues".into()),
+            mcp_method: Some("tools/call".into()),
+            mcp_tool: Some("get_status".into()),
             status_code: Some(403),
             decision: "deny".into(),
             deny_reason: Some("=denied by rule \"#1\"".into()),
@@ -868,11 +887,11 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(
             lines[0],
-            "id,occurred_at,decision,http_method,target_host,target_port,http_path,status_code,latency_ms,user_email,profile_name,route_tier,client_ip,session_id,deny_reason"
+            "id,occurred_at,decision,http_method,target_host,target_port,http_path,mcp_method,mcp_tool,status_code,latency_ms,user_email,profile_name,route_tier,client_ip,session_id,deny_reason"
         );
         assert_eq!(
             lines[1],
-            "42,2023-11-14 22:13:20Z,deny,POST,api.github.com,443,\"/repos/org/repo,1/issues\",403,12,alice@example.com,dev,inject,127.0.0.1,sess_abc,\"'=denied by rule \"\"#1\"\"\""
+            "42,2023-11-14 22:13:20Z,deny,POST,api.github.com,443,\"/repos/org/repo,1/issues\",tools/call,get_status,403,12,alice@example.com,dev,inject,127.0.0.1,sess_abc,\"'=denied by rule \"\"#1\"\"\""
         );
     }
 
@@ -909,6 +928,7 @@ mod tests {
                     custom_rule_count: 0,
                     inject_hosts: vec![],
                     server_tunnel_hosts: vec![],
+                    mcp_endpoints: vec![],
                     secrets: vec![
                         SecretSlotStatus {
                             slot: "token".into(),
@@ -932,6 +952,7 @@ mod tests {
                         },
                     ],
                 }],
+                mcp_servers: vec![],
             }],
         };
 
@@ -1012,6 +1033,8 @@ mod tests {
             target_port: 443,
             http_method: Some("GET".into()),
             http_path: Some("/".into()),
+            mcp_method: None,
+            mcp_tool: None,
             status_code: Some(200),
             decision: decision.into(),
             deny_reason: None,

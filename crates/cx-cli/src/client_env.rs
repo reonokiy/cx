@@ -658,6 +658,53 @@ pub fn write_client_shims(bin_dir: &Path, client: &ClientLaunchSpec) -> anyhow::
     write_client_shims_with_xdg_config(bin_dir, client, xdg_cfg.as_deref())
 }
 
+fn render_mcpx_shim_script() -> String {
+    r#"#!/bin/sh
+set -eu
+_cx_shim_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+_cx_bin="${CX_BIN:-}"
+if [ -z "$_cx_bin" ]; then
+  _cx_p_rem="${PATH:-}"
+  _cx_new_path=""
+  while [ -n "$_cx_p_rem" ]; do
+    case "$_cx_p_rem" in
+      *:*)
+        _cx_entry="${_cx_p_rem%%:*}"
+        _cx_p_rem="${_cx_p_rem#*:}"
+        ;;
+      *)
+        _cx_entry="$_cx_p_rem"
+        _cx_p_rem=""
+        ;;
+    esac
+    if [ -n "$_cx_entry" ] && [ "$_cx_entry" != "$_cx_shim_dir" ]; then
+      _cx_entry_phys="$_cx_entry"
+      if [ -d "$_cx_entry" ]; then
+        _cx_entry_phys=$(CDPATH= cd -- "$_cx_entry" 2>/dev/null && pwd -P || printf '%s' "$_cx_entry")
+      fi
+      if [ "$_cx_entry_phys" != "$_cx_shim_dir" ]; then
+        _cx_new_path="${_cx_new_path:+$_cx_new_path:}$_cx_entry"
+      fi
+    fi
+  done
+  _cx_bin="$(PATH="$_cx_new_path" command -v cx 2>/dev/null || true)"
+fi
+if [ -z "$_cx_bin" ]; then
+  echo "cx: 'cx' binary not found for mcpx shim (set CX_BIN or ensure cx is on PATH)" >&2
+  exit 127
+fi
+exec "$_cx_bin" mcp __shim-mcpx "$@"
+"#
+    .to_string()
+}
+
+/// Generate the live loopback `mcpx` shim inside `bin_dir` so activated shells transparently
+/// proxy `mcpx` commands to `cx-server` without writing any local `mcpx.toml` file.
+pub fn write_daemon_mcpx_shim(bin_dir: &Path) -> anyhow::Result<()> {
+    verify_private_owned_dir(bin_dir)?;
+    write_shim_file(bin_dir, "mcpx", &render_mcpx_shim_script())
+}
+
 pub(crate) fn write_client_shims_with_xdg_config(
     bin_dir: &Path,
     client: &ClientLaunchSpec,
@@ -899,6 +946,7 @@ mod tests {
             )]),
             git_rewrites: vec![],
             files: vec![],
+            mcp_servers: vec![],
         };
         assert!(write_client_shims(&shim_bin, &client).unwrap());
         let shim_fj = shim_bin.join("fj");
@@ -997,6 +1045,7 @@ mod tests {
             ]),
             git_rewrites: vec![],
             files: vec![],
+            mcp_servers: vec![],
         };
         assert!(write_client_shims_with_xdg_config(&shim_bin, &gh_client, Some(&xdg_cfg)).unwrap());
         let shim_gh = shim_bin.join("gh");
@@ -1033,6 +1082,26 @@ mod tests {
         let allowed_str = String::from_utf8_lossy(&out_gh_allowed.stdout);
         assert!(allowed_str.contains("DBUS=unix:path=/run/user/1000/bus"), "got:\n{allowed_str}");
         assert!(allowed_str.contains("CFG=<unset>"), "got:\n{allowed_str}");
+
+        // Verify write_daemon_mcpx_shim installs an executable `mcpx` shim invoking `cx mcp __shim-mcpx`
+        write_daemon_mcpx_shim(&shim_bin).unwrap();
+        let shim_mcpx = shim_bin.join("mcpx");
+        assert!(shim_mcpx.exists());
+        assert!(Command::new("sh").args(["-n", shim_mcpx.to_str().unwrap()]).status().unwrap().success());
+        let fake_cx = real_bin.join("cx");
+        fs::write(&fake_cx, "#!/bin/sh\nprintf 'CX_CALLED:%s\\n' \"$*\"\n").unwrap();
+        fs::set_permissions(&fake_cx, fs::Permissions::from_mode(0o755)).unwrap();
+        let out_mcpx = Command::new(&shim_mcpx)
+            .args(["tools", "ops-mcp"])
+            .env("PATH", &combined_path)
+            .env_remove("CX_BIN")
+            .output()
+            .unwrap();
+        assert!(out_mcpx.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_mcpx.stdout).trim(),
+            "CX_CALLED:mcp __shim-mcpx tools ops-mcp"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

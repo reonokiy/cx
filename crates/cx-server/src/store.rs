@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use cx_crypto::{EncryptedSecretBlob, EnvelopeCipher, VirtualKeySpec, hash_secret_hex};
 use cx_plugin::{
-    PlatformRoutingOverride, PlatformSpec, PolicyRuleConfig, ProfileSpec, SecretBinding,
-    SecretScope,
+    McpAuthMode, McpServerSpec, PlatformRoutingOverride, PlatformSpec, PolicyRuleConfig,
+    ProfileSpec, SecretBinding, SecretScope,
 };
 use cx_protocol::{DefaultRouteAction, ScopedTokenSummary, VirtualKeySummary};
 use secrecy::SecretString;
@@ -113,6 +113,10 @@ pub struct AuditEvent {
     pub target_port: u16,
     pub http_method: Option<String>,
     pub http_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
     pub status_code: Option<u16>,
     pub decision: String,
     pub deny_reason: Option<String>,
@@ -423,6 +427,108 @@ impl PostgresStore {
             });
         }
         Ok(map)
+    }
+
+    async fn load_mcp_servers_for_profiles(
+        &self,
+        profile_names: &[String],
+    ) -> Result<BTreeMap<String, Vec<McpServerSpec>>, StoreError> {
+        if profile_names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT profile_name, id, name, description, url, enabled, auth_mode,
+                   auth_header, auth_scheme, secret_binding, protocol, preset,
+                   rules, allow_insecure_http
+            FROM profile_mcp_servers
+            WHERE profile_name = ANY($1)
+            ORDER BY profile_name ASC, id ASC
+            "#,
+        )
+        .bind(profile_names)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut map: BTreeMap<String, Vec<McpServerSpec>> = BTreeMap::new();
+        for row in rows {
+            let profile_name: String = row.try_get("profile_name")?;
+            let auth_mode_str: String = row.try_get("auth_mode")?;
+            let secret: Option<Json<SecretBinding>> = row.try_get("secret_binding")?;
+            let rules: Json<Vec<PolicyRuleConfig>> = row.try_get("rules")?;
+            map.entry(profile_name).or_default().push(McpServerSpec {
+                id: row.try_get("id")?,
+                name: row.try_get("name")?,
+                description: row.try_get("description")?,
+                url: row.try_get("url")?,
+                enabled: row.try_get("enabled")?,
+                auth_mode: auth_mode_from_str(&auth_mode_str),
+                auth_header: row.try_get("auth_header")?,
+                auth_scheme: row.try_get("auth_scheme")?,
+                secret: secret.map(|s| s.0),
+                protocol: row.try_get("protocol")?,
+                preset: row.try_get("preset")?,
+                rules: rules.0,
+                allow_insecure_http: row.try_get("allow_insecure_http")?,
+            });
+        }
+        Ok(map)
+    }
+
+    async fn insert_mcp_servers_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        profile_name: &str,
+        mcp_servers: &[McpServerSpec],
+        actor: &str,
+        now: i64,
+    ) -> Result<(), sqlx::Error> {
+        for m in mcp_servers {
+            sqlx::query(
+                r#"
+                INSERT INTO profile_mcp_servers (
+                    profile_name, id, name, description, url, enabled, auth_mode,
+                    auth_header, auth_scheme, secret_binding, protocol, preset,
+                    rules, allow_insecure_http, updated_by, updated_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                "#,
+            )
+            .bind(profile_name)
+            .bind(&m.id)
+            .bind(&m.name)
+            .bind(&m.description)
+            .bind(&m.url)
+            .bind(m.enabled)
+            .bind(auth_mode_to_str(m.auth_mode))
+            .bind(&m.auth_header)
+            .bind(&m.auth_scheme)
+            .bind(m.secret.as_ref().map(Json))
+            .bind(&m.protocol)
+            .bind(&m.preset)
+            .bind(Json(&m.rules))
+            .bind(m.allow_insecure_http)
+            .bind(actor)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+fn auth_mode_to_str(mode: McpAuthMode) -> &'static str {
+    match mode {
+        McpAuthMode::Bearer => "bearer",
+        McpAuthMode::Header => "header",
+        McpAuthMode::None => "none",
+    }
+}
+
+fn auth_mode_from_str(s: &str) -> McpAuthMode {
+    match s {
+        "header" => McpAuthMode::Header,
+        "none" => McpAuthMode::None,
+        _ => McpAuthMode::Bearer,
     }
 }
 
@@ -1026,9 +1132,9 @@ impl ServerStore for PostgresStore {
             r#"
             INSERT INTO audit_logs (
                 occurred_at, user_id, user_email, session_id, profile_name, platform_id,
-                route_tier, target_host, target_port, http_method, http_path,
+                route_tier, target_host, target_port, http_method, http_path, mcp_method, mcp_tool,
                 status_code, decision, deny_reason, client_ip, latency_ms
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
             "#,
         )
         .bind(ev.occurred_at)
@@ -1042,6 +1148,8 @@ impl ServerStore for PostgresStore {
         .bind(ev.target_port as i32)
         .bind(&ev.http_method)
         .bind(&ev.http_path)
+        .bind(&ev.mcp_method)
+        .bind(&ev.mcp_tool)
         .bind(ev.status_code.map(|c| c as i32))
         .bind(&ev.decision)
         .bind(&ev.deny_reason)
@@ -1069,7 +1177,7 @@ impl ServerStore for PostgresStore {
                 AND ($4::text IS NULL OR platform_id = $4)
                 AND ($5::text IS NULL OR decision = $5)
                 AND ($6::text IS NULL OR
-                    strpos(lower(concat_ws(' ', user_email, profile_name, platform_id, target_host, http_path, session_id)), lower($6)) > 0)
+                    strpos(lower(concat_ws(' ', user_email, profile_name, platform_id, target_host, http_path, mcp_method, mcp_tool, session_id)), lower($6)) > 0)
                 AND id < COALESCE($7, 9223372036854775807)
                 ORDER BY id DESC LIMIT $8"#,
         )
@@ -1100,6 +1208,8 @@ impl ServerStore for PostgresStore {
                         target_port: row.try_get::<i32, _>("target_port")? as u16,
                         http_method: row.try_get("http_method")?,
                         http_path: row.try_get("http_path")?,
+                        mcp_method: row.try_get("mcp_method").unwrap_or(None),
+                        mcp_tool: row.try_get("mcp_tool").unwrap_or(None),
                         status_code: row
                             .try_get::<Option<i32>, _>("status_code")?
                             .map(|c| c as u16),
@@ -1127,6 +1237,7 @@ impl ServerStore for PostgresStore {
 
         let names: Vec<String> = rows.iter().map(|r| r.get("name")).collect();
         let mut platforms_map = self.load_platforms_for_profiles(&names).await?;
+        let mut mcp_map = self.load_mcp_servers_for_profiles(&names).await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1136,6 +1247,7 @@ impl ServerStore for PostgresStore {
             let deny_hosts: Json<Vec<String>> = row.try_get("deny_hosts")?;
             let fallback_str: String = row.try_get("fallback_action")?;
             let platforms = platforms_map.remove(&name).unwrap_or_default();
+            let mcp_servers = mcp_map.remove(&name).unwrap_or_default();
             out.push(StoredProfile {
                 spec: ProfileSpec {
                     name,
@@ -1145,6 +1257,7 @@ impl ServerStore for PostgresStore {
                     deny_hosts: deny_hosts.0,
                     fallback: fallback_from_str(&fallback_str),
                     platforms,
+                    mcp_servers,
                 },
                 revision: row.try_get("revision")?,
                 updated_by: row.try_get("updated_by")?,
@@ -1174,6 +1287,9 @@ impl ServerStore for PostgresStore {
         let mut platforms_map = self
             .load_platforms_for_profiles(&[name.to_string()])
             .await?;
+        let mut mcp_map = self
+            .load_mcp_servers_for_profiles(&[name.to_string()])
+            .await?;
         let allow_groups: Json<Vec<String>> = row.try_get("allow_groups")?;
         let allow_users: Json<Vec<String>> = row.try_get("allow_users")?;
         let deny_hosts: Json<Vec<String>> = row.try_get("deny_hosts")?;
@@ -1187,6 +1303,7 @@ impl ServerStore for PostgresStore {
                 deny_hosts: deny_hosts.0,
                 fallback: fallback_from_str(&fallback_str),
                 platforms: platforms_map.remove(name).unwrap_or_default(),
+                mcp_servers: mcp_map.remove(name).unwrap_or_default(),
             },
             revision: row.try_get("revision")?,
             updated_by: row.try_get("updated_by")?,
@@ -1256,6 +1373,8 @@ impl ServerStore for PostgresStore {
             .await?;
         }
 
+        Self::insert_mcp_servers_tx(&mut tx, &spec.name, &spec.mcp_servers, actor, now).await?;
+
         tx.commit().await?;
         Ok(Some(StoredProfile {
             spec: spec.clone(),
@@ -1314,6 +1433,11 @@ impl ServerStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
 
+        sqlx::query("DELETE FROM profile_mcp_servers WHERE profile_name = $1")
+            .bind(&spec.name)
+            .execute(&mut *tx)
+            .await?;
+
         for p in &spec.platforms {
             sqlx::query(
                 r#"
@@ -1339,6 +1463,8 @@ impl ServerStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+
+        Self::insert_mcp_servers_tx(&mut tx, &spec.name, &spec.mcp_servers, actor, now).await?;
 
         tx.commit().await?;
         Ok(Some(StoredProfile {
@@ -1995,12 +2121,14 @@ impl ServerStore for MemoryStore {
                     && f.decision.as_ref().is_none_or(|v| v == &event.decision)
                     && search.as_ref().is_none_or(|term| {
                         format!(
-                            "{} {} {} {} {} {}",
+                            "{} {} {} {} {} {} {} {}",
                             event.user_email,
                             event.profile_name,
                             event.platform_id,
                             event.target_host,
                             event.http_path.as_deref().unwrap_or_default(),
+                            event.mcp_method.as_deref().unwrap_or_default(),
+                            event.mcp_tool.as_deref().unwrap_or_default(),
                             event.session_id
                         )
                         .to_lowercase()

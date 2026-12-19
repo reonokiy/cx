@@ -210,6 +210,8 @@ const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   code: Code2,
   bot: Bot,
   blocks: Blocks,
+  mcp: Blocks,
+  "mcp-http": Blocks,
   layers: Layers,
   cpu: Cpu,
 }

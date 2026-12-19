@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 export type AccountRoute = "profiles" | "tokens"
-export type ProfileRoute = "overview" | "platforms" | "vkeys" | "audit" | "settings"
+export type ProfileRoute = "overview" | "platforms" | "mcp" | "vkeys" | "audit" | "settings"
 export type AppRoute = AccountRoute | ProfileRoute
 
 const ACCOUNT_ROUTES = new Set<AccountRoute>(["profiles", "tokens"])
@@ -15,6 +15,7 @@ const VALID_ROUTES = new Set<AppRoute>([
   "tokens",
   "overview",
   "platforms",
+  "mcp",
   "vkeys",
   "audit",
   "settings",

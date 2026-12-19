@@ -473,6 +473,8 @@ async fn end_to_end_netstack_quic_3tier_and_security_controls() {
                         methods: vec!["POST".into()],
                         hosts: vec!["api.github.com".into()],
                         paths: vec!["/issue".into()],
+                        mcp_methods: vec![],
+                        mcp_tools: vec![],
                     },
                 ],
                 routing: PlatformRoutingOverride::default(),
@@ -495,6 +497,7 @@ async fn end_to_end_netstack_quic_3tier_and_security_controls() {
                 allow_insecure_http: false,
             },
         ],
+        mcp_servers: vec![],
     };
 
     let server_cfg = ServerFileConfig {

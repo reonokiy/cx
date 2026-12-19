@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use cx_plugin::{
-    PlatformSpec, PolicyRuleConfig, ProviderCatalogEntry, ProviderSource, SecretScope,
+    McpAuthMode, McpServerSpec, PlatformSpec, PolicyRuleConfig, ProviderCatalogEntry,
+    ProviderSource, SecretScope,
 };
-use cx_protocol::DefaultRouteAction;
+use cx_protocol::{DefaultRouteAction, UpsertSecretRequest};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,35 @@ pub struct PlatformOverview {
     pub custom_rule_count: usize,
     pub inject_hosts: Vec<String>,
     pub server_tunnel_hosts: Vec<String>,
+    #[serde(default)]
+    pub mcp_endpoints: Vec<String>,
+    pub secrets: Vec<SecretSlotStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerOverview {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub enabled: bool,
+    pub auth_mode: McpAuthMode,
+    #[serde(default)]
+    pub effective_auth_header: Option<String>,
+    #[serde(default)]
+    pub effective_auth_scheme: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub custom_rule_count: usize,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
     pub secrets: Vec<SecretSlotStatus>,
 }
 
@@ -68,6 +98,8 @@ pub struct ProfileOverview {
     pub updated_by: String,
     pub updated_at: i64,
     pub platforms: Vec<PlatformOverview>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerOverview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,8 +124,28 @@ pub struct PlatformDetail {
     pub available_inject_hosts: Vec<String>,
     pub inject_hosts: Vec<String>,
     pub server_tunnel_hosts: Vec<String>,
+    #[serde(default)]
+    pub mcp_endpoints: Vec<String>,
     pub preset_rules: Vec<PolicyRuleConfig>,
     pub secret_fields: Vec<String>,
+    pub secrets: Vec<SecretSlotStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerDetail {
+    pub spec: McpServerSpec,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    #[serde(default)]
+    pub effective_auth_header: Option<String>,
+    #[serde(default)]
+    pub effective_auth_scheme: Option<String>,
+    #[serde(default)]
+    pub preset_rules: Vec<PolicyRuleConfig>,
+    #[serde(default)]
+    pub secret_fields: Vec<String>,
+    #[serde(default)]
     pub secrets: Vec<SecretSlotStatus>,
 }
 
@@ -111,6 +163,8 @@ pub struct ProfileDetail {
     pub updated_at: i64,
     pub created_at: i64,
     pub platforms: Vec<PlatformDetail>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerDetail>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +184,8 @@ pub struct CreateProfileInput {
     pub fallback: DefaultRouteAction,
     #[serde(default)]
     pub platforms: Vec<PlatformSpec>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +197,8 @@ pub struct UpdateProfileInput {
     pub deny_hosts: Vec<String>,
     pub fallback: DefaultRouteAction,
     pub platforms: Vec<PlatformSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<McpServerSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +242,10 @@ pub struct AuditEntry {
     pub target_port: u16,
     pub http_method: Option<String>,
     pub http_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<String>,
     pub status_code: Option<u16>,
     pub decision: String,
     pub deny_reason: Option<String>,
@@ -711,6 +773,90 @@ impl ApiClient {
             input,
             &format!("update profile `{seg}`"),
             Some("reload current profile state and retry if revision changed"),
+        )
+        .await
+    }
+
+    pub async fn list_mcp_servers(&self, profile: &str) -> anyhow::Result<Vec<McpServerOverview>> {
+        let seg = validate_id_segment(profile, "profile", "cx profile list")?;
+        self.get_json(
+            &format!("/v1/console/profiles/{seg}/mcp"),
+            &format!("list MCP servers on profile `{seg}`"),
+            Some("run `cx profile list` to inspect accessible profiles"),
+        )
+        .await
+    }
+
+    pub async fn get_mcp_server(&self, profile: &str, id: &str) -> anyhow::Result<McpServerDetail> {
+        let pseg = validate_id_segment(profile, "profile", "cx profile list")?;
+        let mseg = validate_id_segment(id, "MCP server", &format!("cx mcp list -p {pseg}"))?;
+        self.get_json(
+            &format!("/v1/console/profiles/{pseg}/mcp/{mseg}"),
+            &format!("fetch MCP server `{mseg}` on profile `{pseg}`"),
+            Some(&format!("run `cx mcp list -p {pseg}` to list MCP servers")),
+        )
+        .await
+    }
+
+    pub async fn create_mcp_server(
+        &self,
+        profile: &str,
+        spec: &McpServerSpec,
+    ) -> anyhow::Result<McpServerDetail> {
+        let seg = validate_id_segment(profile, "profile", "cx profile list")?;
+        self.post_json(
+            &format!("/v1/console/profiles/{seg}/mcp"),
+            spec,
+            &format!("create MCP server `{}` on profile `{seg}`", spec.id),
+            Some("creating MCP servers requires an administrator token"),
+        )
+        .await
+    }
+
+    pub async fn update_mcp_server(
+        &self,
+        profile: &str,
+        id: &str,
+        spec: &McpServerSpec,
+    ) -> anyhow::Result<McpServerDetail> {
+        let pseg = validate_id_segment(profile, "profile", "cx profile list")?;
+        let mseg = validate_id_segment(id, "MCP server", &format!("cx mcp list -p {pseg}"))?;
+        self.put_json(
+            &format!("/v1/console/profiles/{pseg}/mcp/{mseg}"),
+            spec,
+            &format!("update MCP server `{mseg}` on profile `{pseg}`"),
+            Some("updating MCP servers requires an administrator token"),
+        )
+        .await
+    }
+
+    pub async fn delete_mcp_server(&self, profile: &str, id: &str) -> anyhow::Result<()> {
+        let pseg = validate_id_segment(profile, "profile", "cx profile list")?;
+        let mseg = validate_id_segment(id, "MCP server", &format!("cx mcp list -p {pseg}"))?;
+        self.delete(
+            &format!("/v1/console/profiles/{pseg}/mcp/{mseg}"),
+            &format!("remove MCP server `{mseg}` from profile `{pseg}`"),
+            Some("removing MCP servers requires an administrator token"),
+        )
+        .await
+    }
+
+    pub async fn upsert_secret(
+        &self,
+        scope: SecretScope,
+        name: &str,
+        fields: std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let scope_str = secret_scope_label(scope).to_string();
+        self.post_no_content(
+            "/v1/secrets",
+            &UpsertSecretRequest {
+                name: name.to_string(),
+                scope: scope_str.clone(),
+                fields,
+            },
+            &format!("save {scope_str} secret `{name}`"),
+            Some("shared secrets require an administrator token; personal secrets require an unscoped user token"),
         )
         .await
     }

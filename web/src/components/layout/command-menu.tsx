@@ -9,6 +9,7 @@ import {
   LayoutGrid,
   LogOut,
   Moon,
+  Plug,
   Plus,
   SlidersHorizontal,
   Sun,
@@ -73,6 +74,7 @@ export function CommandMenu({
   if (!session) return null
   const { context } = session
   const activePlatforms = activeProfileMeta?.platforms ?? []
+  const activeMcpServers = activeProfileMeta?.mcp_servers ?? []
 
   function go(route: AppRoute, params?: Record<string, string>) {
     onOpenChange(false)
@@ -140,6 +142,29 @@ export function CommandMenu({
           </>
         )}
 
+        {activeMcpServers.length > 0 && (
+          <>
+            <CommandGroup heading={t("cmd.groupMcp")}>
+              {activeMcpServers.map((mcp) => (
+                <CommandItem
+                  key={`mcp-${mcp.id}`}
+                  value={`mcp ${mcp.id} ${mcp.name} ${mcp.host}`}
+                  keywords={[mcp.id, mcp.name, mcp.host, mcp.url, "mcp"]}
+                  onSelect={() => go("mcp", { mcp: mcp.id })}
+                >
+                  <Plug />
+                  <span className="truncate font-mono">{mcp.id}</span>
+                  <CommandShortcut className="max-w-44 truncate font-mono tracking-normal">
+                    {mcp.host}
+                    {mcp.path && mcp.path !== "/" ? mcp.path : ""}
+                  </CommandShortcut>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+
         {activePlatforms.length > 0 && (
           <>
             <CommandGroup heading={t("cmd.groupPlatforms")}>
@@ -186,6 +211,29 @@ export function CommandMenu({
           </>
         )}
 
+        {activeMcpServers.length > 0 && (
+          <>
+            <CommandGroup heading={t("cmd.groupMcp")}>
+              {activeMcpServers.map((mcp) => (
+                <CommandItem
+                  key={`mcp-${mcp.id}`}
+                  value={`mcp ${mcp.id} ${mcp.name} ${mcp.host}`}
+                  keywords={[mcp.id, mcp.name, mcp.host, mcp.url, "mcp"]}
+                  onSelect={() => go("mcp", { mcp: mcp.id })}
+                >
+                  <Plug />
+                  <span className="truncate font-mono">{mcp.id}</span>
+                  <CommandShortcut className="max-w-44 truncate font-mono tracking-normal">
+                    {mcp.host}
+                    {mcp.path && mcp.path !== "/" ? mcp.path : ""}
+                  </CommandShortcut>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
+
         <CommandGroup heading={t("cmd.groupPages")}>
           <CommandItem
             value="profiles"
@@ -219,6 +267,14 @@ export function CommandMenu({
           >
             <Blocks />
             <span>{t("nav.platforms")}</span>
+          </CommandItem>
+          <CommandItem
+            value="mcp"
+            keywords={["mcp", "tools", "stdio", "服务", "工具"]}
+            onSelect={() => go("mcp")}
+          >
+            <Plug />
+            <span>{t("nav.mcp")}</span>
           </CommandItem>
           <CommandItem
             value="vkeys"

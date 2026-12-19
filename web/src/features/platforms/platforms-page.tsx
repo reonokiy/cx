@@ -215,6 +215,8 @@ export interface InitialSimParams {
   method?: string
   host?: string
   path?: string
+  mcpMethod?: string
+  mcpTool?: string
   openAllowRule?: boolean
 }
 
@@ -255,13 +257,13 @@ function ProviderAvatar({
   )
 }
 
-function RuleDecisionBadge({ decision }: { decision: string }) {
+export function RuleDecisionBadge({ decision }: { decision: string }) {
   const { t } = useI18n()
   const { variant, labelKey } = getDecisionBadgeProps(decision)
   return <Badge variant={variant}>{labelKey ? t(labelKey) : decision}</Badge>
 }
 
-function MethodBadges({ methods }: { methods: string[] }) {
+export function MethodBadges({ methods }: { methods: string[] }) {
   const normalized = methods.filter((m) => m.trim() !== "")
   if (normalized.length === 0 || normalized.includes("*")) {
     return <span className="font-mono text-xs text-muted-foreground">*</span>
@@ -287,7 +289,25 @@ function MethodBadges({ methods }: { methods: string[] }) {
   )
 }
 
-function PresetRulesTable({
+export function McpRuleBadges({ rule }: { rule: PolicyRule }) {
+  const hasMethods = Boolean(rule.mcp_methods && rule.mcp_methods.length > 0)
+  const hasTools = Boolean(rule.mcp_tools && rule.mcp_tools.length > 0)
+  if (!hasMethods && !hasTools) {
+    return <span className="font-mono text-xs text-muted-foreground">—</span>
+  }
+  return (
+    <div className="flex flex-col gap-0.5 font-mono text-xs text-muted-foreground">
+      {hasMethods && (
+        <span className="truncate">mcp: {rule.mcp_methods!.join(", ")}</span>
+      )}
+      {hasTools && (
+        <span className="truncate">tools: {rule.mcp_tools!.join(", ")}</span>
+      )}
+    </div>
+  )
+}
+
+export function PresetRulesTable({
   rules,
   matchedIndex,
   matchedDecision,
@@ -306,6 +326,7 @@ function PresetRulesTable({
             <TableHead className="w-36">{t("platforms.colMethod")}</TableHead>
             <TableHead>{t("platforms.colHost")}</TableHead>
             <TableHead>{t("platforms.colPath")}</TableHead>
+            <TableHead>{t("platforms.colMcp")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody className="[&_td]:first:pl-4 [&_td]:last:pr-4">
@@ -339,6 +360,9 @@ function PresetRulesTable({
                 </TableCell>
                 <TableCell className="font-mono text-xs text-muted-foreground">
                   {rule.paths.join(", ") || "/**"}
+                </TableCell>
+                <TableCell>
+                  <McpRuleBadges rule={rule} />
                 </TableCell>
               </TableRow>
             )
@@ -434,7 +458,7 @@ function SecretNameInput({
   )
 }
 
-interface SecretValueTarget {
+export interface SecretValueTarget {
   slot: string
   field: string
   secretName: string
@@ -442,7 +466,7 @@ interface SecretValueTarget {
   configured: boolean
 }
 
-function SecretValueDialog({
+export function SecretValueDialog({
   target,
   encryptionReady,
   onOpenChange,
@@ -1487,6 +1511,10 @@ function MountedPlatformWorkspace({
         methods: initialSim.method ? [initialSim.method.toUpperCase()] : [],
         hosts: initialSim.host ? [initialSim.host] : [],
         paths: initialSim.path ? [initialSim.path.split("?")[0] || "/"] : [],
+        ...(initialSim.mcpMethod
+          ? { mcp_methods: [initialSim.mcpMethod] }
+          : {}),
+        ...(initialSim.mcpTool ? { mcp_tools: [initialSim.mcpTool] } : {}),
       })
       setRuleDialogOpen(true)
     } else if (initialSim) {
@@ -1809,6 +1837,7 @@ function MountedPlatformWorkspace({
                       </TableHead>
                       <TableHead>{t("platforms.colHost")}</TableHead>
                       <TableHead>{t("platforms.colPath")}</TableHead>
+                      <TableHead>{t("platforms.colMcp")}</TableHead>
                       {isAdmin && (
                         <TableHead className="w-28 text-right">
                           {t("platforms.colActions")}
@@ -1852,6 +1881,9 @@ function MountedPlatformWorkspace({
                           </TableCell>
                           <TableCell className="font-mono text-xs text-muted-foreground">
                             {rule.paths.join(", ") || "/**"}
+                          </TableCell>
+                          <TableCell>
+                            <McpRuleBadges rule={rule} />
                           </TableCell>
                           {isAdmin && (
                             <TableCell className="text-right">
@@ -2213,6 +2245,33 @@ function MountedPlatformWorkspace({
               </>
             )}
 
+            {platform.mcp_endpoints.length > 0 && (
+              <>
+                <Separator />
+                <section className="grid grid-cols-1 gap-x-12 gap-y-4 py-6 first:pt-2 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-medium">
+                      {t("platforms.mcpEndpointsTitle")}
+                    </h3>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t("platforms.mcpEndpointsDesc")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-start gap-2 md:col-span-2">
+                    {platform.mcp_endpoints.map((ep) => (
+                      <Badge
+                        key={ep}
+                        variant="secondary"
+                        className="font-mono"
+                      >
+                        {ep}
+                      </Badge>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+
             {platform.server_tunnel_hosts.length > 0 && (
               <>
                 <Separator />
@@ -2327,6 +2386,8 @@ function MountedPlatformWorkspace({
             initialMethod={initialSim?.method}
             initialHost={initialSim?.host}
             initialPath={initialSim?.path}
+            initialMcpMethod={initialSim?.mcpMethod}
+            initialMcpTool={initialSim?.mcpTool}
             fromAudit={Boolean(initialSim)}
             onResultChange={setSimResult}
             onCreateAllowRule={
@@ -2394,7 +2455,8 @@ export function PlatformsPage({
   const updateProfile = useUpdateProfileMutation(activeProfile)
 
   const namedProviders = useMemo(
-    () => providers.filter((p) => p.id !== "generic-http"),
+    () =>
+      providers.filter((p) => p.id !== "generic-http" && p.id !== "mcp-http"),
     [providers]
   )
   const genericProvider = useMemo(

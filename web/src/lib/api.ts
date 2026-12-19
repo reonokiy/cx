@@ -14,6 +14,8 @@ export interface PolicyRule {
   methods: string[]
   hosts: string[]
   paths: string[]
+  mcp_methods?: string[]
+  mcp_tools?: string[]
 }
 
 export interface ProviderParamInfo {
@@ -113,6 +115,56 @@ export interface PlatformOverview {
   custom_rule_count: number
   inject_hosts: string[]
   server_tunnel_hosts: string[]
+  mcp_endpoints: string[]
+  secrets: SecretSlotStatus[]
+}
+
+export type McpAuthMode = "bearer" | "header" | "none"
+
+export interface McpServerSpec {
+  id: string
+  name: string
+  description: string
+  url: string
+  enabled: boolean
+  auth_mode: McpAuthMode
+  auth_header?: string | null
+  auth_scheme?: string | null
+  secret?: SecretBinding | null
+  protocol?: string | null
+  preset: string | null
+  rules: PolicyRule[]
+  allow_insecure_http: boolean
+}
+
+export interface McpServerOverview {
+  id: string
+  name: string
+  description: string
+  url: string
+  host: string
+  port: number
+  path: string
+  enabled: boolean
+  auth_mode: McpAuthMode
+  effective_auth_header?: string | null
+  effective_auth_scheme?: string | null
+  preset: string | null
+  custom_rule_count: number
+  protocol?: string | null
+  allow_insecure_http: boolean
+  secrets: SecretSlotStatus[]
+}
+
+export interface McpServerDetail {
+  spec: McpServerSpec
+  host: string
+  port: number
+  path: string
+  effective_auth_header?: string | null
+  effective_auth_scheme?: string | null
+  preset_rules: PolicyRule[]
+  secret_fields: string[]
   secrets: SecretSlotStatus[]
 }
 
@@ -127,6 +179,7 @@ export interface ProfileOverview {
   updated_by: string
   updated_at: number
   platforms: PlatformOverview[]
+  mcp_servers?: McpServerOverview[]
 }
 
 export interface PlatformDetail {
@@ -136,6 +189,7 @@ export interface PlatformDetail {
   available_inject_hosts?: string[]
   inject_hosts: string[]
   server_tunnel_hosts: string[]
+  mcp_endpoints: string[]
   preset_rules: PolicyRule[]
   secret_fields: string[]
   secrets: SecretSlotStatus[]
@@ -154,6 +208,7 @@ export interface ProfileDetail {
   updated_at: number
   created_at: number
   platforms: PlatformDetail[]
+  mcp_servers?: McpServerDetail[]
 }
 
 export interface CreateProfileInput {
@@ -164,6 +219,7 @@ export interface CreateProfileInput {
   deny_hosts: string[]
   fallback: DefaultRouteAction
   platforms: PlatformSpec[]
+  mcp_servers?: McpServerSpec[]
 }
 
 export interface UpdateProfileInput {
@@ -174,6 +230,7 @@ export interface UpdateProfileInput {
   deny_hosts: string[]
   fallback: DefaultRouteAction
   platforms: PlatformSpec[]
+  mcp_servers?: McpServerSpec[]
 }
 
 export interface ConsoleContext {
@@ -208,6 +265,8 @@ export interface AuditEntry {
   target_port: number
   http_method: string | null
   http_path: string | null
+  mcp_method: string | null
+  mcp_tool: string | null
   status_code: number | null
   decision: string
   deny_reason: string | null
@@ -327,6 +386,11 @@ export interface CxApiClient {
   createProfile(payload: CreateProfileInput): Promise<ProfileDetail>
   updateProfile(profile: string, payload: UpdateProfileInput): Promise<ProfileDetail>
   deleteProfile(profile: string): Promise<void>
+  listMcpServers(profile: string, signal?: AbortSignal): Promise<McpServerOverview[]>
+  getMcpServer(profile: string, id: string, signal?: AbortSignal): Promise<McpServerDetail>
+  createMcpServer(profile: string, payload: McpServerSpec): Promise<McpServerDetail>
+  updateMcpServer(profile: string, id: string, payload: McpServerSpec): Promise<McpServerDetail>
+  deleteMcpServer(profile: string, id: string): Promise<void>
   listAudit(params: AuditQueryParams, signal?: AbortSignal): Promise<AuditPage>
   upsertSecret(payload: UpsertSecretRequest): Promise<void>
   listVirtualKeys(profile?: string, signal?: AbortSignal): Promise<VirtualKeySummary[]>
@@ -436,6 +500,39 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
       request<void>(`/v1/console/profiles/${encodeURIComponent(profile)}`, {
         method: "DELETE",
       }),
+    listMcpServers: (profile, signal) =>
+      request<McpServerOverview[]>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/mcp`,
+        { signal }
+      ),
+    getMcpServer: (profile, id, signal) =>
+      request<McpServerDetail>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/mcp/${encodeURIComponent(id)}`,
+        { signal }
+      ),
+    createMcpServer: (profile, payload) =>
+      request<McpServerDetail>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/mcp`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    updateMcpServer: (profile, id, payload) =>
+      request<McpServerDetail>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/mcp/${encodeURIComponent(id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        }
+      ),
+    deleteMcpServer: (profile, id) =>
+      request<void>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/mcp/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        }
+      ),
     listAudit: (params, signal) => {
       const search = new URLSearchParams()
       if (params.profile) search.set("profile", params.profile)

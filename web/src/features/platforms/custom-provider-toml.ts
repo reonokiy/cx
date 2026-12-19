@@ -787,6 +787,8 @@ export function parseTomlToBuilder(raw: string): ParsedBuilderResult | null {
   if (
     (Array.isArray(doc.http_passthrough_hosts) &&
       doc.http_passthrough_hosts.length > 0) ||
+    (Array.isArray(doc.mcp) && doc.mcp.length > 0) ||
+    (Array.isArray(doc.files) && doc.files.length > 0) ||
     typeof doc.fallback === "string"
   ) {
     lossy = true

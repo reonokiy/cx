@@ -95,8 +95,11 @@ export function AuditDetailSheet({
   const revokeSession = useRevokeSessionMutation()
   const isAdmin = Boolean(session?.context.admin)
 
+  const mcpTag = event?.mcp_method
+    ? ` [${event.mcp_method}${event.mcp_tool ? `:${event.mcp_tool}` : ""}]`
+    : ""
   const requestLine = event
-    ? `${(event.http_method ?? "TCP").toUpperCase()} ${event.target_host}${event.target_port !== 443 ? `:${event.target_port}` : ""}${event.http_path ?? ""}`
+    ? `${(event.http_method ?? "TCP").toUpperCase()} ${event.target_host}${event.target_port !== 443 ? `:${event.target_port}` : ""}${event.http_path ?? ""}${mcpTag}`
     : ""
 
   async function handleRevokeSession() {
@@ -142,6 +145,26 @@ export function AuditDetailSheet({
           label: t("auditDetail.routeTier"),
           content: routeTierKey ? t(routeTierKey) : event.route_tier,
         },
+        ...(event.mcp_method
+          ? [
+              {
+                key: "mcp-method",
+                label: t("auditDetail.mcpMethod"),
+                content: event.mcp_method,
+                mono: true,
+              },
+            ]
+          : []),
+        ...(event.mcp_tool
+          ? [
+              {
+                key: "mcp-tool",
+                label: t("auditDetail.mcpTool"),
+                content: event.mcp_tool,
+                mono: true,
+              },
+            ]
+          : []),
         {
           key: "latency",
           label: t("auditDetail.latency"),
