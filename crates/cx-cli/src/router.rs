@@ -38,6 +38,25 @@ pub fn translate_virtual_key_headers(
             continue;
         };
         let trimmed = val_str.trim();
+        const AWS_SIGV4_SCHEME: &str = "AWS4-HMAC-SHA256 ";
+        if name.eq_ignore_ascii_case("authorization")
+            && trimmed.len() >= AWS_SIGV4_SCHEME.len()
+            && trimmed.is_char_boundary(AWS_SIGV4_SCHEME.len())
+            && trimmed[..AWS_SIGV4_SCHEME.len()].eq_ignore_ascii_case(AWS_SIGV4_SCHEME)
+        {
+            const CRED_TOKEN: &str = "Credential=";
+            if let Some(pos) = trimmed.find(CRED_TOKEN) {
+                let vk_start = pos + CRED_TOKEN.len();
+                let after = &trimmed[vk_start..];
+                if let Some(slash) = after.find('/')
+                    && let Some(new_vk) = vk_map.get(&after[..slash])
+                {
+                    *val = format!("{}{}{}", &trimmed[..vk_start], new_vk, &after[slash..])
+                        .into_bytes();
+                }
+            }
+            continue;
+        }
         if name.eq_ignore_ascii_case("authorization")
             && let Some(b64) = trimmed
                 .strip_prefix("Basic ")
@@ -73,6 +92,43 @@ pub fn translate_virtual_key_headers(
         {
             *val = format!("{scheme} {new_vk}").into_bytes();
         }
+    }
+}
+
+/// Rewrite a presented local virtual access key inside an AWS SigV4 presigned URL query
+/// (`X-Amz-Credential=<vk>%2F<date>%2F...`) into the active session's ephemeral virtual key.
+pub fn translate_virtual_key_query(
+    path_and_query: &str,
+    vk_map: &BTreeMap<String, String>,
+) -> String {
+    const TOKEN: &str = "X-Amz-Credential=";
+    if vk_map.is_empty() || !path_and_query.contains(TOKEN) {
+        return path_and_query.to_string();
+    }
+    let Some(pos) = path_and_query.find(TOKEN) else {
+        return path_and_query.to_string();
+    };
+    let vk_start = pos + TOKEN.len();
+    let rest = &path_and_query[vk_start..];
+    let end = ["%2F", "%2f", "/"]
+        .iter()
+        .filter_map(|t| rest.find(t))
+        .min();
+    let Some(end) = end else {
+        return path_and_query.to_string();
+    };
+    let presented = &rest[..end];
+    if presented.contains('&') {
+        return path_and_query.to_string();
+    }
+    match vk_map.get(presented) {
+        Some(new_vk) => format!(
+            "{}{}{}",
+            &path_and_query[..vk_start],
+            new_vk,
+            &rest[end..]
+        ),
+        None => path_and_query.to_string(),
     }
 }
 
@@ -443,5 +499,55 @@ mod tests {
         let expected_user =
             format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("fj_rotated:"));
         assert_eq!(basic_user_headers[0].1, expected_user.as_bytes());
+    }
+
+    #[test]
+    fn translates_aws_sigv4_authorization_credential() {
+        let map = BTreeMap::from([("AKIAINIT".to_string(), "AKIAROT".to_string())]);
+        let rest = "20240101/us-east-1/s3/aws4_request";
+
+        for (scheme, sep) in [
+            ("AWS4-HMAC-SHA256", ", "),
+            ("AWS4-HMAC-SHA256", ","),
+            ("aws4-hmac-sha256", ", "),
+        ] {
+            let orig = format!(
+                "{scheme} Credential=AKIAINIT/{rest}{sep}SignedHeaders=host;x-amz-date{sep}Signature=abc123"
+            );
+            let want = format!(
+                "{scheme} Credential=AKIAROT/{rest}{sep}SignedHeaders=host;x-amz-date{sep}Signature=abc123"
+            );
+            let mut headers = vec![("Authorization".to_string(), orig.into_bytes())];
+            translate_virtual_key_headers(&mut headers, &map);
+            assert_eq!(String::from_utf8(headers[0].1.clone()).unwrap(), want);
+        }
+
+        // Unknown key left untouched
+        let unknown = format!("AWS4-HMAC-SHA256 Credential=OTHER/{rest}, Signature=x");
+        let mut headers = vec![("authorization".to_string(), unknown.clone().into_bytes())];
+        translate_virtual_key_headers(&mut headers, &map);
+        assert_eq!(headers[0].1, unknown.as_bytes());
+    }
+
+    #[test]
+    fn translates_aws_sigv4_presigned_query_credential() {
+        let map = BTreeMap::from([("AKIAINIT".to_string(), "AKIAROT".to_string())]);
+        for sep in ["%2F", "%2f", "/"] {
+            let orig = format!(
+                "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAINIT{sep}20240101{sep}us-east-1{sep}s3{sep}aws4_request&X-Amz-Signature=abc"
+            );
+            let want = format!(
+                "/bucket/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAROT{sep}20240101{sep}us-east-1{sep}s3{sep}aws4_request&X-Amz-Signature=abc"
+            );
+            assert_eq!(translate_virtual_key_query(&orig, &map), want);
+        }
+        let plain = "/bucket/key?list-type=2";
+        assert_eq!(translate_virtual_key_query(plain, &map), plain);
+        let unknown = "/b?X-Amz-Credential=OTHER%2F2024";
+        assert_eq!(translate_virtual_key_query(unknown, &map), unknown);
+        assert_eq!(
+            translate_virtual_key_query("/b?X-Amz-Credential=AKIAINIT%2F1", &BTreeMap::new()),
+            "/b?X-Amz-Credential=AKIAINIT%2F1"
+        );
     }
 }

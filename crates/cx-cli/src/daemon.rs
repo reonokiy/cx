@@ -53,9 +53,10 @@ use crate::proxy_fallback::{
 };
 use crate::router::{
     error_response, forward_meta_over_tunnel, read_l7_response, translate_virtual_key_headers,
+    translate_virtual_key_query,
 };
 use crate::runner::{
-    format_quic_connect_error, resolve_socket_addr, shell_single_quote,
+    CONFLICTING_AWS_ENV_VARS, format_quic_connect_error, resolve_socket_addr, shell_single_quote,
 };
 
 const CA_BUNDLE_ENV_VARS: &[&str] = &[
@@ -1212,13 +1213,14 @@ async fn forward_daemon_http(
     let snap = mgr.fresh_snapshot().await;
     let mut headers1 = raw_headers.clone();
     translate_virtual_key_headers(&mut headers1, &snap.vk_map);
+    let path_and_query1 = translate_virtual_key_query(&path_and_query, &snap.vk_map);
     let meta1 = RequestMeta {
         request_id: Uuid::new_v4().to_string(),
         method: method.clone(),
         scheme: scheme.to_string(),
         host: host.to_string(),
         port,
-        path_and_query: path_and_query.clone(),
+        path_and_query: path_and_query1,
         headers: headers1,
         profile_hint: Some(mgr.profile().to_string()),
     };
@@ -1234,13 +1236,14 @@ async fn forward_daemon_http(
             };
             let mut headers2 = raw_headers;
             translate_virtual_key_headers(&mut headers2, &snap2.vk_map);
+            let path_and_query2 = translate_virtual_key_query(&path_and_query, &snap2.vk_map);
             let meta2 = RequestMeta {
                 request_id: Uuid::new_v4().to_string(),
                 method,
                 scheme: scheme.to_string(),
                 host: host.to_string(),
                 port,
-                path_and_query,
+                path_and_query: path_and_query2,
                 headers: headers2,
                 profile_hint: Some(mgr.profile().to_string()),
             };
@@ -1718,6 +1721,33 @@ pub fn render_activate_script(
         kv_exports.push(("CX_GIT_CRED_MAP".to_string(), map_json.clone()));
     }
 
+    let isolate_aws = state
+        .client
+        .env_inject
+        .get("AWS_ACCESS_KEY_ID")
+        .is_some_and(|v| !v.is_empty())
+        && !std::env::var("CX_ALLOW_HOST_AWS_CONFIG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let mut unset_vars: Vec<String> = Vec::new();
+    if isolate_aws {
+        if let Some(dir) = state.shim_bin_dir.as_deref().and_then(Path::parent) {
+            for (key, rel) in [
+                ("AWS_CONFIG_FILE", "aws-config/config"),
+                ("AWS_SHARED_CREDENTIALS_FILE", "aws-config/credentials"),
+            ] {
+                if !state.client.env_inject.contains_key(key) {
+                    kv_exports.push((key.to_string(), dir.join(rel).display().to_string()));
+                }
+            }
+        }
+        unset_vars = CONFLICTING_AWS_ENV_VARS
+            .iter()
+            .filter(|k| !state.client.env_inject.contains_key(**k))
+            .map(|k| (*k).to_string())
+            .collect();
+    }
+
     let mut git_pairs: Vec<(String, String)> = Vec::new();
     for rule in &state.client.git_rewrites {
         for from_prefix in &rule.from {
@@ -1734,6 +1764,7 @@ pub fn render_activate_script(
     let mut managed_vars: Vec<String> = kv_exports.iter().map(|(k, _)| k.clone()).collect();
     managed_vars.push("NO_PROXY".into());
     managed_vars.push("no_proxy".into());
+    managed_vars.extend(unset_vars.iter().cloned());
     if !git_pairs.is_empty() {
         managed_vars.push("GIT_CONFIG_COUNT".into());
         managed_vars.push("CX_ORIG_GIT_CONFIG_COUNT".into());
@@ -1747,6 +1778,7 @@ pub fn render_activate_script(
             shim_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
+            &unset_vars,
         ),
         ShellArg::Fish => render_fish_activate(
             &kv_exports,
@@ -1754,6 +1786,7 @@ pub fn render_activate_script(
             shim_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
+            &unset_vars,
         ),
     }
 }
@@ -1765,6 +1798,7 @@ fn render_posix_activate(
     shim_bin_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
+    unset_vars: &[String],
 ) -> String {
     let mut out = String::new();
     match shell {
@@ -1795,6 +1829,9 @@ fn render_posix_activate(
 
     for (k, v) in kv_exports {
         writeln!(out, "export {k}={}", shell_single_quote(v)).unwrap();
+    }
+    for var in unset_vars {
+        writeln!(out, "unset {var}").unwrap();
     }
 
     let q_no_proxy = shell_single_quote(no_proxy_prefix);
@@ -1924,6 +1961,7 @@ fn render_fish_activate(
     shim_bin_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
+    unset_vars: &[String],
 ) -> String {
     let mut out = String::new();
     writeln!(out, "if functions -q cx_deactivate; cx_deactivate; end").unwrap();
@@ -1938,6 +1976,9 @@ fn render_fish_activate(
 
     for (k, v) in kv_exports {
         writeln!(out, "set -gx {k} {}", fish_quote(v)).unwrap();
+    }
+    for var in unset_vars {
+        writeln!(out, "set -e {var}").unwrap();
     }
 
     let q_no_proxy = fish_quote(no_proxy_prefix);
@@ -2420,5 +2461,121 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    fn aws_daemon_state() -> DaemonStateFile {
+        let mut state = sample_daemon_state();
+        state.client.env_inject = BTreeMap::from([
+            ("AWS_ACCESS_KEY_ID".into(), "AKIA_cx_test".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "secret_cx_test".into()),
+        ]);
+        state
+    }
+
+    #[test]
+    fn aws_activate_scripts_unset_host_vars_and_restore_on_deactivate() {
+        if std::env::var("CX_ALLOW_HOST_AWS_CONFIG").is_ok() {
+            return;
+        }
+        let state = aws_daemon_state();
+
+        for shell in [ShellArg::Bash, ShellArg::Zsh] {
+            let script = render_activate_script(shell, &state, "/opt/cx");
+            assert!(script.contains("unset AWS_PROFILE\n"), "got:\n{script}");
+            assert!(script.contains("unset AWS_SESSION_TOKEN\n"), "got:\n{script}");
+            assert!(script.contains("_cx_had_AWS_PROFILE"), "got:\n{script}");
+            assert!(
+                script.contains("export AWS_CONFIG_FILE='/tmp/cx-test/aws-config/config'"),
+                "got:\n{script}"
+            );
+            assert!(
+                script.contains(
+                    "export AWS_SHARED_CREDENTIALS_FILE='/tmp/cx-test/aws-config/credentials'"
+                ),
+                "got:\n{script}"
+            );
+        }
+
+        let (bin, driver_args): (&str, Vec<&str>) = ("bash", vec!["-c"]);
+        let script = render_activate_script(ShellArg::Bash, &state, "/opt/cx");
+        let driver = "set -euo pipefail\n\
+             export AWS_PROFILE=host-profile\n\
+             export AWS_SESSION_TOKEN=host-token\n\
+             unset AWS_CONFIG_FILE\n\
+             eval \"$1\"\n\
+             printf 'A_PROFILE=%s\\n' \"${AWS_PROFILE:-<unset>}\"\n\
+             printf 'A_TOKEN=%s\\n' \"${AWS_SESSION_TOKEN:-<unset>}\"\n\
+             printf 'A_CFG=%s\\n' \"$AWS_CONFIG_FILE\"\n\
+             printf 'A_CREDS=%s\\n' \"$AWS_SHARED_CREDENTIALS_FILE\"\n\
+             printf 'A_KEY=%s\\n' \"$AWS_ACCESS_KEY_ID\"\n\
+             cx_deactivate\n\
+             printf 'R_PROFILE=%s\\n' \"${AWS_PROFILE:-<unset>}\"\n\
+             printf 'R_TOKEN=%s\\n' \"${AWS_SESSION_TOKEN:-<unset>}\"\n\
+             printf 'R_CFG=%s\\n' \"${AWS_CONFIG_FILE:-<unset>}\"\n\
+             printf 'R_KEY=%s\\n' \"${AWS_ACCESS_KEY_ID:-<unset>}\"\n";
+        let output = Command::new(bin)
+            .args(driver_args)
+            .args([driver, "bash", &script])
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .output()
+            .expect("bash must run");
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(out.contains("A_PROFILE=<unset>\n"), "got:\n{out}");
+        assert!(out.contains("A_TOKEN=<unset>\n"), "got:\n{out}");
+        assert!(out.contains("A_CFG=/tmp/cx-test/aws-config/config\n"), "got:\n{out}");
+        assert!(
+            out.contains("A_CREDS=/tmp/cx-test/aws-config/credentials\n"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("A_KEY=AKIA_cx_test\n"), "got:\n{out}");
+        assert!(out.contains("R_PROFILE=host-profile\n"), "got:\n{out}");
+        assert!(out.contains("R_TOKEN=host-token\n"), "got:\n{out}");
+        assert!(out.contains("R_CFG=<unset>\n"), "got:\n{out}");
+        assert!(out.contains("R_KEY=<unset>\n"), "got:\n{out}");
+
+        // Fish: structural checks always; behavioral round trip when fish is installed.
+        let fish_script = render_activate_script(ShellArg::Fish, &state, "/opt/cx");
+        assert!(fish_script.contains("set -e AWS_PROFILE\n"), "got:\n{fish_script}");
+        assert!(fish_script.contains("set -e AWS_SESSION_TOKEN\n"), "got:\n{fish_script}");
+        assert!(
+            fish_script.contains("set -gx AWS_CONFIG_FILE '/tmp/cx-test/aws-config/config'"),
+            "got:\n{fish_script}"
+        );
+        if Command::new("fish").arg("--version").output().is_ok() {
+            let fish_driver = "set -gx AWS_PROFILE host-profile\n\
+                 set -gx AWS_SESSION_TOKEN host-token\n\
+                 set -e AWS_CONFIG_FILE\n\
+                 source (echo $CX_SCRIPT | psub)\n\
+                 echo \"A_PROFILE=\"(set -q AWS_PROFILE; and echo $AWS_PROFILE; or echo '<unset>')\n\
+                 echo \"A_CFG=$AWS_CONFIG_FILE\"\n\
+                 cx_deactivate\n\
+                 echo \"R_PROFILE=\"(set -q AWS_PROFILE; and echo $AWS_PROFILE; or echo '<unset>')\n\
+                 echo \"R_TOKEN=\"(set -q AWS_SESSION_TOKEN; and echo $AWS_SESSION_TOKEN; or echo '<unset>')\n\
+                 echo \"R_CFG=\"(set -q AWS_CONFIG_FILE; and echo $AWS_CONFIG_FILE; or echo '<unset>')\n";
+            let output = Command::new("fish")
+                .args(["-c", fish_driver])
+                .env("CX_SCRIPT", &fish_script)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(out.contains("A_PROFILE=<unset>\n"), "got:\n{out}");
+            assert!(out.contains("A_CFG=/tmp/cx-test/aws-config/config\n"), "got:\n{out}");
+            assert!(out.contains("R_PROFILE=host-profile\n"), "got:\n{out}");
+            assert!(out.contains("R_TOKEN=host-token\n"), "got:\n{out}");
+            assert!(out.contains("R_CFG=<unset>\n"), "got:\n{out}");
+        }
+    }
+
+    #[test]
+    fn aws_activate_scripts_are_noop_without_virtual_aws_keys() {
+        let state = sample_daemon_state();
+        let script = render_activate_script(ShellArg::Bash, &state, "/opt/cx");
+        assert!(!script.contains("AWS_PROFILE"), "got:\n{script}");
+        assert!(!script.contains("AWS_CONFIG_FILE"), "got:\n{script}");
     }
 }
