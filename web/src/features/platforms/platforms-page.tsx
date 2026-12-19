@@ -292,7 +292,8 @@ export function MethodBadges({ methods }: { methods: string[] }) {
 export function McpRuleBadges({ rule }: { rule: PolicyRule }) {
   const hasMethods = Boolean(rule.mcp_methods && rule.mcp_methods.length > 0)
   const hasTools = Boolean(rule.mcp_tools && rule.mcp_tools.length > 0)
-  if (!hasMethods && !hasTools) {
+  const hasAws = Boolean(rule.aws_actions && rule.aws_actions.length > 0)
+  if (!hasMethods && !hasTools && !hasAws) {
     return <span className="font-mono text-xs text-muted-foreground">—</span>
   }
   return (
@@ -302,6 +303,9 @@ export function McpRuleBadges({ rule }: { rule: PolicyRule }) {
       )}
       {hasTools && (
         <span className="truncate">tools: {rule.mcp_tools!.join(", ")}</span>
+      )}
+      {hasAws && (
+        <span className="truncate">aws: {rule.aws_actions!.join(", ")}</span>
       )}
     </div>
   )

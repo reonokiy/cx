@@ -183,6 +183,33 @@ function HuggingFaceSvg({
   )
 }
 
+function AwsSvg({
+  className,
+  "aria-hidden": ariaHidden = true,
+  ...props
+}: GlyphSvgProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden={ariaHidden}
+      className={className}
+      {...props}
+    >
+      <circle cx="5.2" cy="9" r="2.1" />
+      <path d="M7.3 6.9v4.8" />
+      <path d="M10 6.9l1.3 4.8 1.4-3.6 1.4 3.6 1.3-4.8" />
+      <path d="M20.2 7.6c-.6-.6-3.1-.9-3.1.6 0 1.5 3.2.8 3.2 2.5 0 1.5-2.7 1.3-3.4.4" />
+      <path d="M3.5 14.5c4.5 4.4 12.5 4.4 17 0" />
+      <path d="M18.2 14.1h2.7v2.7" />
+    </svg>
+  )
+}
+
 const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   github: GitHubSvg,
   openai: OpenAISvg,
@@ -201,7 +228,8 @@ const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   terminal: Terminal,
   key: KeyRound,
   cloud: Cloud,
-  aws: Cloud,
+  aws: AwsSvg,
+  s3: AwsSvg,
   azure: Cloud,
   google: Cloud,
   database: Database,

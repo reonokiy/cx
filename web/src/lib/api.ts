@@ -16,6 +16,7 @@ export interface PolicyRule {
   paths: string[]
   mcp_methods?: string[]
   mcp_tools?: string[]
+  aws_actions?: string[]
 }
 
 export interface ProviderParamInfo {

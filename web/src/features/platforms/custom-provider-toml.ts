@@ -38,6 +38,7 @@ export const PROVIDER_ICON_OPTIONS = [
   "bot",
   "database",
   "cloud",
+  "aws",
   "webhook",
   "shield",
   "terminal",
@@ -864,6 +865,20 @@ export function parseTomlToBuilder(raw: string): ParsedBuilderResult | null {
     lossy = true
   }
 
+  if (
+    injectList.some(
+      (item) =>
+        (typeof item.mode === "string" &&
+          !["bearer", "header", "basic"].includes(item.mode)) ||
+        item.access_key_secret !== undefined ||
+        item.session_token_secret !== undefined ||
+        item.region !== undefined ||
+        item.service !== undefined
+    )
+  ) {
+    lossy = true
+  }
+
   let fixedHost = ""
   let enableApiInject = apiRules.length > 0
   let apiAuthMode: ApiAuthMode = defaults.apiAuthMode
@@ -991,6 +1006,16 @@ export function parseTomlToBuilder(raw: string): ParsedBuilderResult | null {
       paths: ["/**"],
     },
   ]
+
+  if (
+    Object.values(presetsObj).some(
+      (rules) =>
+        Array.isArray(rules) &&
+        rules.some((r) => ((r ?? {}) as TomlObj).aws_actions !== undefined)
+    )
+  ) {
+    lossy = true
+  }
 
   const normRules = (val: unknown) => {
     if (!Array.isArray(val)) return []

@@ -85,6 +85,7 @@ export interface PolicySimulationInput {
   path: string
   mcpMethod?: string
   mcpTool?: string
+  awsAction?: string | null
 }
 
 export interface PolicySimulationResult {
@@ -97,11 +98,12 @@ export interface PolicySimulationResult {
 
 function ruleMatches(
   rule: PolicyRule,
-  methodUp: string,
+  methodUp: string | null,
   hostLc: string,
   pathOnly: string
 ): boolean {
   const methodOk =
+    methodUp === null ||
     rule.methods.length === 0 ||
     rule.methods.some((m) => m === "*" || m.toUpperCase() === methodUp)
   if (!methodOk) return false
@@ -123,6 +125,47 @@ function ruleMatches(
  */
 function isMcpConstrained(rule: PolicyRule): boolean {
   return (rule.mcp_methods?.length ?? 0) > 0 || (rule.mcp_tools?.length ?? 0) > 0
+}
+
+function isAwsConstrained(rule: PolicyRule): boolean {
+  return (rule.aws_actions?.length ?? 0) > 0
+}
+
+function ruleMatchesAws(rule: PolicyRule, awsAction: string | null): boolean {
+  if (!isAwsConstrained(rule)) return true
+  if (awsAction === null) return false
+  return rule.aws_actions!.some((a) => globMatchesValue(awsAction, a))
+}
+
+/** Extracts `Action=<op>` from the query string of a simulated path. */
+export function extractAwsActionFromQuery(pathAndQuery: string): string | null {
+  const qIdx = pathAndQuery.indexOf("?")
+  if (qIdx === -1) return null
+  const query = pathAndQuery.slice(qIdx + 1).split("#")[0]
+  for (const pair of query.split("&")) {
+    const eq = pair.indexOf("=")
+    const key = eq === -1 ? pair : pair.slice(0, eq)
+    if (key !== "Action") continue
+    const raw = eq === -1 ? "" : pair.slice(eq + 1)
+    try {
+      const value = decodeURIComponent(raw.replace(/\+/g, " ")).trim()
+      return value === "" ? null : value
+    } catch {
+      return raw.trim() === "" ? null : raw.trim()
+    }
+  }
+  return null
+}
+
+function isNarrowReadMethods(rule: PolicyRule): boolean {
+  return (
+    rule.methods.length > 0 &&
+    !rule.methods.includes("*") &&
+    rule.methods.every((m) => {
+      const up = m.toUpperCase()
+      return up === "GET" || up === "HEAD"
+    })
+  )
 }
 
 function ruleMatchesMcp(
@@ -159,6 +202,9 @@ export function simulatePlatformPolicy(
   const cleanMcpMethod = input.mcpMethod?.trim() ?? ""
   const cleanMcpTool = input.mcpTool?.trim() ?? ""
   const hasMcp = cleanMcpMethod !== "" || cleanMcpTool !== ""
+  const queryAwsAction = extractAwsActionFromQuery(input.path.trim())
+  const explicitAwsAction = input.awsAction?.trim() || null
+  const effAwsAction = explicitAwsAction ?? queryAwsAction
   const effMcpMethod = cleanMcpMethod || "tools/call"
   const effMcpTool =
     effMcpMethod === "tools/call" && cleanMcpTool !== "" ? cleanMcpTool : null
@@ -169,15 +215,39 @@ export function simulatePlatformPolicy(
     rule: PolicyRule
   }> = []
 
+  // Mirrors the server's GET/HEAD `?Action=` guard: when an AWS Action is
+  // carried in the query and any rule for (host, path) is Action-constrained,
+  // a narrow GET/HEAD allow without `aws_actions` must not authorise it.
+  const awsGuard =
+    queryAwsAction !== null &&
+    [...presetRules, ...customRules].some(
+      (rule) =>
+        isAwsConstrained(rule) && ruleMatches(rule, null, hostLc, pathOnly)
+    )
+
+  const considerRule = (rule: PolicyRule): boolean => {
+    if (!ruleMatches(rule, methodUp, hostLc, pathOnly)) return false
+    if (!ruleMatchesAws(rule, effAwsAction)) return false
+    if (
+      awsGuard &&
+      rule.effect === "allow" &&
+      !isAwsConstrained(rule) &&
+      isNarrowReadMethods(rule)
+    ) {
+      return false
+    }
+    return true
+  }
+
   for (let idx = 0; idx < presetRules.length; idx++) {
     const rule = presetRules[idx]
-    if (ruleMatches(rule, methodUp, hostLc, pathOnly)) {
+    if (considerRule(rule)) {
       httpMatched.push({ source: "preset", idx, rule })
     }
   }
   for (let idx = 0; idx < customRules.length; idx++) {
     const rule = customRules[idx]
-    if (ruleMatches(rule, methodUp, hostLc, pathOnly)) {
+    if (considerRule(rule)) {
       httpMatched.push({ source: "custom", idx, rule })
     }
   }
@@ -307,6 +377,9 @@ export function describePolicyRule(
   }
   if (rule.mcp_tools && rule.mcp_tools.length > 0) {
     mcpParts.push(`tools:${rule.mcp_tools.join(sep)}`)
+  }
+  if (rule.aws_actions && rule.aws_actions.length > 0) {
+    mcpParts.push(`aws:${rule.aws_actions.join(sep)}`)
   }
   const base = `${action} ${methods} ${hosts} ${paths}`
   return mcpParts.length > 0 ? `${base} [${mcpParts.join(" · ")}]` : base

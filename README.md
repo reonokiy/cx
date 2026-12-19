@@ -220,6 +220,52 @@ cx_deactivate
   - `cx daemon restart [-p <name>] [--json]`
 - 对于不遵守 `HTTPS_PROXY` 环境变量的极少数程序，仍可随时使用 `cx exec -- <command>` 走内核级 Rootless NetNS 透明劫持。
 
+### 9. AWS 与 S3 兼容存储代理（AWS SigV4 透明重签名）
+
+内置 `aws` 与 `s3` Provider 支持 `awscli` / SDK 等工具：客户端只持有占位的虚拟 `AWS_ACCESS_KEY_ID`，`cx-server` 校验虚拟密钥后在服务端**透明重新计算 SigV4 签名**（支持 header 鉴权、presigned 查询串与 `aws-chunked` 流式上传），注入真实 AK/SK（及可选 `session_token`）后转发上游，响应中若出现真实凭据同样会被擦除。
+
+```bash
+# 挂载 AWS（region 决定默认签名区域与 `*.amazonaws.com` 端点）
+cx platform add aws -p dev --param region=us-east-1 --preset readonly
+
+# 挂载 S3 兼容存储（Cloudflare R2 / MinIO / Ceph / OSS 等，host 为不含协议的端点域名）
+cx platform add s3 -p dev --id r2 --param host=<account>.r2.cloudflarestorage.com --param region=auto --preset readonly
+```
+
+AWS 凭据为**多字段**加密凭据，依次写入同名凭据时会自动合并字段（不会覆盖已有的同级字段；列表接口只返回字段名，绝不返回明文）：
+
+```bash
+cx secret set dev/aws --scope shared --field access_key_id=AKIA... --field secret_access_key=...
+# 使用 STS 临时凭据时可额外写入（可选）
+cx secret set dev/aws --scope shared --field session_token=...
+```
+
+可用 L7 规则进一步收窄 S3 存储桶路径，或按 AWS Action（`?Action=` 查询串、`X-Amz-Target` 头或表单 `Action=`）限制 API 调用：
+
+```bash
+# 仅允许对指定 Bucket 读写
+cx rule add -p dev --platform aws --effect allow --methods GET,PUT --hosts s3.us-east-1.amazonaws.com --paths "/my-bucket/**"
+
+# 仅允许指定 AWS Action（支持 glob，如 Describe*）；Web 控制台规则表的「MCP」列会以 `aws:` 展示
+cx rule add -p dev --platform aws --effect allow --methods '*' --hosts sts.us-east-1.amazonaws.com --aws-actions GetCallerIdentity
+```
+
+> 带 `aws_actions` 的规则仅在请求携带可识别的 AWS Action 时才会命中；当同一 `(host, path)` 存在 Action 规则时，仅放行 `GET`/`HEAD` 的无 Action 规则不会放行 `?Action=...` 请求。
+
+之后即可通过 `cx activate` 激活的终端或 `cx exec` 直接使用 `awscli`，无需本地保存真实密钥：
+
+```bash
+eval "$(cx activate bash -p dev)"
+aws sts get-caller-identity
+aws s3 ls
+
+# 或一次性执行
+cx exec -p dev -- aws sts get-caller-identity
+cx exec -p dev -- aws s3 ls s3://my-bucket/
+```
+
+> 默认情况下 `cx` 会隔离宿主机的 `~/.aws` 配置（避免真实密钥泄露进沙箱）；若确需读取宿主 AWS 配置/Profile，请显式设置 `CX_ALLOW_HOST_AWS_CONFIG=1`。
+
 ## Server Deployment (Docker / GHCR)
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every `v*` release:
