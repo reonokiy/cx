@@ -43,6 +43,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 cx-server = { path = "../cx-server" }
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 rcgen.workspace = true
 rustls-pemfile.workspace = true
 
