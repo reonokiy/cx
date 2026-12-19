@@ -370,6 +370,21 @@ fn is_activated_proxy_val(val: &str, active_proxy: Option<&str>) -> bool {
         .is_some_and(|addr| val.contains(addr))
 }
 
+/// Ambient AWS credential/profile variables scrubbed whenever cx injects virtual AWS keys.
+pub(crate) const CONFLICTING_AWS_ENV_VARS: &[&str] = &[
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
 /// Sanitize parent environment (stripping `CX_*` auth vars!) and inject CA + virtual key + git rewrite.
 fn build_child_env(
     merged_ca_path: &Path,
@@ -408,10 +423,20 @@ fn build_child_env_from<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    let mut allow_host_aws = false;
     let mut env: BTreeMap<String, String> = base_vars
         .into_iter()
+        .inspect(|(k, v)| {
+            if k == "CX_ALLOW_HOST_AWS_CONFIG" {
+                allow_host_aws = matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES");
+            }
+        })
         .filter(|(k, _)| !is_sensitive_cx_env(k))
         .collect();
+    let isolate_aws = !allow_host_aws
+        && env_inject
+            .get("AWS_ACCESS_KEY_ID")
+            .is_some_and(|v| !v.is_empty());
 
     if let Some(old_shim_dir) = env.remove("CX_ACTIVE_SHIM_DIR")
         && let Some(path_val) = env.get("PATH").cloned()
@@ -495,8 +520,27 @@ where
         extra_ca_path.display().to_string(),
     );
 
+    if isolate_aws {
+        for key in CONFLICTING_AWS_ENV_VARS {
+            env.remove(*key);
+        }
+    }
+
     for (k, v) in env_inject {
         env.insert(k.clone(), v.clone());
+    }
+
+    if isolate_aws
+        && let Some(cfg_root) = shim_bin_dir.and_then(Path::parent)
+    {
+        let cfg_file = cfg_root.join("aws-config/config");
+        let creds_file = cfg_root.join("aws-config/credentials");
+        if cfg_file.exists() && creds_file.exists() {
+            env.entry("AWS_CONFIG_FILE".into())
+                .or_insert_with(|| cfg_file.display().to_string());
+            env.entry("AWS_SHARED_CREDENTIALS_FILE".into())
+                .or_insert_with(|| creds_file.display().to_string());
+        }
     }
 
     if let Some(dir) = shim_bin_dir {
@@ -903,5 +947,86 @@ mod tests {
             env.get("GIT_CONFIG_KEY_1").map(String::as_str),
             Some("url.https://git.nokiy.net/.insteadOf")
         );
+    }
+
+    #[test]
+    fn child_env_isolates_host_aws_config_and_allows_opt_out() {
+        let root = std::env::temp_dir().join(format!(
+            "cx-runner-aws-{}-{}",
+            std::process::id(),
+            generate_random_token("", 6)
+        ));
+        let bin = root.join("bin");
+        let cfg = root.join("aws-config");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("config"), "[default]\n").unwrap();
+        fs::write(cfg.join("credentials"), "# stub\n").unwrap();
+
+        let mut base: Vec<(String, String)> = vec![("PATH".into(), "/usr/bin".into())];
+        for k in CONFLICTING_AWS_ENV_VARS {
+            base.push(((*k).into(), "host".into()));
+        }
+        let inject = BTreeMap::from([
+            ("AWS_ACCESS_KEY_ID".to_string(), "AKIA_cx".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "sk".to_string()),
+        ]);
+
+        let isolated = build_child_env_from(
+            base.clone(),
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &inject,
+            &[],
+            Some(bin.as_path()),
+            "/usr/local/bin/cx",
+            true,
+        );
+        for k in CONFLICTING_AWS_ENV_VARS {
+            assert!(!isolated.contains_key(*k), "expected {k} stripped");
+        }
+        assert_eq!(isolated.get("AWS_ACCESS_KEY_ID").map(String::as_str), Some("AKIA_cx"));
+        assert_eq!(
+            isolated.get("AWS_CONFIG_FILE").map(String::as_str),
+            Some(cfg.join("config").to_str().unwrap())
+        );
+        assert_eq!(
+            isolated.get("AWS_SHARED_CREDENTIALS_FILE").map(String::as_str),
+            Some(cfg.join("credentials").to_str().unwrap())
+        );
+
+        // Without virtual AWS keys nothing is touched.
+        let untouched = build_child_env_from(
+            base.clone(),
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &BTreeMap::new(),
+            &[],
+            Some(bin.as_path()),
+            "/usr/local/bin/cx",
+            true,
+        );
+        assert_eq!(untouched.get("AWS_PROFILE").map(String::as_str), Some("host"));
+        assert!(!untouched.contains_key("AWS_CONFIG_FILE"));
+
+        // CX_ALLOW_HOST_AWS_CONFIG=1 bypasses isolation.
+        base.push(("CX_ALLOW_HOST_AWS_CONFIG".into(), "1".into()));
+        let bypass = build_child_env_from(
+            base,
+            Path::new("/tmp/ca.pem"),
+            Path::new("/tmp/extra.pem"),
+            &inject,
+            &[],
+            Some(bin.as_path()),
+            "/usr/local/bin/cx",
+            true,
+        );
+        assert_eq!(bypass.get("AWS_PROFILE").map(String::as_str), Some("host"));
+        assert_eq!(bypass.get("AWS_SESSION_TOKEN").map(String::as_str), Some("host"));
+        assert!(!bypass.contains_key("AWS_CONFIG_FILE"));
+        assert!(!bypass.contains_key("AWS_SHARED_CREDENTIALS_FILE"));
+        assert!(!bypass.contains_key("CX_ALLOW_HOST_AWS_CONFIG"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

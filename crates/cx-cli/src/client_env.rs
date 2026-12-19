@@ -651,6 +651,74 @@ fn prepare_isolated_gh_config_dir(
     Ok(())
 }
 
+fn sanitize_aws_region(raw: Option<&str>) -> &str {
+    match raw.map(str::trim) {
+        Some(r)
+            if !r.is_empty()
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') =>
+        {
+            r
+        }
+        _ => "us-east-1",
+    }
+}
+
+/// Create `<bin_dir>/../aws-config` holding a secretless `credentials` stub and a `config`
+/// forcing S3 path-style addressing (so MITM routing works for bucket names behind the proxy).
+fn prepare_isolated_aws_config_dir(
+    bin_dir: &Path,
+    client: &ClientLaunchSpec,
+) -> anyhow::Result<PathBuf> {
+    let aws_cfg_dir = bin_dir.parent().unwrap_or(bin_dir).join("aws-config");
+    verify_private_owned_dir(&aws_cfg_dir)?;
+
+    let region = sanitize_aws_region(
+        client
+            .env_inject
+            .get("AWS_REGION")
+            .or_else(|| client.env_inject.get("AWS_DEFAULT_REGION"))
+            .map(String::as_str),
+    );
+
+    write_private_file_atomic(
+        &aws_cfg_dir.join("credentials"),
+        b"# Managed by cx (secretless virtual credentials via environment)\n",
+    )?;
+    write_private_file_atomic(
+        &aws_cfg_dir.join("config"),
+        format!("[default]\nregion = {region}\ns3 =\n    addressing_style = path\n").as_bytes(),
+    )?;
+    Ok(aws_cfg_dir)
+}
+
+fn render_aws_shim_script() -> String {
+    let mut s = render_posix_unwrap_header("aws");
+    s.push_str(
+        r#"
+case "${CX_ALLOW_HOST_AWS_CONFIG:-}" in
+  1|true|TRUE|yes|YES)
+    ;;
+  *)
+    unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_ROLE_SESSION_NAME AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_AUTHORIZATION_TOKEN AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+    _cx_aws_cfg="$(CDPATH= cd -- "$_cx_shim_dir/.." && pwd -P)/aws-config"
+    if [ -z "${AWS_CONFIG_FILE:-}" ] && [ -e "$_cx_aws_cfg/config" ]; then
+      AWS_CONFIG_FILE="$_cx_aws_cfg/config"
+      export AWS_CONFIG_FILE
+    fi
+    if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -e "$_cx_aws_cfg/credentials" ]; then
+      AWS_SHARED_CREDENTIALS_FILE="$_cx_aws_cfg/credentials"
+      export AWS_SHARED_CREDENTIALS_FILE
+    fi
+    ;;
+esac
+
+exec "$_cx_real_cmd" "$@"
+"#,
+    );
+    s
+}
+
 /// Generate runtime CLI shims in `bin_dir` (`fj` non-Forgejo-repo fallback wrapper and
 /// `gh` isolated D-Bus keyring / `gh-config` wrapper) when enabled by launch env vars.
 pub fn write_client_shims(bin_dir: &Path, client: &ClientLaunchSpec) -> anyhow::Result<bool> {
@@ -724,9 +792,15 @@ pub(crate) fn write_client_shims_with_xdg_config(
             .get("GITHUB_TOKEN")
             .is_some_and(|v| !v.is_empty());
 
-    if !valid_fj && !has_gh {
+    let has_aws = client
+        .env_inject
+        .get("AWS_ACCESS_KEY_ID")
+        .is_some_and(|v| !v.is_empty());
+
+    if !valid_fj && !has_gh && !has_aws {
         let _ = fs::remove_file(bin_dir.join("fj"));
         let _ = fs::remove_file(bin_dir.join("gh"));
+        let _ = fs::remove_file(bin_dir.join("aws"));
         return Ok(false);
     }
 
@@ -745,7 +819,14 @@ pub(crate) fn write_client_shims_with_xdg_config(
         let _ = fs::remove_file(bin_dir.join("gh"));
     }
 
-    Ok(valid_fj || has_gh)
+    if has_aws {
+        prepare_isolated_aws_config_dir(bin_dir, client)?;
+        write_shim_file(bin_dir, "aws", &render_aws_shim_script())?;
+    } else {
+        let _ = fs::remove_file(bin_dir.join("aws"));
+    }
+
+    Ok(valid_fj || has_gh || has_aws)
 }
 
 /// Strip `remove_dir` entries from a colon-separated `PATH` value.
@@ -1102,6 +1183,119 @@ mod tests {
             String::from_utf8_lossy(&out_mcpx.stdout).trim(),
             "CX_CALLED:mcp __shim-mcpx tools ops-mcp"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_aws_region_accepts_only_safe_values() {
+        assert_eq!(sanitize_aws_region(Some(" eu-west_1 ")), "eu-west_1");
+        assert_eq!(sanitize_aws_region(None), "us-east-1");
+        assert_eq!(sanitize_aws_region(Some("")), "us-east-1");
+        assert_eq!(sanitize_aws_region(Some("us\nevil=1")), "us-east-1");
+        assert_eq!(sanitize_aws_region(Some("a b")), "us-east-1");
+    }
+
+    #[test]
+    fn write_client_shims_aws_isolates_config_and_credentials() {
+        let base = temp_test_dir("cx-client-aws-shim");
+        let shim_bin = base.join("shim-bin");
+        let real_bin = base.join("real-bin");
+        fs::create_dir_all(&real_bin).unwrap();
+
+        let fake_aws = real_bin.join("aws");
+        fs::write(
+            &fake_aws,
+            "#!/bin/sh\nprintf 'TOKEN=%s PROFILE=%s CFG=%s CREDS=%s ARGS=%s\\n' \\\n  \"${AWS_SESSION_TOKEN:-<unset>}\" \"${AWS_PROFILE:-<unset>}\" \\\n  \"${AWS_CONFIG_FILE:-<unset>}\" \"${AWS_SHARED_CREDENTIALS_FILE:-<unset>}\" \"$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_aws, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = ClientLaunchSpec {
+            env_inject: BTreeMap::from([
+                ("AWS_ACCESS_KEY_ID".into(), "AKIA_cx_test".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+                ("AWS_REGION".into(), "eu-central-1".into()),
+            ]),
+            git_rewrites: vec![],
+            files: vec![],
+            mcp_servers: vec![],
+        };
+        assert!(write_client_shims(&shim_bin, &client).unwrap());
+        let shim_aws = shim_bin.join("aws");
+        assert!(shim_aws.exists());
+        assert!(
+            Command::new("sh")
+                .args(["-n", shim_aws.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let cfg_dir = base.join("aws-config");
+        let cfg = fs::read_to_string(cfg_dir.join("config")).unwrap();
+        assert_eq!(
+            cfg,
+            "[default]\nregion = eu-central-1\ns3 =\n    addressing_style = path\n"
+        );
+        let creds = fs::read_to_string(cfg_dir.join("credentials")).unwrap();
+        assert!(creds.starts_with("# Managed by cx"));
+        assert!(!creds.contains("AKIA_cx_test") && !creds.contains("aws_secret_access_key"));
+        assert_eq!(fs::metadata(cfg_dir.join("config")).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(cfg_dir.join("credentials")).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        let combined_path = format!(
+            "{}:{}:{}",
+            shim_bin.display(),
+            real_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |allow: Option<&str>| {
+            let mut c = Command::new(&shim_aws);
+            c.args(["s3", "ls"])
+                .env("PATH", &combined_path)
+                .env("AWS_SESSION_TOKEN", "host-token")
+                .env("AWS_PROFILE", "host-profile")
+                .env_remove("AWS_CONFIG_FILE")
+                .env_remove("AWS_SHARED_CREDENTIALS_FILE")
+                .env_remove("CX_ALLOW_HOST_AWS_CONFIG");
+            if let Some(v) = allow {
+                c.env("CX_ALLOW_HOST_AWS_CONFIG", v);
+            }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).to_string()
+        };
+
+        let isolated = run(None);
+        assert!(isolated.contains("TOKEN=<unset>"), "got:\n{isolated}");
+        assert!(isolated.contains("PROFILE=<unset>"), "got:\n{isolated}");
+        assert!(
+            isolated.contains(&format!("CFG={}", cfg_dir.join("config").display())),
+            "got:\n{isolated}"
+        );
+        assert!(
+            isolated.contains(&format!("CREDS={}", cfg_dir.join("credentials").display())),
+            "got:\n{isolated}"
+        );
+        assert!(isolated.contains("ARGS=s3 ls"), "got:\n{isolated}");
+
+        let bypass = run(Some("1"));
+        assert!(bypass.contains("TOKEN=host-token"), "got:\n{bypass}");
+        assert!(bypass.contains("PROFILE=host-profile"), "got:\n{bypass}");
+        assert!(bypass.contains("CFG=<unset>"), "got:\n{bypass}");
+        assert!(bypass.contains("CREDS=<unset>"), "got:\n{bypass}");
+
+        // Dropping AWS credentials removes the shim again
+        let no_aws = ClientLaunchSpec {
+            env_inject: BTreeMap::from([("GH_TOKEN".into(), "gho_x".into())]),
+            git_rewrites: vec![],
+            files: vec![],
+            mcp_servers: vec![],
+        };
+        assert!(write_client_shims_with_xdg_config(&shim_bin, &no_aws, None).unwrap());
+        assert!(!shim_aws.exists());
 
         let _ = fs::remove_dir_all(&base);
     }
