@@ -174,6 +174,11 @@ pub async fn start_server_with_store(
             cfg.security.aws_oidc_rsa_bits
         );
     }
+    let aws_oidc_issuer_url = match cfg.security.aws_oidc_issuer.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => crate::config::normalize_aws_oidc_issuer(raw)
+            .map_err(|e| anyhow::anyhow!("[security].aws_oidc_issuer: {e}"))?,
+        _ => cfg.http.external_url.clone(),
+    };
     // Seed bootstrap users/tokens if configured
     for bu in &cfg.bootstrap_users {
         let user = store
@@ -281,7 +286,7 @@ pub async fn start_server_with_store(
     // The RSA key is generated/persisted lazily on first use, so servers that never use
     // keyless AWS platforms pay no startup cost.
     let aws_oidc = crate::aws_oidc::AwsOidcIssuer::new_with_rsa_bits(
-        &cfg.http.external_url,
+        &aws_oidc_issuer_url,
         Arc::clone(&store),
         cfg.security.aws_oidc_rsa_bits,
     );

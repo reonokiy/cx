@@ -413,6 +413,7 @@ async fn start_test_control_plane(tmp_dir: &Path) -> (String, Arc<dyn ServerStor
             upstream_overrides: BTreeMap::new(),
             extra_upstream_ca_pem: None,
             aws_oidc_rsa_bits: 2048,
+            aws_oidc_issuer: None,
         },
         dirs: DirsConfig {
             providers: None,

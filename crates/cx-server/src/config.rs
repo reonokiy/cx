@@ -216,6 +216,12 @@ pub struct SecurityConfig {
     /// Allowed values: 2048, 3072, 4096 (default 4096). Applies when the key is first generated.
     #[serde(default = "default_aws_oidc_rsa_bits")]
     pub aws_oidc_rsa_bits: u32,
+    /// Optional public HTTPS issuer URL for the built-in AWS OIDC provider
+    /// (e.g. `https://oidc.example.com`). Defaults to `[http].external_url` when omitted.
+    /// Useful when `external_url` is private/internal and only `/.well-known/openid-configuration`
+    /// and `/.well-known/jwks.json` are exposed on a public HTTPS reverse proxy.
+    #[serde(default)]
+    pub aws_oidc_issuer: Option<String>,
 }
 
 pub fn default_aws_oidc_rsa_bits() -> u32 {
@@ -224,6 +230,26 @@ pub fn default_aws_oidc_rsa_bits() -> u32 {
 
 pub fn is_valid_aws_oidc_rsa_bits(bits: u32) -> bool {
     matches!(bits, 2048 | 3072 | 4096)
+}
+
+pub fn normalize_aws_oidc_issuer(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!(
+            "must be an https:// URL without query/fragment (got '{raw}')"
+        ));
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "must be a valid https:// URL without query/fragment (got '{raw}')"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl Default for SecurityConfig {
@@ -239,6 +265,7 @@ impl Default for SecurityConfig {
             upstream_overrides: BTreeMap::new(),
             extra_upstream_ca_pem: None,
             aws_oidc_rsa_bits: default_aws_oidc_rsa_bits(),
+            aws_oidc_issuer: None,
         }
     }
 }
@@ -353,9 +380,26 @@ username = "cx"
         assert_eq!(cfg.security.aws_oidc_rsa_bits, 4096);
         assert!(is_valid_aws_oidc_rsa_bits(cfg.security.aws_oidc_rsa_bits));
 
-        let with_rsa_bits = format!("{raw}\n[security]\naws_oidc_rsa_bits = 4096\n");
+        let with_rsa_bits = format!(
+            "{raw}\n[security]\naws_oidc_rsa_bits = 4096\naws_oidc_issuer = \"https://oidc.example.com/\"\n"
+        );
         let cfg_bits: ServerFileConfig = toml::from_str(&with_rsa_bits).unwrap();
         assert_eq!(cfg_bits.security.aws_oidc_rsa_bits, 4096);
+        assert_eq!(
+            cfg_bits.security.aws_oidc_issuer.as_deref(),
+            Some("https://oidc.example.com/")
+        );
+        assert_eq!(
+            normalize_aws_oidc_issuer("https://oidc.example.com/").unwrap(),
+            "https://oidc.example.com"
+        );
+        assert_eq!(
+            normalize_aws_oidc_issuer("https://oidc.example.com/cx/").unwrap(),
+            "https://oidc.example.com/cx"
+        );
+        assert!(normalize_aws_oidc_issuer("http://oidc.example.com").is_err());
+        assert!(normalize_aws_oidc_issuer("https://oidc.example.com?x=1").is_err());
+        assert!(normalize_aws_oidc_issuer("https://").is_err());
         assert!(!is_valid_aws_oidc_rsa_bits(1024));
         assert!(!is_valid_aws_oidc_rsa_bits(2050));
         assert!(!is_valid_aws_oidc_rsa_bits(8192));

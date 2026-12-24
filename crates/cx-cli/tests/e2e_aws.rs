@@ -783,6 +783,7 @@ async fn start_env_with_auth(
             upstream_overrides,
             extra_upstream_ca_pem: Some(up_ca_pem),
             aws_oidc_rsa_bits: 2048,
+            aws_oidc_issuer: None,
         },
         dirs: DirsConfig {
             providers: None,

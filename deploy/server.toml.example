@@ -37,6 +37,9 @@ block_private_ips = true
 session_ttl_secs = 900
 # 内置 AWS OIDC Issuer 签名密钥长度：2048 / 3072 / 4096（默认 4096；仅在首次生成密钥时生效）
 # aws_oidc_rsa_bits = 4096
+# 可选：内置 AWS OIDC Issuer 的独立公网 HTTPS 地址（默认沿用 [http].external_url）。
+# 当 external_url 仅内网可达时，可仅通过公网反代暴露 /.well-known/openid-configuration 与 /.well-known/jwks.json：
+# aws_oidc_issuer = "https://oidc.example.com"
 # 集群内 Split-Horizon DNS 指向受信任内部网关 Service 时按需放行（动态解析，无需硬编码 ClusterIP）：
 # allow_private_dns_targets = ["public-internal.envoy-gateway-system.svc.cluster.local"]
 # 加密数据库凭据与内置 AWS OIDC 签名私钥（AWS 无密钥模式建议配置；32-byte base64，openssl rand -base64 32）：
