@@ -95,9 +95,10 @@ pub fn translate_virtual_key_headers(
     }
 }
 
-/// Rewrite a presented local virtual key inside URL query parameters into the active
-/// session's ephemeral virtual key. Supports both AWS SigV4 presigned URLs
-/// (`X-Amz-Credential=<vk>%2F<date>%2F...`) and plain query-parameter tokens (`?t=<vk>`).
+/// Rewrite a presented local virtual key inside URL path segments or query parameters into the
+/// active session's ephemeral virtual key. Supports path-prefix tokens (`/bot<vk>/sendMessage`,
+/// `/file/bot<vk>/...`), AWS SigV4 presigned URLs (`X-Amz-Credential=<vk>%2F<date>%2F...`),
+/// and plain query-parameter tokens (`?t=<vk>`).
 pub fn translate_virtual_key_query(
     path_and_query: &str,
     vk_map: &BTreeMap<String, String>,
@@ -109,40 +110,90 @@ pub fn translate_virtual_key_query(
         Some((b, f)) => (b, Some(f)),
         None => (path_and_query, None),
     };
-    let Some((path, query)) = before_frag.split_once('?') else {
-        return path_and_query.to_string();
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
     };
 
     let mut changed = false;
-    let mut out_segments = Vec::new();
-    for segment in query.split('&') {
-        if let Some((raw_key, raw_val)) = segment.split_once('=') {
-            if raw_key == "X-Amz-Credential" {
-                let end = ["%2F", "%2f", "/"]
-                    .iter()
-                    .filter_map(|t| raw_val.find(t))
-                    .min();
-                if let Some(end) = end {
-                    let presented = &raw_val[..end];
-                    if let Some(new_vk) = vk_map.get(presented) {
-                        out_segments.push(format!("{raw_key}={new_vk}{}", &raw_val[end..]));
-                        changed = true;
-                        continue;
-                    }
+
+    // 1. Rewrite virtual keys embedded in URL path segments (e.g. `/bot<vk>/getMe`).
+    let mut path_segments: Vec<String> = Vec::new();
+    for seg in path.split('/') {
+        if let Some(new_vk) = vk_map.get(seg) {
+            path_segments.push(new_vk.clone());
+            changed = true;
+            continue;
+        }
+        // Match `<alpha-prefix><vk>` (e.g. `bot100000000:cx_tg_...`), including percent-encoded `:`.
+        let mut replaced_seg = None;
+        let alpha_end = seg
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        if alpha_end > 0 && alpha_end < seg.len() {
+            let prefix = &seg[..alpha_end];
+            let candidate_raw = &seg[alpha_end..];
+            if let Some(new_vk) = vk_map.get(candidate_raw) {
+                replaced_seg = Some(format!("{prefix}{new_vk}"));
+            } else if candidate_raw.contains('%') {
+                let unescaped = candidate_raw.replace("%3A", ":").replace("%3a", ":");
+                if let Some(new_vk) = vk_map.get(&unescaped) {
+                    replaced_seg = Some(format!("{prefix}{new_vk}"));
                 }
-            } else if let Some(new_vk) = vk_map.get(raw_val) {
-                out_segments.push(format!("{raw_key}={new_vk}"));
-                changed = true;
-                continue;
             }
         }
-        out_segments.push(segment.to_string());
+        if let Some(rep) = replaced_seg {
+            path_segments.push(rep);
+            changed = true;
+        } else {
+            path_segments.push(seg.to_string());
+        }
     }
+    let new_path = if changed {
+        path_segments.join("/")
+    } else {
+        path.to_string()
+    };
 
-    if !changed {
+    // 2. Rewrite virtual keys inside URL query parameters.
+    let mut query_changed = false;
+    let new_query = query.map(|q| {
+        let mut out_segments = Vec::new();
+        for segment in q.split('&') {
+            if let Some((raw_key, raw_val)) = segment.split_once('=') {
+                if raw_key == "X-Amz-Credential" {
+                    let end = ["%2F", "%2f", "/"]
+                        .iter()
+                        .filter_map(|t| raw_val.find(t))
+                        .min();
+                    if let Some(end) = end {
+                        let presented = &raw_val[..end];
+                        if let Some(new_vk) = vk_map.get(presented) {
+                            out_segments.push(format!("{raw_key}={new_vk}{}", &raw_val[end..]));
+                            query_changed = true;
+                            continue;
+                        }
+                    }
+                } else if let Some(new_vk) = vk_map.get(raw_val) {
+                    out_segments.push(format!("{raw_key}={new_vk}"));
+                    query_changed = true;
+                    continue;
+                }
+            }
+            out_segments.push(segment.to_string());
+        }
+        out_segments.join("&")
+    });
+
+    if !changed && !query_changed {
         return path_and_query.to_string();
     }
-    let mut rebuilt = format!("{path}?{}", out_segments.join("&"));
+    let mut rebuilt = new_path;
+    if let Some(q) = new_query {
+        rebuilt.push('?');
+        rebuilt.push_str(&q);
+    }
     if let Some(frag) = fragment {
         rebuilt.push('#');
         rebuilt.push_str(frag);
@@ -582,6 +633,29 @@ mod tests {
         assert_eq!(
             translate_virtual_key_query("/api?token=other", &map),
             "/api?token=other"
+        );
+    }
+
+    #[test]
+    fn translates_path_prefix_virtual_key() {
+        let map = BTreeMap::from([(
+            "100000000:cx_tg_oldkey".to_string(),
+            "100000000:cx_tg_newkey".to_string(),
+        )]);
+        assert_eq!(
+            translate_virtual_key_query("/bot100000000:cx_tg_oldkey/sendMessage?chat_id=1", &map),
+            "/bot100000000:cx_tg_newkey/sendMessage?chat_id=1"
+        );
+        assert_eq!(
+            translate_virtual_key_query(
+                "/file/bot100000000%3Acx_tg_oldkey/photos/file_0.jpg",
+                &map
+            ),
+            "/file/bot100000000:cx_tg_newkey/photos/file_0.jpg"
+        );
+        assert_eq!(
+            translate_virtual_key_query("/bot999:other/getMe", &map),
+            "/bot999:other/getMe"
         );
     }
 }

@@ -40,6 +40,7 @@ export const PROVIDER_ICON_OPTIONS = [
   "cloud",
   "aws",
   "google",
+  "telegram",
   "webhook",
   "shield",
   "terminal",
@@ -876,7 +877,8 @@ export function parseTomlToBuilder(raw: string): ParsedBuilderResult | null {
         item.region !== undefined ||
         item.service !== undefined ||
         item.role_arn !== undefined ||
-        item.query_param !== undefined
+        item.query_param !== undefined ||
+        item.path_prefix !== undefined
     )
   ) {
     lossy = true

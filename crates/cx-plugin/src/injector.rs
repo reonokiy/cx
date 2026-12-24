@@ -509,6 +509,86 @@ impl AuthInjector for QueryParamInjector {
     }
 }
 
+/// RFC 3986 path-segment safe characters kept literal (including `:` used by Telegram bot tokens);
+/// delimiters like `/`, `?`, `#`, whitespace and control bytes are percent-encoded.
+const PATH_SEGMENT_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b':');
+
+/// Replaces a virtual key embedded immediately after a fixed URL path prefix
+/// (e.g. `path_prefix = "/bot"` matches `/bot<vk>/sendMessage`, and `path_prefix = "/file/bot"`
+/// matches `/file/bot<vk>/photos/1.jpg`).
+pub struct PathPrefixInjector {
+    pub id: String,
+    pub hosts: Vec<String>,
+    pub schemes: Vec<String>,
+    pub path_prefix: String,
+    pub secret_field: String,
+}
+
+#[async_trait]
+impl AuthInjector for PathPrefixInjector {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn allowed_hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    fn allowed_schemes(&self) -> &[String] {
+        &self.schemes
+    }
+
+    async fn inject(
+        &self,
+        req: &mut UpstreamHttpRequest,
+        ctx: &InjectionContext<'_>,
+        secret: &ResolvedSecretMap,
+    ) -> Result<InjectionOutcome, InjectionError> {
+        let Some(real_val) = secret.get(&self.secret_field) else {
+            return Err(InjectionError::MissingSecretField(self.secret_field.clone()));
+        };
+
+        let (path, suffix) = match req.path_and_query.find(['?', '#']) {
+            Some(idx) => (&req.path_and_query[..idx], &req.path_and_query[idx..]),
+            None => (req.path_and_query.as_str(), ""),
+        };
+
+        let Some(after_prefix) = path.strip_prefix(&self.path_prefix) else {
+            return Ok(InjectionOutcome::NoMatchingCredentialPresented);
+        };
+        let (presented_raw, rest_path) = match after_prefix.find('/') {
+            Some(idx) => (&after_prefix[..idx], &after_prefix[idx..]),
+            None => (after_prefix, ""),
+        };
+        if presented_raw.is_empty() {
+            return Err(InjectionError::InvalidVirtualKey(req.host.clone()));
+        }
+
+        let presented = percent_encoding::percent_decode_str(presented_raw)
+            .decode_utf8()
+            .map_err(|_| InjectionError::InvalidVirtualKey(req.host.clone()))?;
+        if !ctx.matches_virtual_key(&presented) {
+            return Err(InjectionError::InvalidVirtualKey(req.host.clone()));
+        }
+
+        let encoded_real = percent_encoding::utf8_percent_encode(
+            real_val.expose_secret(),
+            PATH_SEGMENT_ENCODE_SET,
+        )
+        .to_string();
+        req.path_and_query = format!(
+            "{}{}{}{}",
+            self.path_prefix, encoded_real, rest_path, suffix
+        );
+        Ok(InjectionOutcome::Injected)
+    }
+}
+
 /// Transparently re-signs AWS SigV4 requests (header or presigned-query auth), replacing the
 /// client's virtual access key / secret with the real credentials held by the server.
 pub struct AwsSigV4Injector {

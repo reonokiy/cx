@@ -15,14 +15,14 @@ use tracing::info;
 
 use crate::injector::{
     AuthInjector, AwsSigV4Injector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
-    Oauth2RefreshInjector, QueryParamInjector,
+    Oauth2RefreshInjector, PathPrefixInjector, QueryParamInjector,
 };
 use crate::manifest::{
     BUILTIN_AWS_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
     BUILTIN_GOOGLE_WORKSPACE_TOML, BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML,
-    BUILTIN_OPENAI_TOML, BUILTIN_S3_TOML, FileRuleTemplate, InjectMode, InjectRuleConfig,
-    McpAuthMode, McpEndpointTemplate, McpServerSpec, PolicyRuleConfig, ProviderManifest,
-    build_mcp_preset_rules, render_client_template, render_params,
+    BUILTIN_OPENAI_TOML, BUILTIN_S3_TOML, BUILTIN_TELEGRAM_BOT_TOML, FileRuleTemplate, InjectMode,
+    InjectRuleConfig, McpAuthMode, McpEndpointTemplate, McpServerSpec, PolicyRuleConfig,
+    ProviderManifest, build_mcp_preset_rules, render_client_template, render_params,
 };
 use crate::mcp::{is_valid_mcp_alias, parse_mcp_endpoint_url};
 use crate::policy::{CompiledPolicy, PolicyCompileError};
@@ -811,6 +811,7 @@ impl ProviderRegistry {
             }
             validate_inject_role_arn(inj, &host_rule_params, &inj_id)?;
             validate_inject_query_param(inj, &host_rule_params, &inj_id)?;
+            validate_inject_path_prefix(inj, &host_rule_params, &inj_id)?;
             validate_inject_oauth2_refresh(inj, &host_rule_params, &inj_id)?;
 
             if let Some(scheme) = &inj.inject_scheme
@@ -1746,6 +1747,7 @@ impl ProviderRegistry {
                 ("builtin:aws.toml", BUILTIN_AWS_TOML),
                 ("builtin:s3.toml", BUILTIN_S3_TOML),
                 ("builtin:google-workspace.toml", BUILTIN_GOOGLE_WORKSPACE_TOML),
+                ("builtin:telegram-bot.toml", BUILTIN_TELEGRAM_BOT_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
                 base.insert(m.id.clone(), (m, ProviderSource::Builtin));
@@ -2112,6 +2114,44 @@ fn validate_query_param_name(name: &str, inj_id: &str) -> Result<(), PluginError
     {
         return Err(PluginError::InvalidManifest(format!(
             "invalid query_param '{name}' on injector '{inj_id}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `path_prefix` on an injector rule: required and syntactically valid for
+/// `mode = "path_prefix"`, and disallowed on other inject modes.
+fn validate_inject_path_prefix(
+    inj: &InjectRuleConfig,
+    params: &BTreeMap<String, String>,
+    inj_id: &str,
+) -> Result<(), PluginError> {
+    match (inj.mode, inj.path_prefix.as_deref()) {
+        (InjectMode::PathPrefix, Some(raw)) => {
+            let rendered = render_params(raw, params);
+            validate_path_prefix(&rendered, inj_id)
+        }
+        (InjectMode::PathPrefix, None) => Err(PluginError::InvalidManifest(format!(
+            "path_prefix injector '{inj_id}' requires a non-empty `path_prefix` field"
+        ))),
+        (_, Some(_)) => Err(PluginError::InvalidManifest(format!(
+            "path_prefix is only supported on path_prefix injector '{inj_id}'"
+        ))),
+        (_, None) => Ok(()),
+    }
+}
+
+fn validate_path_prefix(prefix: &str, inj_id: &str) -> Result<(), PluginError> {
+    if prefix.len() < 2
+        || prefix.len() > 256
+        || !prefix.starts_with('/')
+        || prefix.ends_with('/')
+        || prefix
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#'))
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "invalid path_prefix '{prefix}' on injector '{inj_id}': must start with '/', not end with '/', and contain no whitespace or '?/#'"
         )));
     }
     Ok(())
@@ -2530,6 +2570,22 @@ fn build_injector(
                 hosts,
                 schemes,
                 query_param,
+                secret_field: cfg.secret.clone(),
+            }))
+        }
+        InjectMode::PathPrefix => {
+            let raw_prefix = cfg.path_prefix.as_deref().ok_or_else(|| {
+                PluginError::InvalidManifest(format!(
+                    "path_prefix injector '{id}' requires a non-empty `path_prefix` field"
+                ))
+            })?;
+            let path_prefix = render_params(raw_prefix, params);
+            validate_path_prefix(&path_prefix, &id)?;
+            Ok(Arc::new(PathPrefixInjector {
+                id,
+                hosts,
+                schemes,
+                path_prefix,
                 secret_field: cfg.secret.clone(),
             }))
         }
@@ -4092,7 +4148,7 @@ paths = ["/**"]
 
         // reload() preserves custom providers
         let count = reg.reload().unwrap();
-        assert_eq!(count, 11); // 9 builtins + file-svc + custom-git
+        assert_eq!(count, 12); // 10 builtins + file-svc + custom-git
         assert!(
             reg.list_provider_catalog()
                 .iter()
@@ -5063,5 +5119,198 @@ hosts = ["api.example.com"]
 paths = ["/**"]
 "#;
         assert!(reg.validate_custom_manifest(bad_toml).is_err());
+    }
+
+    #[tokio::test]
+    async fn telegram_bot_provider_path_prefix_injection_presets_and_validation() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let entry = reg
+            .list_provider_catalog()
+            .into_iter()
+            .find(|p| p.id == "telegram-bot")
+            .expect("built-in telegram-bot provider");
+        assert_eq!(entry.icon.as_deref(), Some("telegram"));
+        assert_eq!(entry.secret_fields, vec!["token".to_string()]);
+        assert!(entry.presets.contains_key("readonly"));
+        assert!(entry.presets.contains_key("messaging"));
+        assert!(entry.presets.contains_key("full"));
+
+        let resolve_with_preset = |preset: &str| {
+            reg.resolve_profile(&ProfileSpec {
+                name: format!("tg-{preset}"),
+                description: String::new(),
+                allowed_groups: vec![],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
+                platforms: vec![PlatformSpec {
+                    id: "telegram-bot".into(),
+                    provider_id: "telegram-bot".into(),
+                    params: BTreeMap::new(),
+                    preset: Some(preset.into()),
+                    rules: vec![],
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap()
+        };
+
+        let readonly_profile = resolve_with_preset("readonly");
+        let messaging_profile = resolve_with_preset("messaging");
+        let full_profile = resolve_with_preset("full");
+
+        let p = &messaging_profile.platforms["telegram-bot"];
+        let vks = messaging_profile.generate_ephemeral_virtual_keys();
+        let vk = &vks["telegram-bot"];
+        assert!(vk.starts_with("100000000:cx_tg_"));
+        let launch = messaging_profile.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["TELEGRAM_BOT_TOKEN"], *vk);
+
+        let hashes = vec![hash_secret_hex(vk)];
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &hashes,
+            body_sha256: None,
+        };
+        let real_token = "987654321:AAH_real-Secret_Token123";
+        let secrets: crate::ResolvedSecretMap =
+            BTreeMap::from([("token".to_string(), SecretString::from(real_token))]);
+
+        // 1. Standard Bot API path `/bot<vk>/sendMessage?chat_id=42`
+        let mut api_req = UpstreamHttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            host: "api.telegram.org".into(),
+            port: 443,
+            path_and_query: format!("/bot{vk}/sendMessage?chat_id=42"),
+            headers: vec![],
+        };
+        assert_eq!(
+            p.injectors[0]
+                .inject(&mut api_req, &ctx, &secrets)
+                .await
+                .unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(
+            api_req.path_and_query,
+            format!("/bot{real_token}/sendMessage?chat_id=42")
+        );
+        assert!(!api_req.path_and_query.contains(vk.as_str()));
+
+        // 2. File download path `/file/bot<vk>/photos/file_0.jpg` (percent-encoded `:`)
+        let encoded_vk = vk.replace(':', "%3A");
+        let mut file_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "api.telegram.org".into(),
+            port: 443,
+            path_and_query: format!("/file/bot{encoded_vk}/photos/file_0.jpg"),
+            headers: vec![],
+        };
+        assert_eq!(
+            p.injectors[0]
+                .inject(&mut file_req, &ctx, &secrets)
+                .await
+                .unwrap(),
+            InjectionOutcome::NoMatchingCredentialPresented
+        );
+        assert_eq!(
+            p.injectors[1]
+                .inject(&mut file_req, &ctx, &secrets)
+                .await
+                .unwrap(),
+            InjectionOutcome::Injected
+        );
+        assert_eq!(
+            file_req.path_and_query,
+            format!("/file/bot{real_token}/photos/file_0.jpg")
+        );
+
+        // 3. Wrong virtual key in `/bot<wrong>/getMe` must be rejected.
+        let mut wrong_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "api.telegram.org".into(),
+            port: 443,
+            path_and_query: "/bot999:wrong/getMe".into(),
+            headers: vec![],
+        };
+        assert!(p.injectors[0].inject(&mut wrong_req, &ctx, &secrets).await.is_err());
+
+        // 4. Policy presets: readonly blocks sendMessage, messaging allows sendMessage but blocks setWebhook, full allows setWebhook.
+        let ro_pol = &readonly_profile.platforms["telegram-bot"].policy;
+        let msg_pol = &messaging_profile.platforms["telegram-bot"].policy;
+        let full_pol = &full_profile.platforms["telegram-bot"].policy;
+
+        assert_eq!(
+            ro_pol.evaluate("GET", "api.telegram.org", &format!("/bot{vk}/getMe")),
+            crate::policy::PolicyDecision::Allow
+        );
+        assert_eq!(
+            ro_pol.evaluate("GET", "api.telegram.org", &format!("/file/bot{vk}/docs/a.pdf")),
+            crate::policy::PolicyDecision::Allow
+        );
+        assert!(matches!(
+            ro_pol.evaluate("POST", "api.telegram.org", &format!("/bot{vk}/sendMessage")),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+
+        assert_eq!(
+            msg_pol.evaluate("POST", "api.telegram.org", &format!("/bot{vk}/sendMessage")),
+            crate::policy::PolicyDecision::Allow
+        );
+        assert!(matches!(
+            msg_pol.evaluate("POST", "api.telegram.org", &format!("/bot{vk}/setWebhook")),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            msg_pol.evaluate("POST", "api.telegram.org", &format!("/bot{vk}/logOut")),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+
+        assert_eq!(
+            full_pol.evaluate("POST", "api.telegram.org", &format!("/bot{vk}/setWebhook")),
+            crate::policy::PolicyDecision::Allow
+        );
+
+        // 5. Manifest validation for `mode = "path_prefix"`.
+        let custom_toml = r#"
+id = "custom-tg"
+[params]
+host = "api.telegram.org"
+[[inject]]
+id = "tg"
+hosts = ["{{host}}"]
+mode = "path_prefix"
+path_prefix = "/bot"
+secret = "token"
+"#;
+        assert!(reg.validate_custom_manifest(custom_toml).is_ok());
+        assert!(
+            reg.validate_custom_manifest(&custom_toml.replace("path_prefix = \"/bot\"\n", ""))
+                .is_err()
+        );
+        assert!(
+            reg.validate_custom_manifest(
+                &custom_toml.replace("path_prefix = \"/bot\"", "path_prefix = \"bot\"")
+            )
+            .is_err()
+        );
+        assert!(
+            reg.validate_custom_manifest(
+                &custom_toml.replace("path_prefix = \"/bot\"", "path_prefix = \"/bot/\"")
+            )
+            .is_err()
+        );
+        assert!(
+            reg.validate_custom_manifest(
+                &custom_toml.replace("mode = \"path_prefix\"", "mode = \"header\"")
+            )
+            .is_err()
+        );
     }
 }

@@ -14,6 +14,7 @@ pub const BUILTIN_AWS_TOML: &str = include_str!("../../../providers/aws.toml");
 pub const BUILTIN_S3_TOML: &str = include_str!("../../../providers/s3.toml");
 pub const BUILTIN_GOOGLE_WORKSPACE_TOML: &str =
     include_str!("../../../providers/google-workspace.toml");
+pub const BUILTIN_TELEGRAM_BOT_TOML: &str = include_str!("../../../providers/telegram-bot.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +212,7 @@ pub enum InjectMode {
     Basic,
     Header,
     Query,
+    PathPrefix,
     AwsSigv4,
     Oauth2Refresh,
 }
@@ -230,6 +232,10 @@ pub struct InjectRuleConfig {
     /// Target URL query parameter name for `mode = "query"` (e.g. `t`, `api_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_param: Option<String>,
+    /// Leading URL path prefix immediately followed by the token segment for `mode = "path_prefix"`
+    /// (e.g. `"/bot"` for `/bot<token>/sendMessage` or `"/file/bot"` for `/file/bot<token>/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
     /// Accepted incoming schemes for `mode = "bearer"` (defaults to `["Bearer"]`).
     #[serde(default = "default_bearer_accept")]
     pub accept_schemes: Vec<String>,

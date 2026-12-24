@@ -1,0 +1,105 @@
+id = "telegram-bot"
+name = "Telegram Bot"
+icon = "telegram"
+version = "1.0.0"
+description = "Telegram Bot API (api.telegram.org) secretless path-token proxy for AI agents & automation"
+
+[virtual_key]
+format = "random"
+prefix = "100000000:cx_tg_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { default = "api.telegram.org", label = "API 域名", description = "Telegram Bot API 域名（不含协议），使用自建 Local Bot API Server 时可修改" }
+env_var = { default = "TELEGRAM_BOT_TOKEN", label = "Token 环境变量名", description = "cx exec / cx activate 注入虚拟 Bot Token 时使用的环境变量名" }
+
+[env]
+"{{env_var}}" = "{{virtual_key}}"
+
+# Tier 1: 自动将 /bot<virtual_key>/... 与 /file/bot<virtual_key>/... 中的虚拟密钥替换为真实 Bot Token
+[[inject]]
+id = "telegram-bot-api"
+hosts = ["{{host}}"]
+mode = "path_prefix"
+path_prefix = "/bot"
+secret = "token"
+
+[[inject]]
+id = "telegram-bot-file"
+hosts = ["{{host}}"]
+mode = "path_prefix"
+path_prefix = "/file/bot"
+secret = "token"
+
+# Preset `readonly`: 仅允许查询 Bot/群组信息、拉取消息更新与下载文件，禁止发消息与变更 Webhook
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = [
+    "/bot*/getMe",
+    "/bot*/getUpdates",
+    "/bot*/getWebhookInfo",
+    "/bot*/getChat",
+    "/bot*/getChatAdministrators",
+    "/bot*/getChatMemberCount",
+    "/bot*/getChatMember",
+    "/bot*/getFile",
+    "/bot*/getMyCommands",
+    "/bot*/getMyName",
+    "/bot*/getMyDescription",
+    "/bot*/getMyShortDescription",
+    "/bot*/getUserProfilePhotos",
+    "/file/bot*/**",
+]
+
+# Preset `messaging`: 适合 AI Agent 日常收发与主动推送（含只读能力，但禁止修改 Webhook、踢人/封禁、登出等管理操作）
+[[presets.messaging]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = [
+    "/bot*/getMe",
+    "/bot*/getUpdates",
+    "/bot*/getWebhookInfo",
+    "/bot*/getChat",
+    "/bot*/getChatAdministrators",
+    "/bot*/getChatMemberCount",
+    "/bot*/getChatMember",
+    "/bot*/getFile",
+    "/bot*/getMyCommands",
+    "/bot*/getMyName",
+    "/bot*/getMyDescription",
+    "/bot*/getMyShortDescription",
+    "/bot*/getUserProfilePhotos",
+    "/file/bot*/**",
+    "/bot*/sendMessage",
+    "/bot*/sendPhoto",
+    "/bot*/sendDocument",
+    "/bot*/sendAudio",
+    "/bot*/sendVideo",
+    "/bot*/sendAnimation",
+    "/bot*/sendVoice",
+    "/bot*/sendMediaGroup",
+    "/bot*/sendChatAction",
+    "/bot*/forwardMessage",
+    "/bot*/copyMessage",
+    "/bot*/editMessageText",
+    "/bot*/editMessageCaption",
+    "/bot*/editMessageReplyMarkup",
+    "/bot*/deleteMessage",
+    "/bot*/answerCallbackQuery",
+    "/bot*/answerInlineQuery",
+    "/bot*/setMessageReaction",
+]
+
+# Preset `full`: 允许全部 Telegram Bot API 方法与文件下载
+[[presets.full]]
+effect = "allow"
+methods = ["GET", "POST"]
+hosts = ["{{host}}"]
+paths = [
+    "/bot*/**",
+    "/file/bot*/**",
+]

@@ -228,6 +228,24 @@ function GoogleSvg({
   )
 }
 
+function TelegramSvg({
+  className,
+  "aria-hidden": ariaHidden = true,
+  ...props
+}: GlyphSvgProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden={ariaHidden}
+      className={className}
+      {...props}
+    >
+      <path d="M21.5 4.3c.3-1.2-.8-2.1-1.9-1.6L2.8 9.6c-1.2.5-1.1 2.2.1 2.6l4.4 1.4 1.7 5.3c.3 1 1.6 1.3 2.4.6l2.5-2.4 4.3 3.2c.9.7 2.2.2 2.4-.9l2.9-15.1ZM9.1 13.2l8.5-5.3c.2-.1.4.2.2.4l-7 6.5-.3 3-1.4-4.6Z" />
+    </svg>
+  )
+}
+
 const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   github: GitHubSvg,
   openai: OpenAISvg,
@@ -251,6 +269,8 @@ const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   azure: Cloud,
   google: GoogleSvg,
   "google-workspace": GoogleSvg,
+  telegram: TelegramSvg,
+  "telegram-bot": TelegramSvg,
   database: Database,
   shield: Shield,
   webhook: Webhook,
