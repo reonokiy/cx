@@ -52,12 +52,15 @@ pub struct AwsSigV4Info<'a> {
 /// for a short-lived `access_token` on the server before injecting `Authorization: Bearer`.
 #[derive(Debug, Clone, Copy)]
 pub struct Oauth2RefreshInfo<'a> {
+    pub authorize_url: Option<&'a str>,
     pub token_url: &'a str,
     pub client_id_field: &'a str,
     pub client_secret_field: Option<&'a str>,
     pub refresh_token_field: &'a str,
     pub access_token_field: &'a str,
     pub scope: Option<&'a str>,
+    pub default_scopes: &'a [String],
+    pub extra_auth_params: &'a BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,11 +203,14 @@ impl AuthInjector for BearerHeaderInjector {
 /// (via `oauth2_refresh_info`) and injects it into the request header just like `BearerHeaderInjector`.
 pub struct Oauth2RefreshInjector {
     pub inner: BearerHeaderInjector,
+    pub authorize_url: Option<String>,
     pub token_url: String,
     pub client_id_field: String,
     pub client_secret_field: Option<String>,
     pub refresh_token_field: String,
     pub scope: Option<String>,
+    pub default_scopes: Vec<String>,
+    pub extra_auth_params: BTreeMap<String, String>,
 }
 
 #[async_trait]
@@ -223,12 +229,15 @@ impl AuthInjector for Oauth2RefreshInjector {
 
     fn oauth2_refresh_info(&self) -> Option<Oauth2RefreshInfo<'_>> {
         Some(Oauth2RefreshInfo {
+            authorize_url: self.authorize_url.as_deref(),
             token_url: &self.token_url,
             client_id_field: &self.client_id_field,
             client_secret_field: self.client_secret_field.as_deref(),
             refresh_token_field: &self.refresh_token_field,
             access_token_field: &self.inner.secret_field,
             scope: self.scope.as_deref(),
+            default_scopes: &self.default_scopes,
+            extra_auth_params: &self.extra_auth_params,
         })
     }
 

@@ -263,6 +263,11 @@ pub struct InjectRuleConfig {
     /// via OIDC `AssumeRoleWithWebIdentity` instead of static AK/SK secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_arn: Option<String>,
+    /// `oauth2_refresh`: optional HTTPS OAuth2 authorization endpoint URL
+    /// (e.g. `https://accounts.google.com/o/oauth2/v2/auth`) used by the Web Console's
+    /// built-in OAuth2 Connect flow to obtain and store a `refresh_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
     /// `oauth2_refresh`: HTTPS OAuth2 token endpoint URL (e.g. `https://oauth2.googleapis.com/token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
@@ -275,6 +280,13 @@ pub struct InjectRuleConfig {
     /// `oauth2_refresh`: optional space-separated OAuth2 `scope` parameter sent on refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_scope: Option<String>,
+    /// `oauth2_refresh`: default scopes pre-filled in the Web Console OAuth2 Connect flow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_default_scopes: Vec<String>,
+    /// `oauth2_refresh`: extra query parameters appended to `authorize_url`
+    /// (e.g. `access_type = "offline"`, `prompt = "consent"` for Google).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oauth_extra_auth_params: BTreeMap<String, String>,
 }
 
 impl InjectRuleConfig {

@@ -308,7 +308,7 @@ pub async fn start_server_with_store(
         ssrf_policy,
         upstream_tls,
         aws_sts,
-        oauth2_refresh,
+        oauth2_refresh: Arc::clone(&oauth2_refresh),
     });
 
     tokio::spawn(async move {
@@ -356,6 +356,8 @@ pub async fn start_server_with_store(
         store: Arc::clone(&store),
         oidc: oidc_client,
         aws_oidc: Some(aws_oidc),
+        oauth2_refresh: Some(oauth2_refresh),
+        oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         profiles,
         registry,
         profile_write: tokio::sync::Mutex::new(()),

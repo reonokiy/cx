@@ -6,7 +6,7 @@
 //! `token_url` over SSRF-checked HTTPS, caches the resulting `access_token` until shortly before
 //! expiration, and injects it into upstream requests as a Bearer token.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,65 @@ pub struct Oauth2RefreshRequest<'a> {
     pub client_secret: Option<&'a str>,
     pub refresh_token: &'a str,
     pub scope: Option<&'a str>,
+}
+
+pub struct Oauth2CodeExchangeRequest<'a> {
+    pub token_url: &'a str,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub pkce_verifier: &'a str,
+}
+
+#[derive(Debug)]
+pub struct Oauth2CodeExchangeResult {
+    pub refresh_token: SecretString,
+}
+
+pub fn build_authorize_url(
+    authorize_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scopes: &[String],
+    state: &str,
+    pkce_verifier: &str,
+    extra_params: &BTreeMap<String, String>,
+) -> String {
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce_verifier.as_bytes()));
+    let scope_str = scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut pairs: Vec<(&str, &str)> = vec![
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("state", state),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    if !scope_str.is_empty() {
+        pairs.push(("scope", &scope_str));
+    }
+    for (k, v) in extra_params {
+        if !matches!(
+            k.as_str(),
+            "response_type"
+                | "client_id"
+                | "redirect_uri"
+                | "state"
+                | "scope"
+                | "code_challenge"
+                | "code_challenge_method"
+        ) {
+            pairs.push((k.as_str(), v.as_str()));
+        }
+    }
+    let sep = if authorize_url.contains('?') { "&" } else { "?" };
+    format!("{authorize_url}{sep}{}", form_encode_pairs(&pairs))
 }
 
 pub struct Oauth2RefreshClient {
@@ -115,6 +174,40 @@ impl Oauth2RefreshClient {
         }
         guard.insert(cache_key, Arc::clone(&cached));
         Ok(cached)
+    }
+
+    pub async fn exchange_authorization_code(
+        &self,
+        req: &Oauth2CodeExchangeRequest<'_>,
+    ) -> Result<Oauth2CodeExchangeResult, String> {
+        let parsed = parse_https_token_url(req.token_url)?;
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("grant_type", "authorization_code"),
+            ("code", req.code),
+            ("redirect_uri", req.redirect_uri),
+            ("client_id", req.client_id),
+            ("code_verifier", req.pkce_verifier),
+        ];
+        if let Some(secret) = req.client_secret.filter(|s| !s.is_empty()) {
+            pairs.push(("client_secret", secret));
+        }
+        let form_body = form_encode_pairs(&pairs);
+        let resp_body = self.post_form(&parsed, form_body).await?;
+        let parsed_resp: Oauth2CodeTokenResponse = serde_json::from_str(&resp_body)
+            .map_err(|e| format!("failed to parse OAuth2 token response JSON: {e}"))?;
+        let Some(refresh_token) = parsed_resp
+            .refresh_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "OAuth2 provider did not return a refresh_token (ensure offline access / consent prompt is enabled)"
+                    .to_string(),
+            );
+        };
+        Ok(Oauth2CodeExchangeResult {
+            refresh_token: SecretString::from(refresh_token),
+        })
     }
 
     async fn post_form(&self, target: &ParsedTokenUrl, body: String) -> Result<String, String> {
@@ -239,6 +332,12 @@ struct Oauth2TokenResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct Oauth2CodeTokenResponse {
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct Oauth2ErrorResponse {
     #[serde(default)]
     error: Option<String>,
@@ -272,6 +371,12 @@ fn extract_oauth2_error(body: &str) -> String {
     } else {
         trimmed.chars().take(240).collect()
     }
+}
+
+pub(crate) fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    form_encode_into(raw, &mut out);
+    out
 }
 
 fn form_encode_pairs(pairs: &[(&str, &str)]) -> String {
@@ -358,5 +463,31 @@ mod tests {
             ..a
         };
         assert_ne!(build_cache_key(&a), build_cache_key(&b));
+    }
+
+    #[test]
+    fn builds_pkce_authorize_url_with_extra_params() {
+        let mut extra = BTreeMap::new();
+        extra.insert("access_type".into(), "offline".into());
+        extra.insert("prompt".into(), "consent".into());
+        let url = build_authorize_url(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "cid-123",
+            "https://cx.internal.nokiy.net/v1/console/oauth2/callback",
+            &[
+                "https://www.googleapis.com/auth/gmail.readonly".into(),
+                "https://www.googleapis.com/auth/drive.readonly".into(),
+            ],
+            "cxoa2_state",
+            "verifier-secret-value",
+            &extra,
+        );
+        assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("client_id=cid-123"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("access_type=offline"));
+        assert!(url.contains("prompt=consent"));
+        assert!(url.contains("state=cxoa2_state"));
     }
 }

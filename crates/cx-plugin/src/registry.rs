@@ -2125,13 +2125,16 @@ fn validate_inject_oauth2_refresh(
     inj_id: &str,
 ) -> Result<(), PluginError> {
     if inj.mode != InjectMode::Oauth2Refresh {
-        if inj.token_url.is_some()
+        if inj.authorize_url.is_some()
+            || inj.token_url.is_some()
             || inj.client_id_secret.is_some()
             || inj.client_secret_secret.is_some()
             || inj.oauth_scope.is_some()
+            || !inj.oauth_default_scopes.is_empty()
+            || !inj.oauth_extra_auth_params.is_empty()
         {
             return Err(PluginError::InvalidManifest(format!(
-                "token_url/client_id_secret/client_secret_secret/oauth_scope are only supported on oauth2_refresh injector '{inj_id}'"
+                "OAuth2 refresh fields are only supported on oauth2_refresh injector '{inj_id}'"
             )));
         }
         return Ok(());
@@ -2143,11 +2146,31 @@ fn validate_inject_oauth2_refresh(
     };
     let rendered = render_params(raw_url, params);
     validate_oauth2_token_url(&rendered, inj_id)?;
+    if let Some(raw_auth) = inj.authorize_url.as_deref() {
+        let rendered_auth = render_params(raw_auth, params);
+        if !rendered_auth.trim().is_empty() {
+            validate_oauth2_token_url(&rendered_auth, inj_id)?;
+        }
+    }
     if let Some(scope) = &inj.oauth_scope {
         let rendered_scope = render_params(scope, params);
         if has_newline_or_nul(&rendered_scope) {
             return Err(PluginError::InvalidManifest(format!(
                 "oauth_scope on '{inj_id}' contains control characters"
+            )));
+        }
+    }
+    for s in &inj.oauth_default_scopes {
+        if s.trim().is_empty() || has_newline_or_nul(s) {
+            return Err(PluginError::InvalidManifest(format!(
+                "oauth_default_scopes on '{inj_id}' contains empty or control values"
+            )));
+        }
+    }
+    for (k, v) in &inj.oauth_extra_auth_params {
+        if k.trim().is_empty() || has_newline_or_nul(k) || has_newline_or_nul(v) {
+            return Err(PluginError::InvalidManifest(format!(
+                "oauth_extra_auth_params on '{inj_id}' contains empty or control values"
             )));
         }
     }
@@ -2518,12 +2541,31 @@ fn build_injector(
             })?;
             let token_url = render_params(raw_url, params).trim().to_string();
             validate_oauth2_token_url(&token_url, &id)?;
+            let authorize_url = cfg
+                .authorize_url
+                .as_deref()
+                .map(|u| render_params(u, params).trim().to_string())
+                .filter(|u| !u.is_empty());
+            if let Some(auth_url) = &authorize_url {
+                validate_oauth2_token_url(auth_url, &id)?;
+            }
             let scope = cfg
                 .oauth_scope
                 .as_deref()
                 .map(|s| render_params(s, params))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let default_scopes = cfg
+                .oauth_default_scopes
+                .iter()
+                .map(|s| render_params(s, params).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let extra_auth_params = cfg
+                .oauth_extra_auth_params
+                .iter()
+                .map(|(k, v)| (k.clone(), render_params(v, params)))
+                .collect();
             let access_token_field = format!("__oauth2_access_token:{id}");
             Ok(Arc::new(Oauth2RefreshInjector {
                 inner: BearerHeaderInjector {
@@ -2543,11 +2585,14 @@ fn build_injector(
                         .unwrap_or_else(|| "Bearer".to_string()),
                     secret_field: access_token_field,
                 },
+                authorize_url,
                 token_url,
                 client_id_field: cfg.effective_client_id_field(),
                 client_secret_field: cfg.effective_client_secret_field(),
                 refresh_token_field: cfg.effective_secret_field(),
                 scope,
+                default_scopes,
+                extra_auth_params,
             }))
         }
     }

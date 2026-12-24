@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -24,11 +24,31 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::aws_oidc::AwsOidcIssuer;
+use crate::oauth2_refresh::Oauth2RefreshClient;
 use crate::oidc::OidcClient;
 use crate::store::{
     AuthPrincipal, CliLoginRecord, RevokeOutcome, SecretMeta, ServerStore, UserRecord,
     WEB_CONSOLE_TOKEN_NAME,
 };
+
+pub const CONSOLE_OAUTH2_TX_COOKIE: &str = "cx_oauth2_tx";
+
+pub struct PendingOauth2Connect {
+    pub tx_secret_hash: String,
+    pub user_id: String,
+    pub profile: String,
+    pub platform_id: String,
+    pub secret_scope: String,
+    pub secret_owner_user_id: Option<String>,
+    pub secret_name: String,
+    pub refresh_token_field: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: Option<secrecy::SecretString>,
+    pub redirect_uri: String,
+    pub pkce_verifier: String,
+    pub expires_at: i64,
+}
 
 pub struct ControlPlaneState {
     pub external_url: String,
@@ -42,6 +62,8 @@ pub struct ControlPlaneState {
     pub oidc: Option<Arc<OidcClient>>,
     /// Built-in OIDC issuer used for AWS Web Identity tokens; endpoints are public.
     pub aws_oidc: Option<Arc<AwsOidcIssuer>>,
+    pub oauth2_refresh: Option<Arc<Oauth2RefreshClient>>,
+    pub oauth2_pending: tokio::sync::RwLock<HashMap<String, PendingOauth2Connect>>,
     pub profiles: Arc<ArcSwap<BTreeMap<String, Arc<ResolvedProfile>>>>,
     pub registry: ProviderRegistry,
     pub profile_write: tokio::sync::Mutex<()>,
@@ -1426,6 +1448,8 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             store: Arc::clone(&store),
             oidc,
             aws_oidc: Some(AwsOidcIssuer::new(&external_url, Arc::clone(&store))),
+            oauth2_refresh: None,
+            oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(profiles)),
             registry,
             profile_write: tokio::sync::Mutex::new(()),

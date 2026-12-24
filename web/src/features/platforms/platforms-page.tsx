@@ -7,6 +7,7 @@ import {
   ChevronsUpDown,
   CircleAlert,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -468,6 +469,114 @@ export interface SecretValueTarget {
   secretName: string
   scope: SecretScope
   configured: boolean
+}
+
+export function Oauth2ConnectPanel({
+  profileName,
+  platformId,
+  connect,
+}: {
+  profileName: string
+  platformId: string
+  connect: NonNullable<PlatformDetail["oauth2_connect"]>
+}) {
+  const { t } = useI18n()
+  const { api } = useAuth()
+  const [scopesText, setScopesText] = useState(() =>
+    connect.default_scopes.join("\n")
+  )
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    setScopesText(connect.default_scopes.join("\n"))
+  }, [platformId, connect.default_scopes])
+
+  const handleCopyCallback = async () => {
+    try {
+      await navigator.clipboard.writeText(connect.callback_url)
+      toast.success(t("platforms.oauth2CallbackCopied"))
+    } catch {
+      toast.error(connect.callback_url)
+    }
+  }
+
+  const handleConnect = async () => {
+    if (!api) return
+    const scopes = scopesText
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    setSubmitting(true)
+    try {
+      const res = await api.startPlatformOauth2(profileName, platformId, scopes)
+      window.location.assign(res.authorize_url)
+    } catch (error) {
+      toast.error(getErrorMessage(error))
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="rounded-lg border bg-card p-4 flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <KeyRound className="size-4 text-muted-foreground" />
+          <span>{t("platforms.oauth2Title")}</span>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <span className="text-xs text-muted-foreground">
+          {t("platforms.oauth2CallbackLabel")}
+        </span>
+        <div className="flex items-center gap-2">
+          <code className="flex-1 rounded-md border bg-muted/50 px-2.5 py-1.5 font-mono text-xs break-all">
+            {connect.callback_url}
+          </code>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleCopyCallback}
+          >
+            <Copy className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <span className="text-xs text-muted-foreground">
+          {t("platforms.oauth2ScopesLabel")}
+        </span>
+        <textarea
+          rows={3}
+          value={scopesText}
+          onChange={(e) => setScopesText(e.target.value)}
+          className="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        />
+      </div>
+
+      {!connect.client_credentials_ready && (
+        <p className="text-xs text-muted-foreground">
+          {t("platforms.oauth2NeedClientCreds")}
+        </p>
+      )}
+
+      <div className="flex justify-end">
+        <Button
+          type="button"
+          size="sm"
+          disabled={!connect.can_connect || submitting}
+          onClick={handleConnect}
+        >
+          <ExternalLink className="size-3.5" />
+          {submitting
+            ? t("platforms.oauth2Connecting")
+            : t("platforms.oauth2ConnectButton")}
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 export function SecretValueDialog({
@@ -2025,6 +2134,14 @@ function MountedPlatformWorkspace({
               </Alert>
             )}
 
+            {platform.oauth2_connect && (
+              <Oauth2ConnectPanel
+                profileName={profile.name}
+                platformId={platform.spec.id}
+                connect={platform.oauth2_connect}
+              />
+            )}
+
             {platform.secrets.length === 0 ||
             (platform.web_identity_role_arn &&
               platform.secrets.every((s) => !s.configured)) ? (
@@ -2540,6 +2657,28 @@ export function PlatformsPage({
       handledUnmountedRef.current = null
     }
   }, [initialPlatform])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const connected = params.get("oauth2_connected")
+    const oauthErr = params.get("oauth2_error")
+    if (!connected && !oauthErr) return
+    params.delete("oauth2_connected")
+    params.delete("oauth2_error")
+    const qs = params.toString()
+    const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`
+    window.history.replaceState(null, "", cleanUrl)
+    if (connected) {
+      toast.success(
+        t("platforms.oauth2ConnectedToast", { platform: connected })
+      )
+      setSelectedPlatformId(connected)
+      setAutoSecretsFor(connected)
+      void detailQuery.refetch()
+    } else if (oauthErr) {
+      toast.error(t("platforms.oauth2ErrorToast", { detail: oauthErr }))
+    }
+  }, [detailQuery, t])
 
   useEffect(() => {
     if (!detail || !isAdmin) return

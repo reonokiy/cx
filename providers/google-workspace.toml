@@ -16,10 +16,17 @@ GOOGLE_ACCESS_TOKEN = "{{virtual_key}}"
 [[inject]]
 id = "google-oauth2"
 mode = "oauth2_refresh"
+authorize_url = "https://accounts.google.com/o/oauth2/v2/auth"
 token_url = "https://oauth2.googleapis.com/token"
 client_id_secret = "client_id"
 client_secret_secret = "client_secret"
 secret = "refresh_token"
+oauth_default_scopes = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/calendar.readonly",
+]
+oauth_extra_auth_params = { access_type = "offline", prompt = "consent" }
 hosts = [
     "gmail.googleapis.com",
     "www.googleapis.com",

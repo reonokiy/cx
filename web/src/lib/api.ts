@@ -108,6 +108,19 @@ export interface PlatformSpec {
   allow_insecure_http: boolean
 }
 
+export interface Oauth2ConnectInfo {
+  authorize_url: string
+  callback_url: string
+  default_scopes: string[]
+  client_credentials_ready: boolean
+  can_connect: boolean
+}
+
+export interface Oauth2ConnectStartResponse {
+  authorize_url: string
+  callback_url: string
+}
+
 export interface PlatformOverview {
   id: string
   provider_id: string
@@ -119,6 +132,7 @@ export interface PlatformOverview {
   server_tunnel_hosts: string[]
   mcp_endpoints: string[]
   web_identity_role_arn?: string | null
+  oauth2_connect?: Oauth2ConnectInfo | null
   secrets: SecretSlotStatus[]
 }
 
@@ -196,6 +210,7 @@ export interface PlatformDetail {
   preset_rules: PolicyRule[]
   secret_fields: string[]
   web_identity_role_arn?: string | null
+  oauth2_connect?: Oauth2ConnectInfo | null
   secrets: SecretSlotStatus[]
 }
 
@@ -397,6 +412,11 @@ export interface CxApiClient {
   deleteMcpServer(profile: string, id: string): Promise<void>
   listAudit(params: AuditQueryParams, signal?: AbortSignal): Promise<AuditPage>
   upsertSecret(payload: UpsertSecretRequest): Promise<void>
+  startPlatformOauth2(
+    profile: string,
+    platformId: string,
+    scopes: string[]
+  ): Promise<Oauth2ConnectStartResponse>
   listVirtualKeys(profile?: string, signal?: AbortSignal): Promise<VirtualKeySummary[]>
   createVirtualKey(payload: CreateVirtualKeyRequest): Promise<CreateVirtualKeyResponse>
   revokeVirtualKey(id: string): Promise<void>
@@ -554,6 +574,14 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
         method: "POST",
         body: JSON.stringify(payload),
       }),
+    startPlatformOauth2: (profile, platformId, scopes) =>
+      request<Oauth2ConnectStartResponse>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/platforms/${encodeURIComponent(platformId)}/oauth2/start`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scopes }),
+        }
+      ),
     listVirtualKeys: (profile, signal) => {
       const qs = profile ? `?profile=${encodeURIComponent(profile)}` : ""
       return request<VirtualKeySummary[]>(`/v1/virtual-keys${qs}`, { signal })

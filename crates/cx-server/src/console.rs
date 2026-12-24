@@ -8,20 +8,23 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use cx_crypto::{generate_random_token, hash_secret_hex};
+use cx_crypto::{constant_time_eq_str, generate_random_token, hash_secret_hex};
 use cx_plugin::{
     McpAuthMode, McpServerSpec, PlatformSpec, PolicyRuleConfig, ProfileSpec, ProviderCatalogEntry,
     ProviderManifest, ProviderRegistry, ProviderSource, ResolvedMcpServer, ResolvedProfile,
     SecretBinding, SecretScope,
 };
 use cx_protocol::DefaultRouteAction;
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::controlplane::{
-    CONSOLE_OIDC_TX_COOKIE, CONSOLE_SESSION_COOKIE, ControlPlaneState, WEB_OIDC_PENDING_STATUS,
-    authenticate_request, build_cookie, check_console_csrf, extract_cookie, is_https_external_url,
+    CONSOLE_OAUTH2_TX_COOKIE, CONSOLE_OIDC_TX_COOKIE, CONSOLE_SESSION_COOKIE, ControlPlaneState,
+    PendingOauth2Connect, WEB_OIDC_PENDING_STATUS, authenticate_request, build_cookie,
+    check_console_csrf, extract_cookie, is_https_external_url,
 };
+use crate::oauth2_refresh::{Oauth2CodeExchangeRequest, build_authorize_url};
 use crate::store::{
     AuditEntry, AuditFilter, AuthPrincipal, CliLoginRecord, SecretMeta, StoreError,
     StoredCustomProvider, StoredProfile,
@@ -56,6 +59,11 @@ pub fn router() -> Router<Arc<ControlPlaneState>> {
             "/v1/console/profiles/{profile}",
             get(get_profile).put(update_profile).delete(delete_profile),
         )
+        .route(
+            "/v1/console/profiles/{profile}/platforms/{platform}/oauth2/start",
+            post(oauth2_connect_start),
+        )
+        .route("/v1/console/oauth2/callback", get(oauth2_connect_callback))
         .route(
             "/v1/console/profiles/{profile}/mcp",
             get(list_mcp_servers).post(create_mcp_server),
@@ -266,6 +274,15 @@ struct SecretSlotStatus {
 }
 
 #[derive(Serialize)]
+struct Oauth2ConnectInfo {
+    authorize_url: String,
+    callback_url: String,
+    default_scopes: Vec<String>,
+    client_credentials_ready: bool,
+    can_connect: bool,
+}
+
+#[derive(Serialize)]
 struct PlatformOverview {
     id: String,
     provider_id: String,
@@ -279,6 +296,8 @@ struct PlatformOverview {
     mcp_endpoints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_identity_role_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth2_connect: Option<Oauth2ConnectInfo>,
     secrets: Vec<SecretSlotStatus>,
 }
 
@@ -512,23 +531,33 @@ async fn context(
         let platforms = resolved
             .platforms
             .values()
-            .map(|plat| PlatformOverview {
-                id: plat.id.clone(),
-                provider_id: plat.provider_id.clone(),
-                provider_name: plat.provider_name.clone(),
-                provider_icon: plat.provider_icon.clone(),
-                preset: plat.preset.clone(),
-                custom_rule_count: plat.custom_rules.len(),
-                inject_hosts: plat.inject_hosts.clone(),
-                server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
-                mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
-                web_identity_role_arn: plat.web_identity_role_arn.clone(),
-                secrets: build_secret_statuses(
+            .map(|plat| {
+                let secrets = build_secret_statuses(
                     plat,
                     &secret_index,
                     admin,
                     can_write_personal && permitted,
-                ),
+                );
+                let oauth2_connect = build_oauth2_connect_info(
+                    plat,
+                    &secrets,
+                    &state.external_url,
+                    state.store.has_master_key(),
+                );
+                PlatformOverview {
+                    id: plat.id.clone(),
+                    provider_id: plat.provider_id.clone(),
+                    provider_name: plat.provider_name.clone(),
+                    provider_icon: plat.provider_icon.clone(),
+                    preset: plat.preset.clone(),
+                    custom_rule_count: plat.custom_rules.len(),
+                    inject_hosts: plat.inject_hosts.clone(),
+                    server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
+                    mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
+                    web_identity_role_arn: plat.web_identity_role_arn.clone(),
+                    oauth2_connect,
+                    secrets,
+                }
             })
             .collect();
 
@@ -586,6 +615,8 @@ struct PlatformDetail {
     secret_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_identity_role_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth2_connect: Option<Oauth2ConnectInfo>,
     secrets: Vec<SecretSlotStatus>,
 }
 
@@ -639,6 +670,45 @@ fn build_mcp_detail(
     }
 }
 
+fn build_oauth2_connect_info(
+    plat: &cx_plugin::ResolvedPlatform,
+    secrets: &[SecretSlotStatus],
+    external_url: &str,
+    encryption_ready: bool,
+) -> Option<Oauth2ConnectInfo> {
+    let info = plat
+        .injectors
+        .iter()
+        .find_map(|inj| inj.oauth2_refresh_info())?;
+    let authorize_url = info.authorize_url?;
+    let slot_ready = |field: &str| {
+        secrets
+            .iter()
+            .find(|s| s.slot == field)
+            .map(|s| s.configured)
+            .unwrap_or(false)
+    };
+    let client_id_ready = slot_ready(info.client_id_field);
+    let client_secret_ready = info.client_secret_field.map(slot_ready).unwrap_or(true);
+    let client_credentials_ready = client_id_ready && client_secret_ready;
+    let can_edit_refresh = secrets
+        .iter()
+        .find(|s| s.slot == info.refresh_token_field)
+        .map(|s| s.can_edit && s.source == "db")
+        .unwrap_or(false);
+    let callback_url = format!(
+        "{}/v1/console/oauth2/callback",
+        external_url.trim_end_matches('/')
+    );
+    Some(Oauth2ConnectInfo {
+        authorize_url: authorize_url.to_string(),
+        callback_url,
+        default_scopes: info.default_scopes.to_vec(),
+        client_credentials_ready,
+        can_connect: encryption_ready && can_edit_refresh && client_credentials_ready,
+    })
+}
+
 fn build_profile_detail(
     stored: StoredProfile,
     resolved: &ResolvedProfile,
@@ -646,6 +716,8 @@ fn build_profile_detail(
     admin: bool,
     permitted: bool,
     can_write_personal: bool,
+    external_url: &str,
+    encryption_ready: bool,
 ) -> ProfileDetail {
     let spec_by_id: BTreeMap<String, PlatformSpec> = stored
         .spec
@@ -659,6 +731,14 @@ fn build_profile_detail(
         .values()
         .filter_map(|plat| {
             let spec = spec_by_id.get(&plat.id)?.clone();
+            let secrets = build_secret_statuses(
+                plat,
+                secret_index,
+                admin,
+                can_write_personal && permitted,
+            );
+            let oauth2_connect =
+                build_oauth2_connect_info(plat, &secrets, external_url, encryption_ready);
             Some(PlatformDetail {
                 spec,
                 provider_name: plat.provider_name.clone(),
@@ -670,12 +750,8 @@ fn build_profile_detail(
                 preset_rules: plat.preset_rules.clone(),
                 secret_fields: plat.secret_fields.clone(),
                 web_identity_role_arn: plat.web_identity_role_arn.clone(),
-                secrets: build_secret_statuses(
-                    plat,
-                    secret_index,
-                    admin,
-                    can_write_personal && permitted,
-                ),
+                oauth2_connect,
+                secrets,
             })
         })
         .collect();
@@ -759,6 +835,8 @@ async fn get_profile(
         admin,
         permitted,
         principal.allowed_profiles.is_none(),
+        &state.external_url,
+        state.store.has_master_key(),
     )))
 }
 
@@ -1055,6 +1133,8 @@ async fn create_profile(
             true,
             permitted,
             true,
+            &state.external_url,
+            state.store.has_master_key(),
         )),
     ))
 }
@@ -1106,7 +1186,423 @@ async fn update_profile(
         true,
         permitted,
         true,
+        &state.external_url,
+        state.store.has_master_key(),
     )))
+}
+
+#[derive(Deserialize)]
+struct Oauth2ConnectStartRequest {
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Oauth2ConnectStartResponse {
+    authorize_url: String,
+    callback_url: String,
+}
+
+async fn resolve_db_secret_field(
+    state: &ControlPlaneState,
+    binding: &SecretBinding,
+    user_id: &str,
+    fallback_field: &str,
+) -> Result<String, ApiError> {
+    match binding {
+        SecretBinding::Db { scope, name, field } => {
+            let scope_str = match scope {
+                SecretScope::Shared => "shared",
+                SecretScope::Personal => "personal",
+            };
+            let owner = match scope {
+                SecretScope::Shared => None,
+                SecretScope::Personal => Some(user_id),
+            };
+            let field_name = field.as_deref().unwrap_or(fallback_field);
+            let map = state
+                .store
+                .get_encrypted_secret(name, scope_str, owner)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("secret '{name}' is not configured yet"),
+                    )
+                })?;
+            let val = map.get(field_name).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("secret field '{field_name}' is not configured in '{name}'"),
+                )
+            })?;
+            Ok(val.expose_secret().to_string())
+        }
+        SecretBinding::Env { var } => std::env::var(var).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("env secret '{var}' is not set"),
+            )
+        }),
+        SecretBinding::Inline { value } => Ok(value.clone()),
+    }
+}
+
+async fn oauth2_connect_start(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, platform_id)): Path<(String, String)>,
+    Json(req): Json<Oauth2ConnectStartRequest>,
+) -> Result<Response, ApiError> {
+    check_console_csrf(&headers)?;
+    let principal = authenticate_request(&state, &headers).await?;
+    let admin = is_admin(&state, &principal);
+
+    if !state.store.has_master_key() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "server master key (CX_MASTER_KEY) is required to store encrypted OAuth2 refresh tokens"
+                .into(),
+        ));
+    }
+
+    let resolved_map = state.profiles.load();
+    let resolved = resolved_map
+        .get(&profile_name)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("profile '{profile_name}' not found")))?;
+    let permitted = resolved.user_has_access(
+        &principal.user.id,
+        &principal.user.email,
+        &principal.user.groups,
+    ) && principal
+        .allowed_profiles
+        .as_ref()
+        .map(|set| set.contains(&profile_name))
+        .unwrap_or(true);
+    if !admin && !permitted {
+        return Err((StatusCode::FORBIDDEN, "access denied to profile".into()));
+    }
+    let plat = resolved.platforms.get(&platform_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("platform '{platform_id}' not found in profile '{profile_name}'"),
+        )
+    })?;
+    let info = plat
+        .injectors
+        .iter()
+        .find_map(|inj| inj.oauth2_refresh_info())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("platform '{platform_id}' does not use oauth2_refresh"),
+            )
+        })?;
+    let authorize_url_base = info.authorize_url.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("platform '{platform_id}' has no OAuth2 authorize_url configured"),
+        )
+    })?;
+
+    // Check permission & DB binding for storing refresh_token.
+    let refresh_binding = plat
+        .secret_bindings
+        .get(info.refresh_token_field)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("missing secret binding for '{}'", info.refresh_token_field),
+            )
+        })?;
+    let (secret_scope, secret_owner_user_id, secret_name, refresh_field) = match refresh_binding {
+        SecretBinding::Db { scope, name, field } => match scope {
+            SecretScope::Shared => {
+                if !admin {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "only admins can authorize shared OAuth2 credentials".into(),
+                    ));
+                }
+                (
+                    "shared".to_string(),
+                    None,
+                    name.clone(),
+                    field
+                        .as_deref()
+                        .unwrap_or(info.refresh_token_field)
+                        .to_string(),
+                )
+            }
+            SecretScope::Personal => {
+                if principal.allowed_profiles.is_some() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "scoped tokens cannot modify personal OAuth2 credentials".into(),
+                    ));
+                }
+                (
+                    "personal".to_string(),
+                    Some(principal.user.id.clone()),
+                    name.clone(),
+                    field
+                        .as_deref()
+                        .unwrap_or(info.refresh_token_field)
+                        .to_string(),
+                )
+            }
+        },
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "OAuth2 connect requires a DB-backed secret binding for refresh_token".into(),
+            ));
+        }
+    };
+
+    let client_id_binding = plat
+        .secret_bindings
+        .get(info.client_id_field)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("missing secret binding for '{}'", info.client_id_field),
+            )
+        })?;
+    let client_id =
+        resolve_db_secret_field(&state, client_id_binding, &principal.user.id, info.client_id_field)
+            .await?;
+
+    let client_secret = match info.client_secret_field {
+        Some(cs_field) => {
+            let cs_binding = plat.secret_bindings.get(cs_field).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("missing secret binding for '{cs_field}'"),
+                )
+            })?;
+            Some(secrecy::SecretString::from(
+                resolve_db_secret_field(&state, cs_binding, &principal.user.id, cs_field).await?,
+            ))
+        }
+        None => None,
+    };
+
+    let scopes: Vec<String> = if req.scopes.is_empty() {
+        info.default_scopes.to_vec()
+    } else {
+        req.scopes
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let callback_url = format!(
+        "{}/v1/console/oauth2/callback",
+        state.external_url.trim_end_matches('/')
+    );
+    let oauth_state = generate_random_token("cxoa2_", 24);
+    let tx_secret = generate_random_token("cxo2tx_", 32);
+    let pkce_verifier = generate_random_token("", 48);
+    let expires_in_secs = 600i64;
+    let now = Utc::now().timestamp();
+
+    let authorize_url = build_authorize_url(
+        authorize_url_base,
+        &client_id,
+        &callback_url,
+        &scopes,
+        &oauth_state,
+        &pkce_verifier,
+        info.extra_auth_params,
+    );
+
+    {
+        let mut pending = state.oauth2_pending.write().await;
+        pending.retain(|_, tx| tx.expires_at > now);
+        pending.insert(
+            oauth_state,
+            PendingOauth2Connect {
+                tx_secret_hash: hash_secret_hex(&tx_secret),
+                user_id: principal.user.id.clone(),
+                profile: profile_name,
+                platform_id,
+                secret_scope,
+                secret_owner_user_id,
+                secret_name,
+                refresh_token_field: refresh_field,
+                token_url: info.token_url.to_string(),
+                client_id,
+                client_secret,
+                redirect_uri: callback_url.clone(),
+                pkce_verifier,
+                expires_at: now + expires_in_secs,
+            },
+        );
+    }
+
+    let secure = is_https_external_url(&state.external_url);
+    let mut response = Json(Oauth2ConnectStartResponse {
+        authorize_url,
+        callback_url,
+    })
+    .into_response();
+    if let Ok(val) = HeaderValue::from_str(&build_cookie(
+        CONSOLE_OAUTH2_TX_COOKIE,
+        &tx_secret,
+        expires_in_secs,
+        secure,
+    )) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Oauth2CallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+fn oauth2_redirect(profile: Option<&str>, key: &str, value: &str, secure: bool) -> Response {
+    let encoded = crate::oauth2_refresh::percent_encode(value);
+    let target = match profile {
+        Some(p) => format!("/?{key}={encoded}#/{p}/platforms"),
+        None => format!("/?{key}={encoded}"),
+    };
+    let mut response = Redirect::to(&target).into_response();
+    if let Ok(clear) = HeaderValue::from_str(&build_cookie(CONSOLE_OAUTH2_TX_COOKIE, "", 0, secure))
+    {
+        response.headers_mut().append(header::SET_COOKIE, clear);
+    }
+    response
+}
+
+async fn oauth2_connect_callback(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<Oauth2CallbackQuery>,
+) -> Response {
+    let secure = is_https_external_url(&state.external_url);
+    let Ok(principal) = authenticate_request(&state, &headers).await else {
+        return oauth2_redirect(None, "oauth2_error", "session_expired", secure);
+    };
+    let Some(tx_cookie) = extract_cookie(&headers, CONSOLE_OAUTH2_TX_COOKIE) else {
+        return oauth2_redirect(None, "oauth2_error", "missing_tx_cookie", secure);
+    };
+    let Some(oauth_state) = query.state.as_deref().filter(|s| !s.is_empty()) else {
+        return oauth2_redirect(None, "oauth2_error", "missing_state", secure);
+    };
+
+    let tx = {
+        let mut pending = state.oauth2_pending.write().await;
+        pending.remove(oauth_state)
+    };
+    let Some(tx) = tx else {
+        return oauth2_redirect(None, "oauth2_error", "invalid_or_expired_state", secure);
+    };
+
+    if Utc::now().timestamp() > tx.expires_at
+        || !constant_time_eq_str(&hash_secret_hex(&tx_cookie), &tx.tx_secret_hash)
+        || principal.user.id != tx.user_id
+    {
+        return oauth2_redirect(
+            Some(&tx.profile),
+            "oauth2_error",
+            "state_verification_failed",
+            secure,
+        );
+    }
+
+    if let Some(err) = query.error.as_deref().filter(|s| !s.is_empty()) {
+        let detail = query
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!("{err}: {d}"))
+            .unwrap_or_else(|| err.to_string());
+        return oauth2_redirect(Some(&tx.profile), "oauth2_error", &detail, secure);
+    }
+
+    let Some(code) = query.code.as_deref().filter(|s| !s.is_empty()) else {
+        return oauth2_redirect(Some(&tx.profile), "oauth2_error", "missing_code", secure);
+    };
+
+    let Some(oauth2_client) = state.oauth2_refresh.as_ref() else {
+        return oauth2_redirect(
+            Some(&tx.profile),
+            "oauth2_error",
+            "oauth2_client_unavailable",
+            secure,
+        );
+    };
+
+    let exchanged = match oauth2_client
+        .exchange_authorization_code(&Oauth2CodeExchangeRequest {
+            token_url: &tx.token_url,
+            client_id: &tx.client_id,
+            client_secret: tx.client_secret.as_ref().map(|s| s.expose_secret()),
+            code,
+            redirect_uri: &tx.redirect_uri,
+            pkce_verifier: &tx.pkce_verifier,
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(
+                profile = %tx.profile,
+                platform = %tx.platform_id,
+                error = %err,
+                "OAuth2 authorization code exchange failed"
+            );
+            return oauth2_redirect(Some(&tx.profile), "oauth2_error", &err, secure);
+        }
+    };
+
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        tx.refresh_token_field.clone(),
+        exchanged.refresh_token.expose_secret().to_string(),
+    );
+    if let Err(err) = state
+        .store
+        .upsert_encrypted_secret(
+            &tx.secret_name,
+            &tx.secret_scope,
+            tx.secret_owner_user_id.as_deref(),
+            &fields,
+        )
+        .await
+    {
+        tracing::error!(
+            profile = %tx.profile,
+            platform = %tx.platform_id,
+            error = %err,
+            "failed persisting OAuth2 refresh_token"
+        );
+        return oauth2_redirect(
+            Some(&tx.profile),
+            "oauth2_error",
+            "failed_to_save_refresh_token",
+            secure,
+        );
+    }
+
+    oauth2_redirect(
+        Some(&tx.profile),
+        "oauth2_connected",
+        &tx.platform_id,
+        secure,
+    )
 }
 
 async fn delete_profile(
@@ -1983,6 +2479,8 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             store,
             oidc: Some(oidc),
             aws_oidc: None,
+            oauth2_refresh: None,
+            oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),
@@ -2352,6 +2850,8 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             store,
             oidc: None,
             aws_oidc: None,
+            oauth2_refresh: None,
+            oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),
