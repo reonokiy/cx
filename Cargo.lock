@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "cx-cli"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "cx-crypto"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "cx-plugin"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "cx-protocol"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "cx-server"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "cx-tunnel"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "async-trait",
  "cx-protocol",
