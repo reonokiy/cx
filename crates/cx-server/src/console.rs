@@ -528,38 +528,38 @@ async fn context(
         if !admin && !permitted {
             continue;
         }
-        let platforms = resolved
-            .platforms
-            .values()
-            .map(|plat| {
-                let secrets = build_secret_statuses(
-                    plat,
-                    &secret_index,
-                    admin,
-                    can_write_personal && permitted,
-                );
-                let oauth2_connect = build_oauth2_connect_info(
-                    plat,
-                    &secrets,
-                    &state.external_url,
-                    state.store.has_master_key(),
-                );
-                PlatformOverview {
-                    id: plat.id.clone(),
-                    provider_id: plat.provider_id.clone(),
-                    provider_name: plat.provider_name.clone(),
-                    provider_icon: plat.provider_icon.clone(),
-                    preset: plat.preset.clone(),
-                    custom_rule_count: plat.custom_rules.len(),
-                    inject_hosts: plat.inject_hosts.clone(),
-                    server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
-                    mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
-                    web_identity_role_arn: plat.web_identity_role_arn.clone(),
-                    oauth2_connect,
-                    secrets,
-                }
-            })
-            .collect();
+        let mut platforms = Vec::with_capacity(resolved.platforms.len());
+        for plat in resolved.platforms.values() {
+            let secrets = build_secret_statuses(
+                plat,
+                &secret_index,
+                admin,
+                can_write_personal && permitted,
+            );
+            let oauth2_connect = build_oauth2_connect_info(
+                plat,
+                &secrets,
+                &state.external_url,
+                state.store.has_master_key(),
+                state.store.as_ref(),
+                &principal.user.id,
+            )
+            .await;
+            platforms.push(PlatformOverview {
+                id: plat.id.clone(),
+                provider_id: plat.provider_id.clone(),
+                provider_name: plat.provider_name.clone(),
+                provider_icon: plat.provider_icon.clone(),
+                preset: plat.preset.clone(),
+                custom_rule_count: plat.custom_rules.len(),
+                inject_hosts: plat.inject_hosts.clone(),
+                server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
+                mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
+                web_identity_role_arn: plat.web_identity_role_arn.clone(),
+                oauth2_connect,
+                secrets,
+            });
+        }
 
         let mcp_servers = resolved
             .mcp_servers
@@ -670,11 +670,22 @@ fn build_mcp_detail(
     }
 }
 
-fn build_oauth2_connect_info(
+fn oauth2_scopes_setting_key(
+    secret_scope: &str,
+    owner_user_id: Option<&str>,
+    secret_name: &str,
+) -> String {
+    let owner = owner_user_id.unwrap_or("_shared");
+    format!("oauth2_scopes:{secret_scope}:{owner}:{secret_name}")
+}
+
+async fn build_oauth2_connect_info(
     plat: &cx_plugin::ResolvedPlatform,
     secrets: &[SecretSlotStatus],
     external_url: &str,
     encryption_ready: bool,
+    store: &dyn crate::store::ServerStore,
+    user_id: &str,
 ) -> Option<Oauth2ConnectInfo> {
     let info = plat
         .injectors
@@ -700,16 +711,32 @@ fn build_oauth2_connect_info(
         "{}/v1/console/oauth2/callback",
         external_url.trim_end_matches('/')
     );
+    let mut effective_scopes = info.default_scopes.to_vec();
+    if let Some(SecretBinding::Db { scope, name, .. }) =
+        plat.secret_bindings.get(info.refresh_token_field)
+    {
+        let (scope_str, owner) = match scope {
+            SecretScope::Shared => ("shared", None),
+            SecretScope::Personal => ("personal", Some(user_id)),
+        };
+        let key = oauth2_scopes_setting_key(scope_str, owner, name);
+        if let Ok(Some(raw)) = store.get_setting(&key).await
+            && let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw)
+            && !saved.is_empty()
+        {
+            effective_scopes = saved;
+        }
+    }
     Some(Oauth2ConnectInfo {
         authorize_url: authorize_url.to_string(),
         callback_url,
-        default_scopes: info.default_scopes.to_vec(),
+        default_scopes: effective_scopes,
         client_credentials_ready,
         can_connect: encryption_ready && can_edit_refresh && client_credentials_ready,
     })
 }
 
-fn build_profile_detail(
+async fn build_profile_detail(
     stored: StoredProfile,
     resolved: &ResolvedProfile,
     secret_index: &SecretIndex,
@@ -718,6 +745,8 @@ fn build_profile_detail(
     can_write_personal: bool,
     external_url: &str,
     encryption_ready: bool,
+    store: &dyn crate::store::ServerStore,
+    user_id: &str,
 ) -> ProfileDetail {
     let spec_by_id: BTreeMap<String, PlatformSpec> = stored
         .spec
@@ -726,35 +755,41 @@ fn build_profile_detail(
         .map(|p| (p.id.clone(), p))
         .collect();
 
-    let platforms = resolved
-        .platforms
-        .values()
-        .filter_map(|plat| {
-            let spec = spec_by_id.get(&plat.id)?.clone();
-            let secrets = build_secret_statuses(
-                plat,
-                secret_index,
-                admin,
-                can_write_personal && permitted,
-            );
-            let oauth2_connect =
-                build_oauth2_connect_info(plat, &secrets, external_url, encryption_ready);
-            Some(PlatformDetail {
-                spec,
-                provider_name: plat.provider_name.clone(),
-                provider_icon: plat.provider_icon.clone(),
-                available_inject_hosts: plat.available_inject_hosts.clone(),
-                inject_hosts: plat.inject_hosts.clone(),
-                server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
-                mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
-                preset_rules: plat.preset_rules.clone(),
-                secret_fields: plat.secret_fields.clone(),
-                web_identity_role_arn: plat.web_identity_role_arn.clone(),
-                oauth2_connect,
-                secrets,
-            })
-        })
-        .collect();
+    let mut platforms = Vec::new();
+    for plat in resolved.platforms.values() {
+        let Some(spec) = spec_by_id.get(&plat.id).cloned() else {
+            continue;
+        };
+        let secrets = build_secret_statuses(
+            plat,
+            secret_index,
+            admin,
+            can_write_personal && permitted,
+        );
+        let oauth2_connect = build_oauth2_connect_info(
+            plat,
+            &secrets,
+            external_url,
+            encryption_ready,
+            store,
+            user_id,
+        )
+        .await;
+        platforms.push(PlatformDetail {
+            spec,
+            provider_name: plat.provider_name.clone(),
+            provider_icon: plat.provider_icon.clone(),
+            available_inject_hosts: plat.available_inject_hosts.clone(),
+            inject_hosts: plat.inject_hosts.clone(),
+            server_tunnel_hosts: plat.server_tunnel_hosts.clone(),
+            mcp_endpoints: plat.mcp_endpoints.iter().map(|m| m.url.clone()).collect(),
+            preset_rules: plat.preset_rules.clone(),
+            secret_fields: plat.secret_fields.clone(),
+            web_identity_role_arn: plat.web_identity_role_arn.clone(),
+            oauth2_connect,
+            secrets,
+        });
+    }
 
     let mcp_servers = resolved
         .mcp_servers
@@ -828,16 +863,21 @@ async fn get_profile(
         .map(|m| ((m.scope, m.name), (m.updated_at, m.fields)))
         .collect();
 
-    Ok(Json(build_profile_detail(
-        stored,
-        &resolved,
-        &secret_index,
-        admin,
-        permitted,
-        principal.allowed_profiles.is_none(),
-        &state.external_url,
-        state.store.has_master_key(),
-    )))
+    Ok(Json(
+        build_profile_detail(
+            stored,
+            &resolved,
+            &secret_index,
+            admin,
+            permitted,
+            principal.allowed_profiles.is_none(),
+            &state.external_url,
+            state.store.has_master_key(),
+            state.store.as_ref(),
+            &principal.user.id,
+        )
+        .await,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1126,16 +1166,21 @@ async fn create_profile(
 
     Ok((
         StatusCode::CREATED,
-        Json(build_profile_detail(
-            stored,
-            &resolved_arc,
-            &secret_index,
-            true,
-            permitted,
-            true,
-            &state.external_url,
-            state.store.has_master_key(),
-        )),
+        Json(
+            build_profile_detail(
+                stored,
+                &resolved_arc,
+                &secret_index,
+                true,
+                permitted,
+                true,
+                &state.external_url,
+                state.store.has_master_key(),
+                state.store.as_ref(),
+                &principal.user.id,
+            )
+            .await,
+        ),
     ))
 }
 
@@ -1179,16 +1224,21 @@ async fn update_profile(
     let secret_index = load_secret_index(&state, &uid).await?;
     let permitted = resolved_arc.user_has_access(&uid, &actor, &groups);
 
-    Ok(Json(build_profile_detail(
-        stored,
-        &resolved_arc,
-        &secret_index,
-        true,
-        permitted,
-        true,
-        &state.external_url,
-        state.store.has_master_key(),
-    )))
+    Ok(Json(
+        build_profile_detail(
+            stored,
+            &resolved_arc,
+            &secret_index,
+            true,
+            permitted,
+            true,
+            &state.external_url,
+            state.store.has_master_key(),
+            state.store.as_ref(),
+            &principal.user.id,
+        )
+        .await,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1438,6 +1488,7 @@ async fn oauth2_connect_start(
                 client_secret,
                 redirect_uri: callback_url.clone(),
                 pkce_verifier,
+                requested_scopes: scopes,
                 expires_at: now + expires_in_secs,
             },
         );
@@ -1600,6 +1651,29 @@ async fn oauth2_connect_callback(
             "failed_to_save_refresh_token",
             secure,
         );
+    }
+
+    let scopes_to_save = if !exchanged.granted_scopes.is_empty() {
+        exchanged.granted_scopes
+    } else {
+        tx.requested_scopes
+    };
+    if !scopes_to_save.is_empty()
+        && let Ok(serialized) = serde_json::to_string(&scopes_to_save)
+    {
+        let key = oauth2_scopes_setting_key(
+            &tx.secret_scope,
+            tx.secret_owner_user_id.as_deref(),
+            &tx.secret_name,
+        );
+        if let Err(err) = state.store.set_setting(&key, &serialized).await {
+            tracing::warn!(
+                profile = %tx.profile,
+                platform = %tx.platform_id,
+                error = %err,
+                "failed persisting granted OAuth2 scopes"
+            );
+        }
     }
 
     oauth2_redirect(

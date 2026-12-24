@@ -340,6 +340,8 @@ pub trait ServerStore: Send + Sync {
     async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError>;
     /// Atomically initializes `key` with `initial` when absent and returns the stored value.
     async fn get_or_init_setting(&self, key: &str, initial: &str) -> Result<String, StoreError>;
+    /// Upserts a persistent server setting (encrypted when master key is configured).
+    async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1696,6 +1698,21 @@ impl ServerStore for PostgresStore {
         let raw: String = row.get("value");
         decode_setting(self.cipher.as_ref(), &raw)
     }
+
+    async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let encoded = encode_setting(self.cipher.as_ref(), value)?;
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO server_settings (key, value, updated_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(key)
+        .bind(&encoded)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 // ============================ IN-MEMORY STORE (FOR UNIT/OFFLINE TESTS ONLY) ============================
@@ -2424,6 +2441,13 @@ impl ServerStore for MemoryStore {
                 .clone()
         };
         decode_setting(self.cipher.as_ref(), &raw)
+    }
+
+    async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let encoded = encode_setting(self.cipher.as_ref(), value)?;
+        let mut st = self.inner.lock().unwrap();
+        st.settings.insert(key.to_string(), encoded);
+        Ok(())
     }
 }
 

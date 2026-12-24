@@ -47,6 +47,7 @@ pub struct PendingOauth2Connect {
     pub client_secret: Option<secrecy::SecretString>,
     pub redirect_uri: String,
     pub pkce_verifier: String,
+    pub requested_scopes: Vec<String>,
     pub expires_at: i64,
 }
 

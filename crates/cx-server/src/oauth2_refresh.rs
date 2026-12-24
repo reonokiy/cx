@@ -66,6 +66,7 @@ pub struct Oauth2CodeExchangeRequest<'a> {
 #[derive(Debug)]
 pub struct Oauth2CodeExchangeResult {
     pub refresh_token: SecretString,
+    pub granted_scopes: Vec<String>,
 }
 
 pub fn build_authorize_url(
@@ -205,8 +206,20 @@ impl Oauth2RefreshClient {
                     .to_string(),
             );
         };
+        let granted_scopes: Vec<String> = parsed_resp
+            .scope
+            .as_deref()
+            .map(|s| {
+                s.split_whitespace()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Oauth2CodeExchangeResult {
             refresh_token: SecretString::from(refresh_token),
+            granted_scopes,
         })
     }
 
@@ -335,6 +348,8 @@ struct Oauth2TokenResponse {
 struct Oauth2CodeTokenResponse {
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
