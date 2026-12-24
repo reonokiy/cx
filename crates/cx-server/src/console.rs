@@ -1492,7 +1492,12 @@ async fn oauth2_connect_callback(
     Query(query): Query<Oauth2CallbackQuery>,
 ) -> Response {
     let secure = is_https_external_url(&state.external_url);
-    let Ok(principal) = authenticate_request(&state, &headers).await else {
+    // Browser top-level OAuth2 redirects do not send `X-CX-Console: 1` (and carry
+    // `Sec-Fetch-Site: cross-site`); CSRF is enforced via `state` + `cx_oauth2_tx` cookie.
+    let Some(session_cookie) = extract_cookie(&headers, CONSOLE_SESSION_COOKIE) else {
+        return oauth2_redirect(None, "oauth2_error", "session_expired", secure);
+    };
+    let Ok(Some(principal)) = state.store.verify_access_token(&session_cookie).await else {
         return oauth2_redirect(None, "oauth2_error", "session_expired", secure);
     };
     let Some(tx_cookie) = extract_cookie(&headers, CONSOLE_OAUTH2_TX_COOKIE) else {
