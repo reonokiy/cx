@@ -15,14 +15,14 @@ use tracing::info;
 
 use crate::injector::{
     AuthInjector, AwsSigV4Injector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
-    QueryParamInjector,
+    Oauth2RefreshInjector, QueryParamInjector,
 };
 use crate::manifest::{
-    BUILTIN_AWS_TOML, BUILTIN_S3_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
-    BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML, BUILTIN_OPENAI_TOML, FileRuleTemplate,
-    InjectMode, InjectRuleConfig, McpAuthMode, McpEndpointTemplate, McpServerSpec,
-    PolicyRuleConfig, ProviderManifest, build_mcp_preset_rules, render_client_template,
-    render_params,
+    BUILTIN_AWS_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
+    BUILTIN_GOOGLE_WORKSPACE_TOML, BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML,
+    BUILTIN_OPENAI_TOML, BUILTIN_S3_TOML, FileRuleTemplate, InjectMode, InjectRuleConfig,
+    McpAuthMode, McpEndpointTemplate, McpServerSpec, PolicyRuleConfig, ProviderManifest,
+    build_mcp_preset_rules, render_client_template, render_params,
 };
 use crate::mcp::{is_valid_mcp_alias, parse_mcp_endpoint_url};
 use crate::policy::{CompiledPolicy, PolicyCompileError};
@@ -801,7 +801,9 @@ impl ProviderRegistry {
                     )));
                 }
             }
-            if inj.mode != InjectMode::AwsSigv4 && inj.secret.trim().is_empty() {
+            if !matches!(inj.mode, InjectMode::AwsSigv4 | InjectMode::Oauth2Refresh)
+                && inj.secret.trim().is_empty()
+            {
                 return Err(PluginError::InvalidManifest(format!(
                     "invalid secret field name '{}' on injector '{inj_id}'",
                     inj.secret
@@ -809,6 +811,7 @@ impl ProviderRegistry {
             }
             validate_inject_role_arn(inj, &host_rule_params, &inj_id)?;
             validate_inject_query_param(inj, &host_rule_params, &inj_id)?;
+            validate_inject_oauth2_refresh(inj, &host_rule_params, &inj_id)?;
 
             if let Some(scheme) = &inj.inject_scheme
                 && has_newline_or_nul(&render_params(scheme, &host_rule_params))
@@ -1742,6 +1745,7 @@ impl ProviderRegistry {
                 ("builtin:generic-http.toml", BUILTIN_GENERIC_HTTP_TOML),
                 ("builtin:aws.toml", BUILTIN_AWS_TOML),
                 ("builtin:s3.toml", BUILTIN_S3_TOML),
+                ("builtin:google-workspace.toml", BUILTIN_GOOGLE_WORKSPACE_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
                 base.insert(m.id.clone(), (m, ProviderSource::Builtin));
@@ -2113,6 +2117,62 @@ fn validate_query_param_name(name: &str, inj_id: &str) -> Result<(), PluginError
     Ok(())
 }
 
+/// Validate `token_url`, `client_id_secret`, `client_secret_secret`, and `oauth_scope`
+/// on an injector rule: required/valid for `mode = "oauth2_refresh"`, disallowed on other modes.
+fn validate_inject_oauth2_refresh(
+    inj: &InjectRuleConfig,
+    params: &BTreeMap<String, String>,
+    inj_id: &str,
+) -> Result<(), PluginError> {
+    if inj.mode != InjectMode::Oauth2Refresh {
+        if inj.token_url.is_some()
+            || inj.client_id_secret.is_some()
+            || inj.client_secret_secret.is_some()
+            || inj.oauth_scope.is_some()
+        {
+            return Err(PluginError::InvalidManifest(format!(
+                "token_url/client_id_secret/client_secret_secret/oauth_scope are only supported on oauth2_refresh injector '{inj_id}'"
+            )));
+        }
+        return Ok(());
+    }
+    let Some(raw_url) = inj.token_url.as_deref() else {
+        return Err(PluginError::InvalidManifest(format!(
+            "oauth2_refresh injector '{inj_id}' requires a non-empty `token_url`"
+        )));
+    };
+    let rendered = render_params(raw_url, params);
+    validate_oauth2_token_url(&rendered, inj_id)?;
+    if let Some(scope) = &inj.oauth_scope {
+        let rendered_scope = render_params(scope, params);
+        if has_newline_or_nul(&rendered_scope) {
+            return Err(PluginError::InvalidManifest(format!(
+                "oauth_scope on '{inj_id}' contains control characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_oauth2_token_url(url: &str, inj_id: &str) -> Result<(), PluginError> {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(PluginError::InvalidManifest(format!(
+            "oauth2_refresh injector '{inj_id}' token_url must start with https:// (got '{url}')"
+        )));
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty()
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "invalid oauth2_refresh token_url '{url}' on injector '{inj_id}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an AWS IAM role ARN (`arn:<partition>:iam::<account>:role/<name>`).
 pub fn is_valid_aws_role_arn(arn: &str) -> bool {
     if arn.is_empty() || arn.len() > 2048 || arn.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -2330,7 +2390,9 @@ fn build_injector(
     let header = render_params(&cfg.header, params);
     validate_http_header_name(&header)?;
 
-    if cfg.mode != InjectMode::AwsSigv4 && cfg.secret.trim().is_empty() {
+    if !matches!(cfg.mode, InjectMode::AwsSigv4 | InjectMode::Oauth2Refresh)
+        && cfg.secret.trim().is_empty()
+    {
         return Err(PluginError::InvalidManifest(format!(
             "injector '{id}' requires a non-empty `secret` field"
         )));
@@ -2446,6 +2508,46 @@ fn build_injector(
                 schemes,
                 query_param,
                 secret_field: cfg.secret.clone(),
+            }))
+        }
+        InjectMode::Oauth2Refresh => {
+            let raw_url = cfg.token_url.as_deref().ok_or_else(|| {
+                PluginError::InvalidManifest(format!(
+                    "oauth2_refresh injector '{id}' requires a non-empty `token_url` field"
+                ))
+            })?;
+            let token_url = render_params(raw_url, params).trim().to_string();
+            validate_oauth2_token_url(&token_url, &id)?;
+            let scope = cfg
+                .oauth_scope
+                .as_deref()
+                .map(|s| render_params(s, params))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let access_token_field = format!("__oauth2_access_token:{id}");
+            Ok(Arc::new(Oauth2RefreshInjector {
+                inner: BearerHeaderInjector {
+                    id: id.clone(),
+                    hosts,
+                    schemes,
+                    header,
+                    match_schemes: cfg
+                        .accept_schemes
+                        .iter()
+                        .map(|s| render_params(s, params))
+                        .collect(),
+                    inject_scheme: cfg
+                        .inject_scheme
+                        .as_deref()
+                        .map(|s| render_params(s, params))
+                        .unwrap_or_else(|| "Bearer".to_string()),
+                    secret_field: access_token_field,
+                },
+                token_url,
+                client_id_field: cfg.effective_client_id_field(),
+                client_secret_field: cfg.effective_client_secret_field(),
+                refresh_token_field: cfg.effective_secret_field(),
+                scope,
             }))
         }
     }
@@ -3945,7 +4047,7 @@ paths = ["/**"]
 
         // reload() preserves custom providers
         let count = reg.reload().unwrap();
-        assert_eq!(count, 10); // 8 builtins + file-svc + custom-git
+        assert_eq!(count, 11); // 9 builtins + file-svc + custom-git
         assert!(
             reg.list_provider_catalog()
                 .iter()
@@ -4806,5 +4908,115 @@ paths = ["/AccountManagement/FlexWebService/**"]
         // Manifest validation: query_param on non-query mode rejected.
         let wrong_mode_toml = toml.replace("mode = \"query\"", "mode = \"header\"");
         assert!(reg.validate_custom_manifest(&wrong_mode_toml).is_err());
+    }
+
+    #[tokio::test]
+    async fn google_workspace_provider_resolves_oauth2_refresh_and_readonly_policy() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let entry = reg
+            .list_provider_catalog()
+            .into_iter()
+            .find(|p| p.id == "google-workspace")
+            .expect("built-in google-workspace provider");
+        assert_eq!(entry.icon.as_deref(), Some("google"));
+        assert!(entry.secret_fields.contains(&"client_id".to_string()));
+        assert!(entry.secret_fields.contains(&"client_secret".to_string()));
+        assert!(entry.secret_fields.contains(&"refresh_token".to_string()));
+
+        let profile_spec = ProfileSpec {
+            name: "gws-dev".into(),
+            description: String::new(),
+            allowed_groups: vec![],
+            allowed_users: vec![],
+            deny_hosts: vec![],
+            fallback: DefaultRouteAction::ClientPassthrough,
+            platforms: vec![PlatformSpec {
+                id: "google-workspace".into(),
+                provider_id: "google-workspace".into(),
+                preset: Some("readonly".into()),
+                params: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                virtual_key_override: None,
+                rules: vec![],
+                routing: Default::default(),
+                allow_insecure_http: false,
+            }],
+            mcp_servers: vec![],
+        };
+        let resolved = reg.resolve_profile(&profile_spec).unwrap();
+        let p = &resolved.platforms["google-workspace"];
+        assert!(p.inject_hosts.contains(&"gmail.googleapis.com".to_string()));
+        assert!(p.inject_hosts.contains(&"www.googleapis.com".to_string()));
+        assert_eq!(p.injectors.len(), 1);
+        let info = p.injectors[0]
+            .oauth2_refresh_info()
+            .expect("oauth2_refresh_info");
+        assert_eq!(info.token_url, "https://oauth2.googleapis.com/token");
+        assert_eq!(info.client_id_field, "client_id");
+        assert_eq!(info.client_secret_field, Some("client_secret"));
+        assert_eq!(info.refresh_token_field, "refresh_token");
+
+        // Readonly preset allows GET on Gmail & Drive/Calendar, blocks POST send/delete.
+        assert_eq!(
+            p.policy.evaluate("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages"),
+            crate::policy::PolicyDecision::Allow
+        );
+        assert!(matches!(
+            p.policy.evaluate("POST", "gmail.googleapis.com", "/gmail/v1/users/me/messages/send"),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+
+        // Virtual key injects GOOGLE_WORKSPACE_CLI_TOKEN & GOOGLE_ACCESS_TOKEN.
+        let vks = resolved.generate_ephemeral_virtual_keys();
+        let vk = &vks["google-workspace"];
+        assert!(vk.starts_with("ya29.cx_"));
+        let launch = resolved.build_client_launch_spec(&vks);
+        assert_eq!(launch.env_inject["GOOGLE_WORKSPACE_CLI_TOKEN"], *vk);
+        assert_eq!(launch.env_inject["GOOGLE_ACCESS_TOKEN"], *vk);
+
+        // Injector replaces virtual Bearer token with resolved access_token slot.
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            info.access_token_field.to_string(),
+            SecretString::from("ya29.real-access-token".to_string()),
+        );
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &[cx_crypto::hash_secret_hex(vk)],
+            body_sha256: None,
+        };
+        let mut req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "gmail.googleapis.com".into(),
+            port: 443,
+            path_and_query: "/gmail/v1/users/me/profile".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {vk}").into_bytes())],
+        };
+        let out = p.injectors[0]
+            .inject(&mut req, &ctx, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(out, InjectionOutcome::Injected);
+        assert_eq!(req.headers[0].1, b"Bearer ya29.real-access-token");
+
+        // Manifest validation rejects non-HTTPS token_url.
+        let bad_toml = r#"
+id = "bad-oauth"
+[virtual_key]
+format = "random"
+prefix = "cx_"
+length = 16
+[[inject]]
+id = "o"
+mode = "oauth2_refresh"
+token_url = "http://oauth2.example.com/token"
+hosts = ["api.example.com"]
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET"]
+hosts = ["api.example.com"]
+paths = ["/**"]
+"#;
+        assert!(reg.validate_custom_manifest(bad_toml).is_err());
     }
 }

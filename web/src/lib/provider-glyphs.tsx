@@ -210,6 +210,24 @@ function AwsSvg({
   )
 }
 
+function GoogleSvg({
+  className,
+  "aria-hidden": ariaHidden = true,
+  ...props
+}: GlyphSvgProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden={ariaHidden}
+      className={className}
+      {...props}
+    >
+      <path d="M21.35 11.1h-9.18v2.73h5.51c-.24 1.27-.98 2.35-2.09 3.07v2.55h3.38c1.98-1.82 3.12-4.51 3.12-7.68 0-.62-.06-1.22-.16-1.8l-.58.13ZM12.17 22c2.82 0 5.19-.94 6.92-2.55l-3.38-2.55c-.94.63-2.14 1-3.54 1-2.72 0-5.02-1.84-5.85-4.31H2.83v2.63A10.45 10.45 0 0 0 12.17 22ZM6.32 13.59a6.27 6.27 0 0 1 0-4.01V6.95H2.83a10.46 10.46 0 0 0 0 9.27l3.49-2.63ZM12.17 5.27c1.53 0 2.91.53 3.99 1.56l2.99-2.99C17.35 2.17 14.99 1.17 12.17 1.17a10.45 10.45 0 0 0-9.34 5.78l3.49 2.63c.83-2.47 3.13-4.31 5.85-4.31Z" />
+    </svg>
+  )
+}
+
 const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   github: GitHubSvg,
   openai: OpenAISvg,
@@ -231,7 +249,8 @@ const NAMED_ICONS: Record<string, ComponentType<GlyphSvgProps>> = {
   aws: AwsSvg,
   s3: AwsSvg,
   azure: Cloud,
-  google: Cloud,
+  google: GoogleSvg,
+  "google-workspace": GoogleSvg,
   database: Database,
   shield: Shield,
   webhook: Webhook,

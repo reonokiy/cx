@@ -1,0 +1,71 @@
+id = "google-workspace"
+name = "Google Workspace"
+icon = "google"
+version = "1.0.0"
+description = "Google Workspace APIs — Gmail, Drive, Calendar, Docs, Sheets, Slides, Tasks, Contacts (gws CLI / SDK / curl via OAuth2 refresh_token)"
+
+[virtual_key]
+format = "random"
+prefix = "ya29.cx_"
+length = 32
+
+[env]
+GOOGLE_WORKSPACE_CLI_TOKEN = "{{virtual_key}}"
+GOOGLE_ACCESS_TOKEN = "{{virtual_key}}"
+
+[[inject]]
+id = "google-oauth2"
+mode = "oauth2_refresh"
+token_url = "https://oauth2.googleapis.com/token"
+client_id_secret = "client_id"
+client_secret_secret = "client_secret"
+secret = "refresh_token"
+hosts = [
+    "gmail.googleapis.com",
+    "www.googleapis.com",
+    "drive.googleapis.com",
+    "calendar.googleapis.com",
+    "docs.googleapis.com",
+    "sheets.googleapis.com",
+    "slides.googleapis.com",
+    "tasks.googleapis.com",
+    "people.googleapis.com",
+    "forms.googleapis.com",
+    "chat.googleapis.com",
+]
+
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = [
+    "gmail.googleapis.com",
+    "www.googleapis.com",
+    "drive.googleapis.com",
+    "calendar.googleapis.com",
+    "docs.googleapis.com",
+    "sheets.googleapis.com",
+    "slides.googleapis.com",
+    "tasks.googleapis.com",
+    "people.googleapis.com",
+    "forms.googleapis.com",
+    "chat.googleapis.com",
+]
+paths = ["/**"]
+
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = [
+    "gmail.googleapis.com",
+    "www.googleapis.com",
+    "drive.googleapis.com",
+    "calendar.googleapis.com",
+    "docs.googleapis.com",
+    "sheets.googleapis.com",
+    "slides.googleapis.com",
+    "tasks.googleapis.com",
+    "people.googleapis.com",
+    "forms.googleapis.com",
+    "chat.googleapis.com",
+]
+paths = ["/**"]

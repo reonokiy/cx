@@ -12,6 +12,8 @@ pub const BUILTIN_MCP_HTTP_TOML: &str = include_str!("../../../providers/mcp-htt
 pub const BUILTIN_GENERIC_HTTP_TOML: &str = include_str!("../../../providers/generic-http.toml");
 pub const BUILTIN_AWS_TOML: &str = include_str!("../../../providers/aws.toml");
 pub const BUILTIN_S3_TOML: &str = include_str!("../../../providers/s3.toml");
+pub const BUILTIN_GOOGLE_WORKSPACE_TOML: &str =
+    include_str!("../../../providers/google-workspace.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +212,7 @@ pub enum InjectMode {
     Header,
     Query,
     AwsSigv4,
+    Oauth2Refresh,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,13 +263,30 @@ pub struct InjectRuleConfig {
     /// via OIDC `AssumeRoleWithWebIdentity` instead of static AK/SK secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_arn: Option<String>,
+    /// `oauth2_refresh`: HTTPS OAuth2 token endpoint URL (e.g. `https://oauth2.googleapis.com/token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    /// `oauth2_refresh`: secret field holding the OAuth2 `client_id` (default `client_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_secret: Option<String>,
+    /// `oauth2_refresh`: optional secret field holding the OAuth2 `client_secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_secret: Option<String>,
+    /// `oauth2_refresh`: optional space-separated OAuth2 `scope` parameter sent on refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
 }
 
 impl InjectRuleConfig {
-    /// Effective secret field holding the primary secret (secret access key for SigV4).
+    /// Effective secret field holding the primary secret
+    /// (`secret_access_key` for `aws_sigv4`, `refresh_token` for `oauth2_refresh`).
     pub fn effective_secret_field(&self) -> String {
-        if self.secret.trim().is_empty() && self.mode == InjectMode::AwsSigv4 {
-            "secret_access_key".to_string()
+        if self.secret.trim().is_empty() {
+            match self.mode {
+                InjectMode::AwsSigv4 => "secret_access_key".to_string(),
+                InjectMode::Oauth2Refresh => "refresh_token".to_string(),
+                _ => self.secret.clone(),
+            }
         } else {
             self.secret.clone()
         }
@@ -282,6 +302,25 @@ impl InjectRuleConfig {
             .to_string()
     }
 
+    /// Effective client-id secret field for `oauth2_refresh`.
+    pub fn effective_client_id_field(&self) -> String {
+        self.client_id_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("client_id")
+            .to_string()
+    }
+
+    /// Effective optional client-secret field for `oauth2_refresh`.
+    pub fn effective_client_secret_field(&self) -> Option<String> {
+        self.client_secret_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
     /// Secret fields that MUST be resolvable for this injector.
     pub fn required_secret_fields(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -291,6 +330,18 @@ impl InjectRuleConfig {
                 let sec = self.effective_secret_field();
                 if !out.contains(&sec) {
                     out.push(sec);
+                }
+            }
+            InjectMode::Oauth2Refresh => {
+                out.push(self.effective_client_id_field());
+                if let Some(cs) = self.effective_client_secret_field()
+                    && !out.contains(&cs)
+                {
+                    out.push(cs);
+                }
+                let rt = self.effective_secret_field();
+                if !out.contains(&rt) {
+                    out.push(rt);
                 }
             }
             _ => {

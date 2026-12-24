@@ -310,6 +310,34 @@ cx exec -p dev -- aws s3 ls s3://my-bucket/
 
 > 默认情况下 `cx` 会隔离宿主机的 `~/.aws` 配置（避免真实密钥泄露进沙箱）；若确需读取宿主 AWS 配置/Profile，请显式设置 `CX_ALLOW_HOST_AWS_CONFIG=1`。
 
+### 10. Google Workspace（Gmail / Drive / Calendar / Docs / Sheets，OAuth2 自动刷新）
+
+内置 `google-workspace` Provider 基于通用 `mode = "oauth2_refresh"` 注入模式：服务端加密保存 OAuth2 的 `client_id`、`client_secret` 和 `refresh_token`，请求到达时自动向 `https://oauth2.googleapis.com/token` 换取并缓存短期 `access_token`（过期前自动续期），以 `Authorization: Bearer` 注入上游请求，并自动从响应中擦除真实令牌。
+
+客户端只持有虚拟占位密钥 `GOOGLE_WORKSPACE_CLI_TOKEN`（直接兼容 Google 官方 [`gws` CLI](https://github.com/googleworkspace/cli) 及 `gws mcp`）与 `GOOGLE_ACCESS_TOKEN`（便于 `curl` / SDK 使用）：
+
+```bash
+# 挂载 Google Workspace（readonly 仅允许 GET/HEAD 读操作；full 允许读写）
+cx platform add google-workspace -p default --preset readonly
+
+# 写入多字段加密凭据（client_id / client_secret / refresh_token）
+cx secret set default/google-workspace --scope shared \
+  --field client_id=... \
+  --field client_secret=... \
+  --field refresh_token=...
+
+# 可选：用 L7 规则按服务/路径进一步收窄（例如仅允许读 Gmail 和读写 Calendar）
+cx rule add -p default --platform google-workspace --effect allow \
+  --methods GET --hosts gmail.googleapis.com --paths "/gmail/v1/users/me/**"
+cx rule add -p default --platform google-workspace --effect allow \
+  --methods GET,POST,PATCH,DELETE --hosts www.googleapis.com --paths "/calendar/v3/**"
+
+# 无密钥直接调用 gws / curl
+cx exec -p default -- gws gmail users messages list --params '{"userId":"me","maxResults":5}'
+cx exec -p default -- gws drive files list --params '{"pageSize":10}'
+cx exec -p default -- gws calendar events list --params '{"calendarId":"primary","maxResults":5}'
+```
+
 ## Server Deployment (Docker / GHCR)
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every `v*` release:

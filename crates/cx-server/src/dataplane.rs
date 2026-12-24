@@ -22,11 +22,12 @@ use hyper_util::rt::TokioIo;
 use quinn::{RecvStream, SendStream};
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::aws_oidc::{AwsStsClient, StsWebIdentityRequest};
+use crate::oauth2_refresh::{Oauth2RefreshClient, Oauth2RefreshRequest};
 use crate::scrubber::{scrub_bytes, scrub_headers};
 use crate::ssrf::{SsrfPolicy, ssrf_safe_connect};
 use crate::store::{AuditEvent, ServerStore};
@@ -62,6 +63,7 @@ pub struct DataPlaneHandler {
     pub ssrf_policy: Arc<SsrfPolicy>,
     pub upstream_tls: TlsConnector,
     pub aws_sts: Arc<AwsStsClient>,
+    pub oauth2_refresh: Arc<Oauth2RefreshClient>,
 }
 
 impl DataPlaneHandler {
@@ -610,6 +612,117 @@ impl TunnelHandler for DataPlaneHandler {
                             .await;
                             let _ =
                                 write_l7_error(&mut send, 502, "AWS_WEB_IDENTITY_FAILED", &msg)
+                                    .await;
+                            return;
+                        }
+                    }
+                }
+
+                for inj in &matching_injectors {
+                    let Some(info) = inj.oauth2_refresh_info() else {
+                        continue;
+                    };
+                    let Some(client_id) = secret_map.get(info.client_id_field) else {
+                        let msg = format!(
+                            "missing required OAuth2 secret field '{}'",
+                            info.client_id_field
+                        );
+                        self.record_l7_audit(
+                            &session,
+                            owner.id,
+                            &meta,
+                            mcp_audit.as_ref(),
+                            effective_route_tier,
+                            Some(502),
+                            "deny",
+                            Some(msg.clone()),
+                            started,
+                        )
+                        .await;
+                        let _ = write_l7_error(&mut send, 502, "SECRET_UNAVAILABLE", &msg).await;
+                        return;
+                    };
+                    let client_secret = match info.client_secret_field {
+                        Some(field) => match secret_map.get(field) {
+                            Some(val) => Some(val.expose_secret().to_string()),
+                            None => {
+                                let msg =
+                                    format!("missing required OAuth2 secret field '{field}'");
+                                self.record_l7_audit(
+                                    &session,
+                                    owner.id,
+                                    &meta,
+                                    mcp_audit.as_ref(),
+                                    effective_route_tier,
+                                    Some(502),
+                                    "deny",
+                                    Some(msg.clone()),
+                                    started,
+                                )
+                                .await;
+                                let _ =
+                                    write_l7_error(&mut send, 502, "SECRET_UNAVAILABLE", &msg)
+                                        .await;
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let Some(refresh_token) = secret_map.get(info.refresh_token_field) else {
+                        let msg = format!(
+                            "missing required OAuth2 secret field '{}'",
+                            info.refresh_token_field
+                        );
+                        self.record_l7_audit(
+                            &session,
+                            owner.id,
+                            &meta,
+                            mcp_audit.as_ref(),
+                            effective_route_tier,
+                            Some(502),
+                            "deny",
+                            Some(msg.clone()),
+                            started,
+                        )
+                        .await;
+                        let _ = write_l7_error(&mut send, 502, "SECRET_UNAVAILABLE", &msg).await;
+                        return;
+                    };
+                    let client_id_owned = client_id.expose_secret().to_string();
+                    let refresh_token_owned = refresh_token.expose_secret().to_string();
+                    match self
+                        .oauth2_refresh
+                        .exchange_refresh_token(&Oauth2RefreshRequest {
+                            token_url: info.token_url,
+                            client_id: &client_id_owned,
+                            client_secret: client_secret.as_deref(),
+                            refresh_token: &refresh_token_owned,
+                            scope: info.scope,
+                        })
+                        .await
+                    {
+                        Ok(tok) => {
+                            secret_map.insert(
+                                info.access_token_field.to_string(),
+                                SecretString::from(tok.access_token().to_string()),
+                            );
+                        }
+                        Err(e) => {
+                            let msg = format!("OAuth2 refresh token exchange failed: {e}");
+                            self.record_l7_audit(
+                                &session,
+                                owner.id,
+                                &meta,
+                                mcp_audit.as_ref(),
+                                effective_route_tier,
+                                Some(502),
+                                "deny",
+                                Some(msg.clone()),
+                                started,
+                            )
+                            .await;
+                            let _ =
+                                write_l7_error(&mut send, 502, "OAUTH2_REFRESH_FAILED", &msg)
                                     .await;
                             return;
                         }

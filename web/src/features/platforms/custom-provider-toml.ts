@@ -39,6 +39,7 @@ export const PROVIDER_ICON_OPTIONS = [
   "database",
   "cloud",
   "aws",
+  "google",
   "webhook",
   "shield",
   "terminal",

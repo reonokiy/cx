@@ -3,6 +3,7 @@ pub mod config;
 mod console;
 pub mod controlplane;
 pub mod dataplane;
+pub mod oauth2_refresh;
 pub mod oidc;
 pub mod scrubber;
 pub mod ssrf;
@@ -295,6 +296,10 @@ pub async fn start_server_with_store(
         Arc::clone(&ssrf_policy),
         upstream_tls.clone(),
     );
+    let oauth2_refresh = crate::oauth2_refresh::Oauth2RefreshClient::new(
+        Arc::clone(&ssrf_policy),
+        upstream_tls.clone(),
+    );
 
     let dp_handler = Arc::new(DataPlaneHandler {
         verifier,
@@ -303,6 +308,7 @@ pub async fn start_server_with_store(
         ssrf_policy,
         upstream_tls,
         aws_sts,
+        oauth2_refresh,
     });
 
     tokio::spawn(async move {
