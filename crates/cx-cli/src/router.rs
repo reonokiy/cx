@@ -95,41 +95,59 @@ pub fn translate_virtual_key_headers(
     }
 }
 
-/// Rewrite a presented local virtual access key inside an AWS SigV4 presigned URL query
-/// (`X-Amz-Credential=<vk>%2F<date>%2F...`) into the active session's ephemeral virtual key.
+/// Rewrite a presented local virtual key inside URL query parameters into the active
+/// session's ephemeral virtual key. Supports both AWS SigV4 presigned URLs
+/// (`X-Amz-Credential=<vk>%2F<date>%2F...`) and plain query-parameter tokens (`?t=<vk>`).
 pub fn translate_virtual_key_query(
     path_and_query: &str,
     vk_map: &BTreeMap<String, String>,
 ) -> String {
-    const TOKEN: &str = "X-Amz-Credential=";
-    if vk_map.is_empty() || !path_and_query.contains(TOKEN) {
+    if vk_map.is_empty() {
         return path_and_query.to_string();
     }
-    let Some(pos) = path_and_query.find(TOKEN) else {
+    let (before_frag, fragment) = match path_and_query.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (path_and_query, None),
+    };
+    let Some((path, query)) = before_frag.split_once('?') else {
         return path_and_query.to_string();
     };
-    let vk_start = pos + TOKEN.len();
-    let rest = &path_and_query[vk_start..];
-    let end = ["%2F", "%2f", "/"]
-        .iter()
-        .filter_map(|t| rest.find(t))
-        .min();
-    let Some(end) = end else {
-        return path_and_query.to_string();
-    };
-    let presented = &rest[..end];
-    if presented.contains('&') {
+
+    let mut changed = false;
+    let mut out_segments = Vec::new();
+    for segment in query.split('&') {
+        if let Some((raw_key, raw_val)) = segment.split_once('=') {
+            if raw_key == "X-Amz-Credential" {
+                let end = ["%2F", "%2f", "/"]
+                    .iter()
+                    .filter_map(|t| raw_val.find(t))
+                    .min();
+                if let Some(end) = end {
+                    let presented = &raw_val[..end];
+                    if let Some(new_vk) = vk_map.get(presented) {
+                        out_segments.push(format!("{raw_key}={new_vk}{}", &raw_val[end..]));
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if let Some(new_vk) = vk_map.get(raw_val) {
+                out_segments.push(format!("{raw_key}={new_vk}"));
+                changed = true;
+                continue;
+            }
+        }
+        out_segments.push(segment.to_string());
+    }
+
+    if !changed {
         return path_and_query.to_string();
     }
-    match vk_map.get(presented) {
-        Some(new_vk) => format!(
-            "{}{}{}",
-            &path_and_query[..vk_start],
-            new_vk,
-            &rest[end..]
-        ),
-        None => path_and_query.to_string(),
+    let mut rebuilt = format!("{path}?{}", out_segments.join("&"));
+    if let Some(frag) = fragment {
+        rebuilt.push('#');
+        rebuilt.push_str(frag);
     }
+    rebuilt
 }
 
 /// Unified 3-Tier Router shared by both Rootless NetNS (`smoltcp`) and `--mode proxy` fallback.
@@ -548,6 +566,22 @@ mod tests {
         assert_eq!(
             translate_virtual_key_query("/b?X-Amz-Credential=AKIAINIT%2F1", &BTreeMap::new()),
             "/b?X-Amz-Credential=AKIAINIT%2F1"
+        );
+    }
+
+    #[test]
+    fn translates_plain_query_param_virtual_key() {
+        let map = BTreeMap::from([("cx_vk_old".to_string(), "cx_vk_new".to_string())]);
+        assert_eq!(
+            translate_virtual_key_query(
+                "/AccountManagement/FlexWebService/SendRequest?v=3&t=cx_vk_old&q=12345",
+                &map
+            ),
+            "/AccountManagement/FlexWebService/SendRequest?v=3&t=cx_vk_new&q=12345"
+        );
+        assert_eq!(
+            translate_virtual_key_query("/api?token=other", &map),
+            "/api?token=other"
         );
     }
 }

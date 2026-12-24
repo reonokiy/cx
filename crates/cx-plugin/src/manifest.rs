@@ -208,6 +208,7 @@ pub enum InjectMode {
     Bearer,
     Basic,
     Header,
+    Query,
     AwsSigv4,
 }
 
@@ -223,6 +224,9 @@ pub struct InjectRuleConfig {
     /// Target header name (defaults to `Authorization`).
     #[serde(default = "default_auth_header")]
     pub header: String,
+    /// Target URL query parameter name for `mode = "query"` (e.g. `t`, `api_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_param: Option<String>,
     /// Accepted incoming schemes for `mode = "bearer"` (defaults to `["Bearer"]`).
     #[serde(default = "default_bearer_accept")]
     pub accept_schemes: Vec<String>,

@@ -15,6 +15,7 @@ use tracing::info;
 
 use crate::injector::{
     AuthInjector, AwsSigV4Injector, BasicAuthInjector, BearerHeaderInjector, HeaderTokenInjector,
+    QueryParamInjector,
 };
 use crate::manifest::{
     BUILTIN_AWS_TOML, BUILTIN_S3_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
@@ -807,6 +808,7 @@ impl ProviderRegistry {
                 )));
             }
             validate_inject_role_arn(inj, &host_rule_params, &inj_id)?;
+            validate_inject_query_param(inj, &host_rule_params, &inj_id)?;
 
             if let Some(scheme) = &inj.inject_scheme
                 && has_newline_or_nul(&render_params(scheme, &host_rule_params))
@@ -2075,6 +2077,42 @@ fn validate_inject_role_arn(
     Ok(())
 }
 
+/// Validate `query_param` on an injector rule: required and syntactically valid for
+/// `mode = "query"`, and disallowed on other inject modes.
+fn validate_inject_query_param(
+    inj: &InjectRuleConfig,
+    params: &BTreeMap<String, String>,
+    inj_id: &str,
+) -> Result<(), PluginError> {
+    match (inj.mode, inj.query_param.as_deref()) {
+        (InjectMode::Query, Some(raw)) => {
+            let rendered = render_params(raw, params);
+            validate_query_param_name(&rendered, inj_id)
+        }
+        (InjectMode::Query, None) => Err(PluginError::InvalidManifest(format!(
+            "query injector '{inj_id}' requires a non-empty `query_param` field"
+        ))),
+        (_, Some(_)) => Err(PluginError::InvalidManifest(format!(
+            "query_param is only supported on query injector '{inj_id}'"
+        ))),
+        (_, None) => Ok(()),
+    }
+}
+
+fn validate_query_param_name(name: &str, inj_id: &str) -> Result<(), PluginError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '&' | '=' | '?' | '#'))
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "invalid query_param '{name}' on injector '{inj_id}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an AWS IAM role ARN (`arn:<partition>:iam::<account>:role/<name>`).
 pub fn is_valid_aws_role_arn(arn: &str) -> bool {
     if arn.is_empty() || arn.len() > 2048 || arn.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -2394,6 +2432,22 @@ fn build_injector(
                 .unwrap_or_default(),
             secret_field: cfg.secret.clone(),
         })),
+        InjectMode::Query => {
+            let raw_param = cfg.query_param.as_deref().ok_or_else(|| {
+                PluginError::InvalidManifest(format!(
+                    "query injector '{id}' requires a non-empty `query_param` field"
+                ))
+            })?;
+            let query_param = render_params(raw_param, params);
+            validate_query_param_name(&query_param, &id)?;
+            Ok(Arc::new(QueryParamInjector {
+                id,
+                hosts,
+                schemes,
+                query_param,
+                secret_field: cfg.secret.clone(),
+            }))
+        }
     }
 }
 
@@ -4615,5 +4669,142 @@ paths = ["/**"]
         let missing: crate::ResolvedSecretMap =
             BTreeMap::from([("access_key_id".to_string(), SecretString::from("AKIAREAL"))]);
         assert!(p.injectors[0].inject(&mut req2, &ctx, &missing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn query_param_injector_end_to_end_and_validation() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+
+        let toml = r#"
+id = "ibkr-flex"
+name = "IBKR Flex Web Service"
+version = "1.0.0"
+
+[virtual_key]
+format = "random"
+prefix = "cx_vk_"
+length = 32
+charset = "alnum"
+
+[env]
+IBKR_FLEX_TOKEN = "{{virtual_key}}"
+
+[[inject]]
+id = "ibkr-flex-query-token"
+hosts = ["ndcdyn.interactivebrokers.com", "gdcdyn.interactivebrokers.com"]
+mode = "query"
+query_param = "t"
+secret = "token"
+
+[[presets.full]]
+effect = "allow"
+methods = ["GET"]
+hosts = ["ndcdyn.interactivebrokers.com", "gdcdyn.interactivebrokers.com"]
+paths = ["/AccountManagement/FlexWebService/**"]
+"#;
+
+        reg.validate_custom_manifest(toml).unwrap();
+        reg.replace_custom_providers(&BTreeMap::from([(
+            "ibkr-flex".to_string(),
+            toml.to_string(),
+        )]))
+        .unwrap();
+
+        let profile = reg
+            .resolve_profile(&ProfileSpec {
+                name: "default".into(),
+                description: "test".into(),
+                allowed_groups: vec![],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                mcp_servers: vec![],
+                platforms: vec![PlatformSpec {
+                    id: "ibkr-flex".into(),
+                    provider_id: "ibkr-flex".into(),
+                    params: BTreeMap::new(),
+                    preset: Some("full".into()),
+                    rules: vec![],
+                    secrets: BTreeMap::new(),
+                    virtual_key_override: None,
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+            })
+            .unwrap();
+
+        let p = &profile.platforms["ibkr-flex"];
+        let vk = "cx_vk_0123456789abcdef0123456789abcdef";
+        let hashes = vec![hash_secret_hex(vk)];
+        let ctx = InjectionContext {
+            allowed_vk_hashes: &hashes,
+            body_sha256: None,
+        };
+        let secrets: crate::ResolvedSecretMap = BTreeMap::from([(
+            "token".to_string(),
+            SecretString::from("9876543210+special&val=1"),
+        )]);
+
+        // Matching query param replaced and percent-encoded; other params preserved.
+        let mut req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "ndcdyn.interactivebrokers.com".into(),
+            port: 443,
+            path_and_query: format!(
+                "/AccountManagement/FlexWebService/SendRequest?v=3&t={vk}&q=123456"
+            ),
+            headers: vec![("user-agent".into(), b"Java".to_vec())],
+        };
+        let out = p.injectors[0].inject(&mut req, &ctx, &secrets).await.unwrap();
+        assert_eq!(out, InjectionOutcome::Injected);
+        assert_eq!(
+            req.path_and_query,
+            "/AccountManagement/FlexWebService/SendRequest?v=3&t=9876543210%2Bspecial%26val%3D1&q=123456"
+        );
+        assert!(!req.path_and_query.contains(vk));
+
+        // Request without target query param passes through untouched.
+        let mut no_param_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "gdcdyn.interactivebrokers.com".into(),
+            port: 443,
+            path_and_query: "/AccountManagement/FlexWebService/GetStatement?v=3&q=999".into(),
+            headers: vec![],
+        };
+        let out = p.injectors[0]
+            .inject(&mut no_param_req, &ctx, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(out, InjectionOutcome::NoMatchingCredentialPresented);
+        assert_eq!(
+            no_param_req.path_and_query,
+            "/AccountManagement/FlexWebService/GetStatement?v=3&q=999"
+        );
+
+        // Wrong virtual key in target query param is rejected.
+        let mut wrong_req = UpstreamHttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "ndcdyn.interactivebrokers.com".into(),
+            port: 443,
+            path_and_query: "/AccountManagement/FlexWebService/SendRequest?v=3&t=wrong&q=123"
+                .into(),
+            headers: vec![],
+        };
+        assert!(p.injectors[0].inject(&mut wrong_req, &ctx, &secrets).await.is_err());
+
+        // Manifest validation: missing query_param on mode = "query" rejected.
+        let missing_param_toml = toml.replace("query_param = \"t\"\n", "");
+        assert!(reg.validate_custom_manifest(&missing_param_toml).is_err());
+
+        // Manifest validation: invalid query_param rejected.
+        let bad_param_toml = toml.replace("query_param = \"t\"", "query_param = \"t&x\"");
+        assert!(reg.validate_custom_manifest(&bad_param_toml).is_err());
+
+        // Manifest validation: query_param on non-query mode rejected.
+        let wrong_mode_toml = toml.replace("mode = \"query\"", "mode = \"header\"");
+        assert!(reg.validate_custom_manifest(&wrong_mode_toml).is_err());
     }
 }

@@ -341,6 +341,101 @@ impl AuthInjector for HeaderTokenInjector {
     }
 }
 
+/// RFC 3986 unreserved characters are kept literal; all other bytes are percent-encoded
+/// when writing a secret value into a URL query parameter.
+const QUERY_VALUE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// Replaces a URL query parameter value (e.g. `?t=<vk>&q=123`) with the real secret
+/// when the presented value matches the session's virtual key.
+pub struct QueryParamInjector {
+    pub id: String,
+    pub hosts: Vec<String>,
+    pub schemes: Vec<String>,
+    pub query_param: String,
+    pub secret_field: String,
+}
+
+#[async_trait]
+impl AuthInjector for QueryParamInjector {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn allowed_hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    fn allowed_schemes(&self) -> &[String] {
+        &self.schemes
+    }
+
+    async fn inject(
+        &self,
+        req: &mut UpstreamHttpRequest,
+        ctx: &InjectionContext<'_>,
+        secret: &ResolvedSecretMap,
+    ) -> Result<InjectionOutcome, InjectionError> {
+        let Some(real_val) = secret.get(&self.secret_field) else {
+            return Err(InjectionError::MissingSecretField(self.secret_field.clone()));
+        };
+
+        let (before_frag, fragment) = match req.path_and_query.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (req.path_and_query.as_str(), None),
+        };
+        let Some((path, query)) = before_frag.split_once('?') else {
+            return Ok(InjectionOutcome::NoMatchingCredentialPresented);
+        };
+
+        let mut injected = false;
+        let mut out_segments = Vec::new();
+        for segment in query.split('&') {
+            if segment.is_empty() {
+                out_segments.push(String::new());
+                continue;
+            }
+            let (raw_key, raw_val) = match segment.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (segment, None),
+            };
+            let decoded_key = percent_encoding::percent_decode_str(raw_key).decode_utf8_lossy();
+            if decoded_key != self.query_param {
+                out_segments.push(segment.to_string());
+                continue;
+            }
+
+            let presented_raw = raw_val.unwrap_or("");
+            let presented = percent_encoding::percent_decode_str(presented_raw)
+                .decode_utf8()
+                .map_err(|_| InjectionError::InvalidVirtualKey(req.host.clone()))?;
+            if !ctx.matches_virtual_key(&presented) {
+                return Err(InjectionError::InvalidVirtualKey(req.host.clone()));
+            }
+
+            let encoded_real =
+                percent_encoding::utf8_percent_encode(real_val.expose_secret(), QUERY_VALUE_ENCODE_SET)
+                    .to_string();
+            out_segments.push(format!("{raw_key}={encoded_real}"));
+            injected = true;
+        }
+
+        if injected {
+            let mut rebuilt = format!("{path}?{}", out_segments.join("&"));
+            if let Some(frag) = fragment {
+                rebuilt.push('#');
+                rebuilt.push_str(frag);
+            }
+            req.path_and_query = rebuilt;
+            Ok(InjectionOutcome::Injected)
+        } else {
+            Ok(InjectionOutcome::NoMatchingCredentialPresented)
+        }
+    }
+}
 
 /// Transparently re-signs AWS SigV4 requests (header or presigned-query auth), replacing the
 /// client's virtual access key / secret with the real credentials held by the server.
