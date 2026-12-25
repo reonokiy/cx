@@ -10,15 +10,12 @@ Clients never see real upstream secrets—`cx` runs target CLIs (e.g. `gh`, `cur
 
 ### 1. From GitHub Releases (Recommended)
 
-Once a tag (`v*`) is published by GitHub Actions:
-
 ```bash
 # Latest stable release
 mise use -g github:reonokiy/cx@latest
 
-# Or pin a prerelease (e.g. v0.1.0-alpha.1)
-# In ~/.config/mise/config.toml:
-# "github:reonokiy/cx" = { version = "0.1.0-alpha.1", prerelease = "true" }
+# Or pin a specific version
+mise use -g github:reonokiy/cx@0.1.0
 ```
 
 ### 2. Local Source Build via `mise` (Before Releasing / Local Dev)
@@ -55,8 +52,8 @@ cx doctor
   # 停止本地依赖容器：mise run dev-down
   ```
 - **多平台 Profile 工作区（全量持久化到 PostgreSQL）**：在左上角切换或新建 `Profile`，每个 Profile 可同时挂载多个上游平台（具名平台如 `github` / `openai` 每 Profile 最多挂载一次；`generic-http` 可按不同标识添加多个自定义 HTTP 服务）。服务端在运行时严格按域名隔离各平台的虚拟密钥、访问策略与上游凭据。
-- **平台与规则**：按平台独立管理策略预设（支持展开预览预设内置规则）、自定义 HTTP 允许/拒绝规则、策略模拟器、域名收窄，以及共享/个人加密凭据（后端返回配置状态但绝不回显明文；个人凭据默认按平台跨 Profile 复用）。修改保存后当前实例立即热生效。
-- **审计日志**：自动限定到当前 Profile，支持按平台、允许或拒绝判定筛选、搜索主机/路径/用户/会话，并支持详情抽屉反查、会话吊销与 CSV/JSON 导出。普通用户查看自己的记录，管理员可查看全部记录。
+- **平台与规则**：按平台独立管理策略预设（支持展开预览预设内置规则）、自定义 HTTP/MCP/AWS Action 允许/拒绝规则、策略模拟器、域名收窄，以及共享/个人加密凭据（后端返回配置状态但绝不回显明文；个人凭据默认按平台跨 Profile 复用；支持 OAuth2 Authorization Code + PKCE 与 RFC 8628 Device Flow 一键授权）。修改保存后当前实例立即热生效。
+- **审计日志与设备管理**：审计日志自动限定到当前 Profile，支持按平台、允许或拒绝判定筛选、搜索主机/路径/用户/会话，并支持详情抽屉反查、会话吊销与 CSV/JSON 导出；同时提供已登录 CLI 设备列表与一键吊销（支持 CLI Refresh Token 自动轮换）。普通用户查看自己的记录，管理员可查看全部记录。
 - **设置与令牌**：支持管理员修改当前 Profile 的 OIDC 访问权限组、兜底出网策略与删除 Profile，以及按需为指定平台签发静态虚拟密钥或限定范围的个人访问令牌（`cx_pat_`）。
 
 Docker 镜像会打包控制台。本地运行 Rust 服务时，先在仓库根目录构建前端资源。
@@ -212,7 +209,7 @@ cx_deactivate
 ```
 
 - **单实例复用与自动续期**：守护进程按 `(server_url, profile)` 复用 `$XDG_RUNTIME_DIR/cx/daemons` 下的单实例（首个终端拉起，后续终端毫秒级复用），后台在 Session 过期前自动续期并在本地透明映射虚拟密钥。
-- **跨机器无感客户端托管（`[[files]]` 与运行时 Shim）**：针对读取本地凭据文件而非环境变量的工具（如 `fj` 的 `$XDG_DATA_HOME/forgejo-cli/keys.json`），服务端 `[[files]]` 模板会以 `0600` 权限原子合并当前主机条目并自动备份已有真实凭据；当注入 `FJ_FALLBACK_HOST` 时，还会自动把轻量 `fj` shim 置于运行时 `PATH`（退出时 `cx_deactivate` 自动恢复），确保跨机器及非 Forgejo 仓库下直接可用。
+- **跨机器无感客户端托管（`[[files]]`、运行时 Shim 与 Python CA 钩子）**：针对读取本地凭据文件而非环境变量的工具（如 `fj` 的 `$XDG_DATA_HOME/forgejo-cli/keys.json`），服务端 `[[files]]` 模板会以 `0600` 权限原子合并当前主机条目并自动备份已有真实凭据；当注入 `FJ_FALLBACK_HOST` 时，还会自动把轻量 `fj` shim 置于运行时 `PATH`。同时 `cx exec` 与 `cx activate` 会通过运行时 `PYTHONPATH` 注入极轻量的 `sitecustomize.py`，自动让依赖 `certifi` 或直接调用 `requests.Session.send` 的 Python CLI（如 `vastai`）无感信任 `cx` 运行时 CA 与代理设置（退出时 `cx_deactivate` 自动恢复）。
 - **日常管理**：
   - `cx daemon status [--profile <name>] [--json]`
   - `cx daemon start [-p <name>] [--json]`
@@ -312,7 +309,9 @@ cx exec -p dev -- aws s3 ls s3://my-bucket/
 
 ### 10. Google Workspace（Gmail / Drive / Calendar / Docs / Sheets，OAuth2 自动刷新）
 
-内置 `google-workspace` Provider 基于通用 `mode = "oauth2_refresh"` 注入模式：服务端加密保存 OAuth2 的 `client_id`、`client_secret` 和 `refresh_token`，请求到达时自动向 `https://oauth2.googleapis.com/token` 换取并缓存短期 `access_token`（过期前自动续期），以 `Authorization: Bearer` 注入上游请求，并自动从响应中擦除真实令牌。
+内置 `google-workspace` Provider 基于通用 `mode = "oauth2_refresh"` 注入模式：服务端加密保存 OAuth2 的 `client_id`、`client_secret` 和 `refresh_token`，请求到达时自动向 `https://oauth2.googleapis.com/token` 换取并缓存短期 `access_token`（过期前自动续期，若上游轮换 `refresh_token` 会自动加密回写），以 `Authorization: Bearer` 注入上游请求，并自动从响应中擦除真实令牌。
+
+在 Web 控制台填好 `client_id` 和 `client_secret` 后，可直接点击 **「连接账号并获取 Refresh Token」** 通过内置 OAuth2 Authorization Code + PKCE 流程完成授权并持久化已授权 Scope（也可通过 CLI 手动写入）。
 
 客户端只持有虚拟占位密钥 `GOOGLE_WORKSPACE_CLI_TOKEN`（直接兼容 Google 官方 [`gws` CLI](https://github.com/googleworkspace/cli) 及 `gws mcp`）与 `GOOGLE_ACCESS_TOKEN`（便于 `curl` / SDK 使用）：
 
@@ -320,7 +319,7 @@ cx exec -p dev -- aws s3 ls s3://my-bucket/
 # 挂载 Google Workspace（readonly 仅允许 GET/HEAD 读操作；full 允许读写）
 cx platform add google-workspace -p default --preset readonly
 
-# 写入多字段加密凭据（client_id / client_secret / refresh_token）
+# 手动写入多字段加密凭据（或直接在 Web 控制台一键 OAuth2 授权获取 refresh_token）
 cx secret set default/google-workspace --scope shared \
   --field client_id=... \
   --field client_secret=... \
@@ -336,6 +335,36 @@ cx rule add -p default --platform google-workspace --effect allow \
 cx exec -p default -- gws gmail users messages list --params '{"userId":"me","maxResults":5}'
 cx exec -p default -- gws drive files list --params '{"pageSize":10}'
 cx exec -p default -- gws calendar events list --params '{"calendarId":"primary","maxResults":5}'
+```
+
+### 11. Telegram Bot API（路径前缀注入 `path_prefix`）
+
+内置 `telegram-bot` Provider 基于 `mode = "path_prefix"`，自动将 `/bot<virtual_key>/...` 与 `/file/bot<virtual_key>/...` 中的虚拟 Token 替换为真实 Bot Token，并内置三档策略预设：
+
+- `readonly`：仅允许查询 Bot/群组信息、拉取更新与下载文件
+- `messaging`：适合 AI Agent 日常收发与主动推送，禁止修改 Webhook、踢人/封禁、登出等管理操作
+- `full`：全部 Bot API 方法
+
+```bash
+cx platform add telegram-bot -p default --preset messaging
+printf '%s' "$TELEGRAM_BOT_TOKEN" | cx secret set default/telegram-bot --scope shared --stdin
+cx exec -p default -- curl -s "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe"
+```
+
+### 12. Netcup SCP REST API（OAuth2 Device Flow + 静态公开 `client_id`）
+
+内置 `netcup-scp` Provider 基于 `mode = "oauth2_refresh"` 的公开客户端与 RFC 8628 Device Authorization Flow（无需配置第三方回调地址或 `client_secret`），服务端自动用 `offline_access` `refresh_token` 换取短期 Keycloak `access_token` 并在上游轮换时自动回写。
+
+内置三档策略预设：
+- `readonly`：仅允许 `GET` / `HEAD` 查询服务器、监控、网络与任务状态
+- `standard`：日常运维（允许开关机、创建快照、防火墙/rDNS/VLAN/ISO 等），**显式拒绝**格式化磁盘、重装系统、快照回滚/删除、删除网卡、开启救援系统、修改磁盘驱动及删除账号级资源等高危破坏性操作
+- `full`：全部 `/scp-core/api/**` 权限
+
+```bash
+cx platform add netcup-scp -p default --preset standard
+# 在 Web 控制台对应平台点击「发起设备码授权（Device Flow）」完成 Netcup 登录确认后即可直接调用：
+cx exec -p default -- curl -s -H "Authorization: Bearer $NETCUP_SCP_TOKEN" \
+  https://www.servercontrolpanel.de/scp-core/api/v1/servers
 ```
 
 ## Server Deployment (Docker / GHCR)
@@ -382,15 +411,15 @@ cat > .env <<EOF
 CX_POSTGRES_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-24)
 CX_MASTER_KEY=$(openssl rand -base64 32)
 CX_OIDC_CLIENT_SECRET=replace-with-your-idp-secret
-# 使用本地构建的镜像时设为 local；使用已发布 GHCR 版本时填版本号
-CX_SERVER_TAG=local
+# 使用已发布 GHCR 镜像时填版本号或 latest；使用本地构建镜像时设为 local
+CX_SERVER_TAG=latest
 EOF
 chmod 600 .env
 ```
 
-4. 准备镜像：本仓库当前改动尚未推送，GHCR `latest` 还不包含这些功能。两种方式任选：
-   - **本地构建（推荐先验证）**：在仓库根目录执行 `mise run docker-build-full`（生成 `ghcr.io/reonokiy/cx-server:local`）；或 `docker build -t ghcr.io/reonokiy/cx-server:local .`。若在别的机器构建，用 `docker save ... | ssh server docker load` 导入。
-   - **发布后使用 GHCR**：推送 `main` 并打 `v*` tag 触发 Release 工作流，将 `.env` 中 `CX_SERVER_TAG` 改成发布版本号。
+4. 准备镜像：
+   - **使用 GHCR 预构建镜像（推荐）**：直接拉取 `ghcr.io/reonokiy/cx-server:latest`（或指定版本如 `0.1.0`）。
+   - **本地构建**：在仓库根目录执行 `mise run docker-build-full`（生成 `ghcr.io/reonokiy/cx-server:local`），并将 `.env` 中 `CX_SERVER_TAG` 设为 `local`。
 
 5. 配置 Nginx（`deploy/nginx.conf.example`，需要 `ngx_stream_module`），TLS 证书使用 `fullchain.pem`/`privkey.pem`；防火墙开放 `443/tcp` 与 `443/udp`（只经 Nginx 暴露 QUIC 时请将 compose 中 `8443/udp` 改为 `127.0.0.1:8443:8443/udp` 或限制端口）。启动：
 
@@ -417,8 +446,8 @@ cx platform add aws -p dev --param region=us-east-1 \
 Push a semantic version tag to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 ```bash
-git tag v0.1.0-alpha.1
-git push origin v0.1.0-alpha.1
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 This automatically:
