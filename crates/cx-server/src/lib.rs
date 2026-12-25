@@ -350,6 +350,8 @@ pub async fn start_server_with_store(
         quic_public_addr,
         quic_server_name: cfg.quic_server_name(),
         session_ttl_secs: cfg.security.session_ttl_secs,
+        cli_access_token_ttl_secs: cfg.security.cli_access_token_ttl_secs,
+        cli_refresh_token_ttl_secs: cfg.security.cli_refresh_token_ttl_secs,
         trusted_proxies,
         admin_groups,
         signer,

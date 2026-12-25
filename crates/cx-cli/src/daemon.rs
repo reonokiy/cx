@@ -43,10 +43,12 @@ use crate::client_env::{
     FlockGuard, sync_client_files, verify_private_owned_dir, write_client_shims,
     write_daemon_mcpx_shim, write_private_file_atomic,
 };
-use crate::commands::{ClientCredentials, format_table, format_unix_ts};
+use crate::commands::{
+    ClientCredentials, format_table, format_unix_ts, send_authed_control_request,
+};
 use crate::console_api::{
     McpServerOverview, build_direct_http_client, ensure_ok, extract_url_host, print_json,
-    send_control_request, validate_id_segment,
+    validate_id_segment,
 };
 use crate::proxy_fallback::{
     build_proxy_basic_auth, check_proxy_basic_auth, parse_host_port, proxy_auth_required_response,
@@ -270,22 +272,22 @@ pub fn compute_refresh_delay_secs(now: i64, expires_at: i64) -> u64 {
 
 async fn create_session_direct(
     http: &reqwest::Client,
-    creds: &ClientCredentials,
+    creds: &tokio::sync::RwLock<ClientCredentials>,
     profile: &str,
 ) -> anyhow::Result<CreateSessionResponse> {
-    let resp = send_control_request(
-        http.post(format!("{}/v1/sessions", creds.server_url))
-            .bearer_auth(&creds.access_token)
+    let server_url = creds.read().await.server_url.clone();
+    let resp = send_authed_control_request(http, creds, |h, base, tok| {
+        h.post(format!("{base}/v1/sessions"))
+            .bearer_auth(tok)
             .json(&CreateSessionRequest {
                 profile: profile.to_string(),
-            }),
-        &creds.server_url,
-    )
+            })
+    })
     .await?;
     ensure_ok(
         resp,
         &format!("create cx session for profile `{profile}`"),
-        &creds.server_url,
+        &server_url,
         Some("run `cx profile list` to inspect accessible profiles"),
     )
     .await?
@@ -360,7 +362,8 @@ struct ActiveDaemonSession {
 
 pub struct DaemonSessionManager {
     http: reqwest::Client,
-    creds: ClientCredentials,
+    server_url: String,
+    creds: tokio::sync::RwLock<ClientCredentials>,
     profile: String,
     quic_ca_pem: Option<String>,
     connect_timeout: Duration,
@@ -443,7 +446,7 @@ impl DaemonSessionManager {
         self.renewals.fetch_add(1, Ordering::Relaxed);
 
         let http = self.http.clone();
-        let creds = self.creds.clone();
+        let creds = self.creds.read().await.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             old_tunnel.close();
@@ -470,7 +473,7 @@ impl DaemonSessionManager {
         DaemonHealthResponse {
             ok: true,
             pid: std::process::id(),
-            server_url: self.creds.server_url.clone(),
+            server_url: self.server_url.clone(),
             profile: self.profile.clone(),
             proxy_addr: self.proxy_addr.to_string(),
             started_at: self.started_at,
@@ -511,8 +514,10 @@ pub async fn start_daemon_proxy_with_creds(
 ) -> anyhow::Result<(Arc<DaemonSessionManager>, DaemonStateFile, tokio::sync::watch::Sender<bool>)> {
     verify_private_owned_dir(dir)?;
     let http = build_direct_http_client(connect_timeout, Duration::from_secs(30));
+    let server_url = creds.server_url.clone();
     let quic_ca_pem = load_quic_ca_pem(&creds)?;
-    let session = create_session_direct(&http, &creds, &profile).await?;
+    let creds_lock = tokio::sync::RwLock::new(creds);
+    let session = create_session_direct(&http, &creds_lock, &profile).await?;
     let tunnel = connect_tunnel_for_session(&session, quic_ca_pem.clone(), connect_timeout).await?;
 
     let ca = Arc::new(EphemeralCa::generate()?);
@@ -550,7 +555,8 @@ pub async fn start_daemon_proxy_with_creds(
 
     let mgr = Arc::new(DaemonSessionManager {
         http,
-        creds: creds.clone(),
+        server_url: server_url.clone(),
+        creds: creds_lock,
         profile: profile.clone(),
         quic_ca_pem,
         connect_timeout,
@@ -641,7 +647,7 @@ pub async fn start_daemon_proxy_with_creds(
 
     let state = DaemonStateFile {
         pid: std::process::id(),
-        server_url: creds.server_url,
+        server_url,
         profile,
         proxy_addr: proxy_addr.to_string(),
         proxy_nonce,
@@ -726,13 +732,10 @@ async fn handle_daemon_mcp_request(
                 );
             };
             let mut snap = mgr.fresh_snapshot().await;
-            let list_url = format!("{}/v1/console/profiles/{pseg}/mcp", mgr.creds.server_url);
-            if let Ok(resp) = send_control_request(
-                mgr.http
-                    .get(list_url)
-                    .bearer_auth(&mgr.creds.access_token),
-                &mgr.creds.server_url,
-            )
+            let list_path = format!("/v1/console/profiles/{pseg}/mcp");
+            if let Ok(resp) = send_authed_control_request(&mgr.http, &mgr.creds, |h, base, tok| {
+                h.get(format!("{base}{list_path}")).bearer_auth(tok)
+            })
             .await
                 && resp.status().is_success()
                 && let Ok(overviews) = resp.json::<Vec<McpServerOverview>>().await

@@ -1,12 +1,14 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use cx_protocol::{
-    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CreateScopedTokenRequest,
+    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CliLogoutRequest,
+    CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
     CreateVirtualKeyRequest, CreateVirtualKeyResponse, ProfileSummary, ScopedTokenSummary,
     UserSummary, VirtualKeySummary,
@@ -25,10 +27,50 @@ use crate::runner::{InterceptMode, execute_command_with_options};
 pub struct ClientCredentials {
     pub server_url: String,
     pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     #[serde(default)]
     pub quic_ca_path: Option<PathBuf>,
     #[serde(default)]
     pub default_profile: Option<String>,
+}
+
+const ACCESS_TOKEN_PROACTIVE_REFRESH_MARGIN_SECS: i64 = 300;
+
+struct CredentialsFileLock {
+    _file: fs::File,
+}
+
+impl CredentialsFileLock {
+    async fn acquire() -> Option<Self> {
+        let lock_path = ClientCredentials::default_path()
+            .ok()?
+            .with_extension("lock");
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = lock_path.parent() {
+                fs::create_dir_all(parent).ok()?;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .ok()?;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self { _file: file })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 impl ClientCredentials {
@@ -37,6 +79,78 @@ impl ClientCredentials {
             .context("could not locate user config directory (HOME / XDG_CONFIG_HOME not set)")?
             .join("cx");
         Ok(dir.join("credentials.json"))
+    }
+
+    pub fn needs_proactive_refresh(&self) -> bool {
+        self.refresh_token.is_some()
+            && self
+                .access_token_expires_at
+                .is_some_and(|exp| now_unix_secs() + ACCESS_TOKEN_PROACTIVE_REFRESH_MARGIN_SECS >= exp)
+    }
+
+    /// Attempt to refresh the access token using the stored `refresh_token` (with rotation).
+    /// Coordinates across concurrent local `cx` processes via an exclusive lockfile so two
+    /// processes never race to consume the same single-use refresh token.
+    /// Returns `true` if `self.access_token` was updated (either from disk or from `/v1/auth/cli/refresh`).
+    pub async fn refresh_if_possible(&mut self, http: &reqwest::Client) -> bool {
+        if self.refresh_token.is_none() {
+            return false;
+        }
+        let _lock = CredentialsFileLock::acquire().await;
+
+        // Re-check disk under the lock: a sibling process (e.g. `cx daemon` or another terminal)
+        // may have already rotated the token while we were waiting.
+        let disk_same_server = Self::load_saved()
+            .ok()
+            .filter(|disk| disk.server_url == self.server_url);
+
+        if let Some(ref disk) = disk_same_server {
+            if disk.access_token != self.access_token && !disk.needs_proactive_refresh() {
+                self.access_token = disk.access_token.clone();
+                self.access_token_expires_at = disk.access_token_expires_at;
+                self.refresh_token = disk.refresh_token.clone();
+                return true;
+            }
+        }
+
+        let Some(rt) = disk_same_server
+            .as_ref()
+            .and_then(|d| d.refresh_token.clone())
+            .or_else(|| self.refresh_token.clone())
+        else {
+            return false;
+        };
+
+        let resp = match http
+            .post(format!("{}/v1/auth/cli/refresh", self.server_url))
+            .json(&CliRefreshTokenRequest { refresh_token: rt })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+
+        if !resp.status().is_success() {
+            return false;
+        }
+
+        let Ok(refreshed) = resp.json::<CliRefreshTokenResponse>().await else {
+            return false;
+        };
+
+        self.access_token = refreshed.access_token;
+        self.access_token_expires_at = Some(refreshed.access_token_expires_at);
+        self.refresh_token = Some(refreshed.refresh_token);
+
+        // Persist rotated credentials atomically, preserving non-token fields from disk if present.
+        let mut to_save = disk_same_server.unwrap_or_else(|| self.clone());
+        to_save.access_token = self.access_token.clone();
+        to_save.access_token_expires_at = self.access_token_expires_at;
+        to_save.refresh_token = self.refresh_token.clone();
+        let _ = to_save.save();
+
+        true
     }
 
     pub fn load_saved() -> anyhow::Result<Self> {
@@ -84,9 +198,62 @@ impl ClientCredentials {
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&path, json)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let tmp_path = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp_path, json)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp_path, &path)?;
         Ok(path)
+    }
+}
+
+/// Send an authenticated control-plane HTTP request with automatic proactive + reactive (HTTP 401)
+/// refresh token rotation. Safe under concurrent callers within the same process and across
+/// multiple local `cx` processes.
+pub async fn send_authed_control_request<F>(
+    http: &reqwest::Client,
+    creds: &tokio::sync::RwLock<ClientCredentials>,
+    build: F,
+) -> anyhow::Result<reqwest::Response>
+where
+    F: Fn(&reqwest::Client, &str, &str) -> reqwest::RequestBuilder,
+{
+    if creds.read().await.needs_proactive_refresh() {
+        let mut w = creds.write().await;
+        if w.needs_proactive_refresh() {
+            let _ = w.refresh_if_possible(http).await;
+        }
+    }
+
+    let (server_url, token_used) = {
+        let r = creds.read().await;
+        (r.server_url.clone(), r.access_token.clone())
+    };
+
+    let resp = send_control_request(build(http, &server_url, &token_used), &server_url).await?;
+    if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(resp);
+    }
+
+    let retry_token = {
+        let mut w = creds.write().await;
+        if w.access_token != token_used {
+            Some(w.access_token.clone())
+        } else if w.refresh_if_possible(http).await {
+            Some(w.access_token.clone())
+        } else {
+            None
+        }
+    };
+
+    match retry_token {
+        Some(new_token) => {
+            send_control_request(build(http, &server_url, &new_token), &server_url).await
+        }
+        None => Ok(resp),
     }
 }
 
@@ -504,7 +671,7 @@ pub async fn cmd_login(
 
     let http = build_http_client();
 
-    let access_token = if let Some(tok) = token {
+    let (access_token, access_token_expires_at, refresh_token) = if let Some(tok) = token {
         let resp = send_control_request(
             http.get(format!("{server_url}/v1/whoami")).bearer_auth(&tok),
             &server_url,
@@ -535,7 +702,7 @@ pub async fn cmd_login(
             user.display_name,
             format_groups(&user.groups)
         );
-        tok
+        (tok, None, None)
     } else {
         // Server-relayed OIDC login (works on headless Linux SSH and desktop!)
         let start_resp = send_control_request(
@@ -602,7 +769,7 @@ pub async fn cmd_login(
                             format_groups(&user.groups)
                         );
                     }
-                    break tok;
+                    break (tok, poll.access_token_expires_at, poll.refresh_token);
                 }
                 "expired" => bail!(
                     "login code expired\n  hint: run `cx login --server {server_url}` to try again"
@@ -656,6 +823,8 @@ pub async fn cmd_login(
     let creds = ClientCredentials {
         server_url,
         access_token,
+        access_token_expires_at,
+        refresh_token,
         quic_ca_path: resolved_quic_ca,
         default_profile: resolved_default_profile.clone(),
     };
@@ -670,9 +839,24 @@ pub async fn cmd_login(
     Ok(())
 }
 
-pub fn cmd_logout() -> anyhow::Result<()> {
+pub async fn cmd_logout() -> anyhow::Result<()> {
     let path = ClientCredentials::default_path()?;
     if path.exists() {
+        if let Ok(creds) = ClientCredentials::load_saved()
+            && (creds.refresh_token.is_some() || creds.access_token.starts_with("cx_at_"))
+        {
+            let http = build_http_client();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                http.post(format!("{}/v1/auth/cli/logout", creds.server_url))
+                    .bearer_auth(&creds.access_token)
+                    .json(&CliLogoutRequest {
+                        refresh_token: creds.refresh_token,
+                    })
+                    .send(),
+            )
+            .await;
+        }
         fs::remove_file(&path)?;
         println!("Signed out (removed {}).", path.display());
     } else {
@@ -968,16 +1152,23 @@ pub async fn cmd_exec(
     allow_host_keyring: bool,
     cmd: Vec<String>,
 ) -> anyhow::Result<i32> {
-    let creds = ClientCredentials::load()?;
+    let creds = tokio::sync::RwLock::new(ClientCredentials::load()?);
     let http = build_http_client();
-    let profile = match profile_opt.or(creds.default_profile.clone()) {
+    let (server_url, default_profile, quic_ca_path) = {
+        let r = creds.read().await;
+        (
+            r.server_url.clone(),
+            r.default_profile.clone(),
+            r.quic_ca_path.clone(),
+        )
+    };
+    let profile = match profile_opt.or(default_profile) {
         Some(p) => p,
         None => {
-            let hint = match http
-                .get(format!("{}/v1/profiles", creds.server_url))
-                .bearer_auth(&creds.access_token)
-                .send()
-                .await
+            let hint = match send_authed_control_request(&http, &creds, |h, base, tok| {
+                h.get(format!("{base}/v1/profiles")).bearer_auth(tok)
+            })
+            .await
             {
                 Ok(resp) if resp.status().is_success() => resp
                     .json::<Vec<ProfileSummary>>()
@@ -1003,26 +1194,25 @@ pub async fn cmd_exec(
         }
     };
 
-    let resp = send_control_request(
-        http.post(format!("{}/v1/sessions", creds.server_url))
-            .bearer_auth(&creds.access_token)
+    let resp = send_authed_control_request(&http, &creds, |h, base, tok| {
+        h.post(format!("{base}/v1/sessions"))
+            .bearer_auth(tok)
             .json(&CreateSessionRequest {
                 profile: profile.clone(),
-            }),
-        &creds.server_url,
-    )
+            })
+    })
     .await?;
     let session: CreateSessionResponse = ensure_ok(
         resp,
         &format!("create cx session for profile `{profile}`"),
-        &creds.server_url,
+        &server_url,
         Some("run `cx profile list` to see available profiles, or switch default with `cx profile use <name>`"),
     )
     .await?
     .json()
     .await?;
 
-    let quic_ca_pem = match creds.quic_ca_path.as_ref() {
+    let quic_ca_pem = match quic_ca_path.as_ref() {
         Some(path) => match fs::read_to_string(path) {
             Ok(pem) => Some(pem),
             Err(e) => bail!(
@@ -1036,12 +1226,13 @@ pub async fn cmd_exec(
     let code = execute_command_with_options(&session, quic_ca_pem, mode, allow_host_keyring, &cmd).await?;
 
     // Best-effort immediate session revocation on exit
+    let access_token = creds.read().await.access_token.clone();
     let _ = http
         .delete(format!(
             "{}/v1/sessions/{}",
-            creds.server_url, session.session_id
+            server_url, session.session_id
         ))
-        .bearer_auth(&creds.access_token)
+        .bearer_auth(&access_token)
         .send()
         .await;
 
@@ -1156,14 +1347,7 @@ pub async fn cmd_doctor(json: bool) -> anyhow::Result<()> {
             report.control_plane_latency_ms = (cp_ms > 0).then_some(cp_ms);
             report.control_plane_error = cp_err;
 
-            let http = build_http_client();
-            match http
-                .get(format!("{}/v1/whoami", creds.server_url))
-                .bearer_auth(&creds.access_token)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-            {
+            match api.request_raw(reqwest::Method::GET, "/v1/whoami").await {
                 Ok(r) if r.status().is_success() => {
                     report.auth_ok = Some(true);
                     if let Ok(u) = r.json::<UserSummary>().await {
@@ -1176,7 +1360,7 @@ pub async fn cmd_doctor(json: bool) -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     report.auth_ok = Some(false);
-                    report.auth_error = Some(format_reqwest_cause(&e));
+                    report.auth_error = Some(e.to_string());
                 }
             }
         }
@@ -1242,13 +1426,8 @@ pub async fn cmd_doctor(json: bool) -> anyhow::Result<()> {
                     format_reqwest_cause(&e)
                 ),
             }
-            match http
-                .get(format!("{}/v1/whoami", creds.server_url))
-                .bearer_auth(&creds.access_token)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-            {
+            let api = ApiClient::new(creds.clone());
+            match api.request_raw(reqwest::Method::GET, "/v1/whoami").await {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(u) = r.json::<UserSummary>().await {
                         println!("  Authentication:    OK ({})", u.email);
@@ -1265,10 +1444,7 @@ pub async fn cmd_doctor(json: bool) -> anyhow::Result<()> {
                     "  Authentication:    FAILED (HTTP {} — run `cx login` to re-authenticate)",
                     r.status()
                 ),
-                Err(e) => println!(
-                    "  Authentication:    FAILED ({})",
-                    format_reqwest_cause(&e)
-                ),
+                Err(e) => println!("  Authentication:    FAILED ({e})"),
             }
         }
         Err(_) => {

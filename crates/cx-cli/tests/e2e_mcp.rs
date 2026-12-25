@@ -667,6 +667,7 @@ async fn mcp_server_stored_zero_file_live_mcpx_and_stdio_e2e() {
             extra_upstream_ca_pem: Some(gw_ca_pem),
             aws_oidc_rsa_bits: 2048,
             aws_oidc_issuer: None,
+            ..SecurityConfig::default()
         },
         dirs: DirsConfig {
             providers: None,

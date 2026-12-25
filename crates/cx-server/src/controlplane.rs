@@ -14,7 +14,8 @@ use cx_crypto::{
 };
 use cx_plugin::{ProviderRegistry, ResolvedProfile, SecretScope};
 use cx_protocol::{
-    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CreateScopedTokenRequest,
+    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CliLogoutRequest,
+    CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
     CreateVirtualKeyRequest, CreateVirtualKeyResponse, ProfilePlatformSummary, ProfileSummary,
     ScopedTokenSummary, UpsertSecretRequest, UserSummary, VirtualKeySummary,
@@ -56,6 +57,8 @@ pub struct ControlPlaneState {
     pub quic_public_addr: String,
     pub quic_server_name: String,
     pub session_ttl_secs: u64,
+    pub cli_access_token_ttl_secs: u64,
+    pub cli_refresh_token_ttl_secs: Option<u64>,
     pub trusted_proxies: Vec<IpNet>,
     pub admin_groups: Vec<String>,
     pub signer: SessionSigner,
@@ -79,6 +82,8 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
         .route("/auth/cli", get(cli_login_browser_start))
         .route("/v1/auth/oidc/callback", get(oidc_callback))
         .route("/v1/auth/cli/poll", post(cli_login_poll))
+        .route("/v1/auth/cli/refresh", post(cli_token_refresh))
+        .route("/v1/auth/cli/logout", post(cli_logout))
         .route("/v1/whoami", get(whoami))
         .route("/v1/profiles", get(list_profiles))
         .route("/v1/sessions", post(create_session))
@@ -333,6 +338,8 @@ async fn cli_login_start(
             pkce_verifier,
             status: "pending".into(),
             approved_token: None,
+            approved_access_token_expires_at: None,
+            approved_refresh_token: None,
             approved_user_id: None,
             expires_at,
         })
@@ -651,8 +658,9 @@ async fn oidc_callback(
         }
     };
 
+    let now = Utc::now().timestamp();
     let raw_access_token = generate_random_token("cx_at_", 40);
-    let token_exp = Utc::now().timestamp() + 7 * 24 * 3600;
+    let token_exp = now + state.cli_access_token_ttl_secs.max(60) as i64;
     if let Err(error) = state
         .store
         .insert_access_token(&user.id, "oidc-cli-login", &raw_access_token, None, token_exp)
@@ -662,9 +670,29 @@ async fn oidc_callback(
         return cli_auth_redirect("error", Some("server_error"), None, None);
     }
 
+    let raw_refresh_token = generate_random_token("cx_rt_", 48);
+    let refresh_exp = state
+        .cli_refresh_token_ttl_secs
+        .filter(|&ttl| ttl > 0)
+        .map(|ttl| now + ttl as i64);
     if let Err(error) = state
         .store
-        .approve_cli_login(&rec.login_id, &user.id, &raw_access_token)
+        .insert_refresh_token(&user.id, "oidc-cli-login", &raw_refresh_token, refresh_exp)
+        .await
+    {
+        tracing::error!(%error, "failed storing CLI refresh token");
+        return cli_auth_redirect("error", Some("server_error"), None, None);
+    }
+
+    if let Err(error) = state
+        .store
+        .approve_cli_login(
+            &rec.login_id,
+            &user.id,
+            &raw_access_token,
+            Some(token_exp),
+            Some(&raw_refresh_token),
+        )
         .await
     {
         tracing::error!(%error, "failed approving CLI login");
@@ -697,6 +725,8 @@ async fn cli_login_poll(
         return Ok(Json(CliLoginPollResponse {
             status: "expired".into(),
             access_token: None,
+            access_token_expires_at: None,
+            refresh_token: None,
             user: None,
         }));
     }
@@ -715,6 +745,8 @@ async fn cli_login_poll(
         return Ok(Json(CliLoginPollResponse {
             status: "approved".into(),
             access_token: rec.approved_token,
+            access_token_expires_at: rec.approved_access_token_expires_at,
+            refresh_token: rec.approved_refresh_token,
             user,
         }));
     }
@@ -722,8 +754,76 @@ async fn cli_login_poll(
     Ok(Json(CliLoginPollResponse {
         status: rec.status,
         access_token: None,
+        access_token_expires_at: None,
+        refresh_token: None,
         user: None,
     }))
+}
+
+async fn cli_token_refresh(
+    State(state): State<Arc<ControlPlaneState>>,
+    Json(req): Json<CliRefreshTokenRequest>,
+) -> Result<Json<CliRefreshTokenResponse>, (StatusCode, String)> {
+    let raw_rt = req.refresh_token.trim();
+    if raw_rt.is_empty() || !raw_rt.starts_with("cx_rt_") {
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired refresh token".into()));
+    }
+
+    let now = Utc::now().timestamp();
+    let new_access_token = generate_random_token("cx_at_", 40);
+    let new_access_expires_at = now + state.cli_access_token_ttl_secs.max(60) as i64;
+    let new_refresh_token = generate_random_token("cx_rt_", 48);
+    let new_refresh_expires_at = state
+        .cli_refresh_token_ttl_secs
+        .filter(|&ttl| ttl > 0)
+        .map(|ttl| now + ttl as i64);
+
+    let user = state
+        .store
+        .rotate_refresh_token(
+            raw_rt,
+            &new_refresh_token,
+            new_refresh_expires_at,
+            &new_access_token,
+            new_access_expires_at,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some(_user) = user else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid or expired refresh token".into()));
+    };
+
+    Ok(Json(CliRefreshTokenResponse {
+        access_token: new_access_token,
+        access_token_expires_at: new_access_expires_at,
+        refresh_token: new_refresh_token,
+    }))
+}
+
+async fn cli_logout(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    body: Option<Json<CliLogoutRequest>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(raw_at) = auth_val.strip_prefix("Bearer ").map(str::trim)
+            && !raw_at.is_empty()
+        {
+            let _ = state.store.revoke_access_token(raw_at).await;
+        }
+    }
+    if let Some(Json(req)) = body {
+        if let Some(raw_rt) = req.refresh_token.as_deref().map(str::trim)
+            && !raw_rt.is_empty()
+        {
+            let _ = state.store.revoke_refresh_token(raw_rt).await;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // --- Identity, Profiles, Sessions & Keys ---
@@ -1335,16 +1435,18 @@ mod tests {
     use axum::{Form, Json as AxumJson, Router as AxumRouter};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use chrono::Utc;
     use cx_crypto::{EnvelopeCipher, SessionSigner};
     use cx_plugin::{
         HostPatternValidator, PlatformRoutingOverride, PlatformSpec, ProfileSpec, ProviderRegistry,
         ResolvedProfile, SecretScope,
     };
     use cx_protocol::{
-        CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse,
-        CreateScopedTokenRequest, CreateScopedTokenResponse, CreateVirtualKeyRequest,
-        CreateVirtualKeyResponse, DefaultRouteAction, ScopedTokenSummary, UpsertSecretRequest,
-        UserSummary, VirtualKeySummary,
+        CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CliLogoutRequest,
+        CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
+        CreateScopedTokenResponse, CreateVirtualKeyRequest, CreateVirtualKeyResponse,
+        DefaultRouteAction, ScopedTokenSummary, UpsertSecretRequest, UserSummary,
+        VirtualKeySummary,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use sha2::{Digest, Sha256};
@@ -1443,6 +1545,8 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             quic_public_addr: "127.0.0.1:8443".into(),
             quic_server_name: "localhost".into(),
             session_ttl_secs: 600,
+            cli_access_token_ttl_secs: crate::config::default_cli_access_token_ttl(),
+            cli_refresh_token_ttl_secs: None,
             trusted_proxies: vec![],
             admin_groups: vec!["cx-admins".into()],
             signer: SessionSigner::generate(),
@@ -2239,6 +2343,10 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             .unwrap();
         assert_eq!(poll.status, "approved");
         let token = poll.access_token.unwrap();
+        let access_exp = poll.access_token_expires_at.expect("access_token_expires_at");
+        assert!(access_exp > Utc::now().timestamp());
+        let rt1 = poll.refresh_token.expect("refresh_token");
+        assert!(rt1.starts_with("cx_rt_"));
         let whoami: UserSummary = client
             .get(format!("{base_url}/v1/whoami"))
             .bearer_auth(&token)
@@ -2265,6 +2373,94 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             .unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].name, "oidc-cli-login");
+
+        // Refresh token rotation: rt1 -> (at2, rt2)
+        let refreshed1: CliRefreshTokenResponse = client
+            .post(format!("{base_url}/v1/auth/cli/refresh"))
+            .json(&CliRefreshTokenRequest {
+                refresh_token: rt1.clone(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(refreshed1.access_token.starts_with("cx_at_"));
+        assert!(refreshed1.refresh_token.starts_with("cx_rt_"));
+        assert_ne!(refreshed1.access_token, token);
+        assert_ne!(refreshed1.refresh_token, rt1);
+
+        // Replaying old refresh token rt1 must be rejected with 401
+        let replay_rt1 = client
+            .post(format!("{base_url}/v1/auth/cli/refresh"))
+            .json(&CliRefreshTokenRequest { refresh_token: rt1 })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_rt1.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // New access token works on /v1/whoami
+        let whoami2: UserSummary = client
+            .get(format!("{base_url}/v1/whoami"))
+            .bearer_auth(&refreshed1.access_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(whoami2.email, "alice+<script>alert(1)</script>@example.com");
+
+        // Chained rotation: rt2 -> (at3, rt3)
+        let refreshed2: CliRefreshTokenResponse = client
+            .post(format!("{base_url}/v1/auth/cli/refresh"))
+            .json(&CliRefreshTokenRequest {
+                refresh_token: refreshed1.refresh_token.clone(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(refreshed2.refresh_token, refreshed1.refresh_token);
+
+        // Logout revokes both access_token and refresh_token
+        let logout_resp = client
+            .post(format!("{base_url}/v1/auth/cli/logout"))
+            .bearer_auth(&refreshed2.access_token)
+            .json(&CliLogoutRequest {
+                refresh_token: Some(refreshed2.refresh_token.clone()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let after_logout_whoami = client
+            .get(format!("{base_url}/v1/whoami"))
+            .bearer_auth(&refreshed2.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout_whoami.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let after_logout_refresh = client
+            .post(format!("{base_url}/v1/auth/cli/refresh"))
+            .json(&CliRefreshTokenRequest {
+                refresh_token: refreshed2.refresh_token,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout_refresh.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -784,6 +784,7 @@ async fn start_env_with_auth(
             extra_upstream_ca_pem: Some(up_ca_pem),
             aws_oidc_rsa_bits: 2048,
             aws_oidc_issuer: None,
+            ..SecurityConfig::default()
         },
         dirs: DirsConfig {
             providers: None,
@@ -812,6 +813,8 @@ async fn start_env_with_auth(
     let creds = ClientCredentials {
         server_url: http_base.clone(),
         access_token: "cx_alice_aws_token".into(),
+        access_token_expires_at: None,
+        refresh_token: None,
         quic_ca_path: Some(quic_cert_path),
         default_profile: Some("aws-dev".into()),
     };

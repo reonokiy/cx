@@ -119,7 +119,7 @@ async fn dispatch_command(command: Commands) -> anyhow::Result<i32> {
             Ok(0)
         }
         Commands::Logout => {
-            cmd_logout()?;
+            cmd_logout().await?;
             Ok(0)
         }
         Commands::Whoami { json } => {

@@ -71,6 +71,8 @@ pub struct CliLoginRecord {
     pub pkce_verifier: String,
     pub status: String,
     pub approved_token: Option<String>,
+    pub approved_access_token_expires_at: Option<i64>,
+    pub approved_refresh_token: Option<String>,
     pub approved_user_id: Option<String>,
     pub expires_at: i64,
 }
@@ -218,6 +220,25 @@ pub trait ServerStore: Send + Sync {
         is_admin: bool,
     ) -> Result<RevokeOutcome, StoreError>;
 
+    async fn insert_refresh_token(
+        &self,
+        user_id: &str,
+        name: &str,
+        raw_token: &str,
+        expires_at: Option<i64>,
+    ) -> Result<String, StoreError>;
+
+    async fn rotate_refresh_token(
+        &self,
+        raw_refresh_token: &str,
+        new_raw_refresh_token: &str,
+        new_refresh_expires_at: Option<i64>,
+        new_raw_access_token: &str,
+        new_access_expires_at: i64,
+    ) -> Result<Option<UserRecord>, StoreError>;
+
+    async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError>;
+
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError>;
     async fn get_cli_login_by_code(&self, user_code: &str) -> Result<Option<CliLoginRecord>, StoreError>;
     async fn get_cli_login_by_state(&self, oidc_state: &str) -> Result<Option<CliLoginRecord>, StoreError>;
@@ -227,6 +248,8 @@ pub trait ServerStore: Send + Sync {
         login_id: &str,
         user_id: &str,
         issued_access_token: &str,
+        issued_access_token_expires_at: Option<i64>,
+        issued_refresh_token: Option<&str>,
     ) -> Result<(), StoreError>;
     async fn consume_cli_login(&self, login_id: &str) -> Result<(), StoreError>;
     async fn consume_cli_login_if_status(
@@ -457,6 +480,8 @@ impl PostgresStore {
             pkce_verifier: r.get("pkce_verifier"),
             status: r.get("status"),
             approved_token: r.get("approved_token"),
+            approved_access_token_expires_at: r.get("approved_access_token_expires_at"),
+            approved_refresh_token: r.get("approved_refresh_token"),
             approved_user_id: r.get("approved_user_id"),
             expires_at: r.get("expires_at"),
         }))
@@ -844,6 +869,158 @@ impl ServerStore for PostgresStore {
         Ok(RevokeOutcome::Revoked)
     }
 
+    async fn insert_refresh_token(
+        &self,
+        user_id: &str,
+        name: &str,
+        raw_token: &str,
+        expires_at: Option<i64>,
+    ) -> Result<String, StoreError> {
+        let now = Utc::now().timestamp();
+        let id = Uuid::new_v4().to_string();
+        let token_hash = hash_secret_hex(raw_token);
+
+        sqlx::query(
+            r#"
+            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#,
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(name)
+        .bind(&token_hash)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(id)
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        raw_refresh_token: &str,
+        new_raw_refresh_token: &str,
+        new_refresh_expires_at: Option<i64>,
+        new_raw_access_token: &str,
+        new_access_expires_at: i64,
+    ) -> Result<Option<UserRecord>, StoreError> {
+        let now = Utc::now().timestamp();
+        let old_hash = hash_secret_hex(raw_refresh_token);
+        let new_rt_id = Uuid::new_v4().to_string();
+        let new_rt_hash = hash_secret_hex(new_raw_refresh_token);
+        let new_at_id = Uuid::new_v4().to_string();
+        let new_at_hash = hash_secret_hex(new_raw_access_token);
+
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT rt.id AS rt_id, rt.name AS rt_name, rt.expires_at, rt.revoked_at,
+                   u.id, u.oidc_issuer, u.oidc_subject, u.email, u.display_name, u.avatar_url, u.groups, u.status
+            FROM refresh_tokens rt
+            JOIN users u ON u.id = rt.user_id
+            WHERE rt.token_hash = $1
+            FOR UPDATE OF rt
+            "#,
+        )
+        .bind(&old_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(r) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let rt_id: String = r.get("rt_id");
+        let rt_name: String = r.get("rt_name");
+        let expires_at: Option<i64> = r.get("expires_at");
+        let revoked_at: Option<i64> = r.get("revoked_at");
+        let status: String = r.get("status");
+        if revoked_at.is_some()
+            || expires_at.is_some_and(|exp| now > exp)
+            || status != "active"
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE refresh_tokens
+            SET revoked_at = $2, replaced_by = $3, last_used_at = $2
+            WHERE id = $1 AND revoked_at IS NULL
+            "#,
+        )
+        .bind(&rt_id)
+        .bind(now)
+        .bind(&new_rt_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let user_id: String = r.get("id");
+        sqlx::query(
+            r#"
+            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#,
+        )
+        .bind(&new_rt_id)
+        .bind(&user_id)
+        .bind(&rt_name)
+        .bind(&new_rt_hash)
+        .bind(new_refresh_expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO access_tokens (id, user_id, name, token_hash, allowed_profiles, expires_at, created_at)
+            VALUES ($1, $2, $3, $4, NULL, $5, $6)
+            "#,
+        )
+        .bind(&new_at_id)
+        .bind(&user_id)
+        .bind("oidc-cli-login")
+        .bind(&new_at_hash)
+        .bind(new_access_expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let groups: Json<Vec<String>> = r.get("groups");
+        Ok(Some(UserRecord {
+            id: user_id,
+            oidc_issuer: r.get("oidc_issuer"),
+            oidc_subject: r.get("oidc_subject"),
+            email: r.get("email"),
+            display_name: r.get("display_name"),
+            avatar_url: r.get("avatar_url"),
+            groups: groups.0,
+            status,
+        }))
+    }
+
+    async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError> {
+        let token_hash = hash_secret_hex(raw_refresh_token);
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = $2 WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(&token_hash)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError> {
         sqlx::query(
             r#"
@@ -866,7 +1043,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_code(&self, user_code: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_user_id, expires_at FROM cli_logins WHERE user_code = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE user_code = $1",
             user_code,
         )
         .await
@@ -874,7 +1051,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_state(&self, oidc_state: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_user_id, expires_at FROM cli_logins WHERE oidc_state = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE oidc_state = $1",
             oidc_state,
         )
         .await
@@ -882,7 +1059,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_id(&self, login_id: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_user_id, expires_at FROM cli_logins WHERE login_id = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE login_id = $1",
             login_id,
         )
         .await
@@ -893,12 +1070,16 @@ impl ServerStore for PostgresStore {
         login_id: &str,
         user_id: &str,
         issued_access_token: &str,
+        issued_access_token_expires_at: Option<i64>,
+        issued_refresh_token: Option<&str>,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE cli_logins SET status = 'approved', approved_user_id = $1, approved_token = $2 WHERE login_id = $3",
+            "UPDATE cli_logins SET status = 'approved', approved_user_id = $1, approved_token = $2, approved_access_token_expires_at = $3, approved_refresh_token = $4 WHERE login_id = $5",
         )
         .bind(user_id)
         .bind(issued_access_token)
+        .bind(issued_access_token_expires_at)
+        .bind(issued_refresh_token)
         .bind(login_id)
         .execute(&self.pool)
         .await?;
@@ -906,7 +1087,7 @@ impl ServerStore for PostgresStore {
     }
 
     async fn consume_cli_login(&self, login_id: &str) -> Result<(), StoreError> {
-        sqlx::query("UPDATE cli_logins SET status = 'consumed', approved_token = NULL WHERE login_id = $1")
+        sqlx::query("UPDATE cli_logins SET status = 'consumed', approved_token = NULL, approved_access_token_expires_at = NULL, approved_refresh_token = NULL WHERE login_id = $1")
             .bind(login_id)
             .execute(&self.pool)
             .await?;
@@ -919,7 +1100,7 @@ impl ServerStore for PostgresStore {
         expected_status: &str,
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(
-            "UPDATE cli_logins SET status = 'consumed', approved_token = NULL WHERE login_id = $1 AND status = $2",
+            "UPDATE cli_logins SET status = 'consumed', approved_token = NULL, approved_access_token_expires_at = NULL, approved_refresh_token = NULL WHERE login_id = $1 AND status = $2",
         )
         .bind(login_id)
         .bind(expected_status)
@@ -1742,11 +1923,22 @@ struct MemVirtualKey {
     seq: u64,
 }
 
+#[derive(Clone)]
+struct MemRefreshToken {
+    _id: String,
+    user_id: String,
+    name: String,
+    expires_at: Option<i64>,
+    revoked_at: Option<i64>,
+    replaced_by: Option<String>,
+}
+
 #[derive(Default)]
 struct MemInner {
     users: HashMap<String, UserRecord>,
     oidc_index: HashMap<(String, String), String>,
     tokens: HashMap<String, MemAccessToken>,
+    refresh_tokens: HashMap<String, MemRefreshToken>,
     cli_logins: HashMap<String, CliLoginRecord>,
     virtual_keys: Vec<MemVirtualKey>,
     /// (name, scope, owner_user_id) -> (blob, updated_at)
@@ -1969,16 +2161,120 @@ impl ServerStore for MemoryStore {
         Ok(self.inner.lock().unwrap().cli_logins.get(login_id).cloned())
     }
 
+    async fn insert_refresh_token(
+        &self,
+        user_id: &str,
+        name: &str,
+        raw_token: &str,
+        expires_at: Option<i64>,
+    ) -> Result<String, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let token_hash = hash_secret_hex(raw_token);
+        st.refresh_tokens.insert(
+            token_hash,
+            MemRefreshToken {
+                _id: id.clone(),
+                user_id: user_id.to_string(),
+                name: name.to_string(),
+                expires_at,
+                revoked_at: None,
+                replaced_by: None,
+            },
+        );
+        Ok(id)
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        raw_refresh_token: &str,
+        new_raw_refresh_token: &str,
+        new_refresh_expires_at: Option<i64>,
+        new_raw_access_token: &str,
+        new_access_expires_at: i64,
+    ) -> Result<Option<UserRecord>, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let now = Utc::now().timestamp();
+        let old_hash = hash_secret_hex(raw_refresh_token);
+        let (user_id, rt_name) = {
+            let Some(existing) = st.refresh_tokens.get(&old_hash) else {
+                return Ok(None);
+            };
+            if existing.revoked_at.is_some()
+                || existing.expires_at.is_some_and(|exp| now > exp)
+            {
+                return Ok(None);
+            }
+            (existing.user_id.clone(), existing.name.clone())
+        };
+        let Some(user) = st.users.get(&user_id).cloned() else {
+            return Ok(None);
+        };
+        if user.status != "active" {
+            return Ok(None);
+        }
+
+        let new_rt_id = Uuid::new_v4().to_string();
+        if let Some(existing) = st.refresh_tokens.get_mut(&old_hash) {
+            existing.revoked_at = Some(now);
+            existing.replaced_by = Some(new_rt_id.clone());
+        }
+
+        st.refresh_tokens.insert(
+            hash_secret_hex(new_raw_refresh_token),
+            MemRefreshToken {
+                _id: new_rt_id,
+                user_id: user_id.clone(),
+                name: rt_name,
+                expires_at: new_refresh_expires_at,
+                revoked_at: None,
+                replaced_by: None,
+            },
+        );
+
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        st.tokens.insert(
+            hash_secret_hex(new_raw_access_token),
+            MemAccessToken {
+                id: Uuid::new_v4().to_string(),
+                user_id,
+                name: "oidc-cli-login".into(),
+                allowed_profiles: None,
+                created_at: now,
+                expires_at: new_access_expires_at,
+                revoked_at: None,
+                seq,
+            },
+        );
+
+        Ok(Some(user))
+    }
+
+    async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        if let Some(entry) = st.refresh_tokens.get_mut(&hash_secret_hex(raw_refresh_token)) {
+            if entry.revoked_at.is_none() {
+                entry.revoked_at = Some(Utc::now().timestamp());
+            }
+        }
+        Ok(())
+    }
+
     async fn approve_cli_login(
         &self,
         login_id: &str,
         user_id: &str,
         issued_access_token: &str,
+        issued_access_token_expires_at: Option<i64>,
+        issued_refresh_token: Option<&str>,
     ) -> Result<(), StoreError> {
         if let Some(rec) = self.inner.lock().unwrap().cli_logins.get_mut(login_id) {
             rec.status = "approved".into();
             rec.approved_user_id = Some(user_id.into());
             rec.approved_token = Some(issued_access_token.into());
+            rec.approved_access_token_expires_at = issued_access_token_expires_at;
+            rec.approved_refresh_token = issued_refresh_token.map(str::to_string);
         }
         Ok(())
     }
@@ -1987,6 +2283,8 @@ impl ServerStore for MemoryStore {
         if let Some(rec) = self.inner.lock().unwrap().cli_logins.get_mut(login_id) {
             rec.status = "consumed".into();
             rec.approved_token = None;
+            rec.approved_access_token_expires_at = None;
+            rec.approved_refresh_token = None;
         }
         Ok(())
     }
@@ -2005,6 +2303,8 @@ impl ServerStore for MemoryStore {
         }
         rec.status = "consumed".into();
         rec.approved_token = None;
+        rec.approved_access_token_expires_at = None;
+        rec.approved_refresh_token = None;
         Ok(true)
     }
 

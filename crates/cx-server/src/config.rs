@@ -200,6 +200,13 @@ pub struct SecurityConfig {
     pub allow_private_targets: bool,
     #[serde(default = "default_session_ttl")]
     pub session_ttl_secs: u64,
+    /// Access token TTL for `cx login` (`cx_at_*`) in seconds (default 7 days).
+    #[serde(default = "default_cli_access_token_ttl")]
+    pub cli_access_token_ttl_secs: u64,
+    /// Optional refresh token TTL for `cx login` (`cx_rt_*`) in seconds.
+    /// `None` (default) means refresh tokens never expire until revoked or replaced on rotation.
+    #[serde(default)]
+    pub cli_refresh_token_ttl_secs: Option<u64>,
     /// Optional env var holding a 32-byte base64 AES-256-GCM master key (KEK) for DB-encrypted secrets.
     #[serde(default = "default_master_key_env")]
     pub master_key_env: String,
@@ -260,6 +267,8 @@ impl Default for SecurityConfig {
             allow_private_dns_targets: Vec::new(),
             allow_private_targets: false,
             session_ttl_secs: default_session_ttl(),
+            cli_access_token_ttl_secs: default_cli_access_token_ttl(),
+            cli_refresh_token_ttl_secs: None,
             master_key_env: default_master_key_env(),
             master_key_inline: None,
             upstream_overrides: BTreeMap::new(),
@@ -275,6 +284,9 @@ fn default_true() -> bool {
 }
 fn default_session_ttl() -> u64 {
     900
+}
+pub fn default_cli_access_token_ttl() -> u64 {
+    7 * 24 * 3600
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

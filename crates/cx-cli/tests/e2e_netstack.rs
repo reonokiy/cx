@@ -532,6 +532,7 @@ async fn end_to_end_netstack_quic_3tier_and_security_controls() {
             extra_upstream_ca_pem: Some(format!("{gh_ca_pem}\n{openai_ca_pem}")),
             aws_oidc_rsa_bits: 2048,
             aws_oidc_issuer: None,
+            ..SecurityConfig::default()
         },
         dirs: DirsConfig {
             providers: None,

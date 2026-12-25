@@ -369,7 +369,29 @@ pub struct CliLoginPollResponse {
     /// "pending" | "approved" | "expired"
     pub status: String,
     pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     pub user: Option<UserSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliRefreshTokenRequest {
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliRefreshTokenResponse {
+    pub access_token: String,
+    pub access_token_expires_at: i64,
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliLogoutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

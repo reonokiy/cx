@@ -26,10 +26,10 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::commands::{ClientCredentials, format_table};
+use crate::commands::{ClientCredentials, format_table, send_authed_control_request};
 use crate::console_api::{
     ApiClient, McpServerDetail, McpServerOverview, build_direct_http_client, clean_list,
-    ensure_ok, print_json, secret_scope_label, send_control_request, validate_id_segment,
+    ensure_ok, print_json, secret_scope_label, validate_id_segment,
 };
 use crate::daemon::{compute_refresh_delay_secs, load_quic_ca_pem, resolve_profile_for_creds};
 use crate::manage_platform::{
@@ -1034,22 +1034,22 @@ pub async fn cmd_mcp_config(
 
 async fn create_session_with_creds(
     http: &reqwest::Client,
-    creds: &ClientCredentials,
+    creds: &tokio::sync::RwLock<ClientCredentials>,
     profile: &str,
 ) -> anyhow::Result<CreateSessionResponse> {
-    let resp = send_control_request(
-        http.post(format!("{}/v1/sessions", creds.server_url))
-            .bearer_auth(&creds.access_token)
+    let server_url = creds.read().await.server_url.clone();
+    let resp = send_authed_control_request(http, creds, |h, base, tok| {
+        h.post(format!("{base}/v1/sessions"))
+            .bearer_auth(tok)
             .json(&CreateSessionRequest {
                 profile: profile.to_string(),
-            }),
-        &creds.server_url,
-    )
+            })
+    })
     .await?;
     ensure_ok(
         resp,
         &format!("create cx session for profile `{profile}`"),
-        &creds.server_url,
+        &server_url,
         Some("run `cx profile list` to inspect accessible profiles"),
     )
     .await?
@@ -1076,8 +1076,10 @@ pub async fn fetch_profile_mcp_servers_with_creds(
     profile: &str,
 ) -> anyhow::Result<Vec<ClientMcpServerSpec>> {
     let http = build_direct_http_client(Duration::from_secs(5), Duration::from_secs(15));
-    let session = create_session_with_creds(&http, creds, profile).await?;
-    revoke_session_best_effort(&http, creds, &session.session_id).await;
+    let creds_lock = tokio::sync::RwLock::new(creds.clone());
+    let session = create_session_with_creds(&http, &creds_lock, profile).await?;
+    let latest_creds = creds_lock.read().await.clone();
+    revoke_session_best_effort(&http, &latest_creds, &session.session_id).await;
     Ok(session.client.mcp_servers)
 }
 
@@ -1274,7 +1276,7 @@ struct ActiveBridgeSession {
 
 struct BridgeSessionManager {
     http: reqwest::Client,
-    creds: ClientCredentials,
+    creds: tokio::sync::RwLock<ClientCredentials>,
     profile: String,
     target_id: String,
     quic_ca_pem: Option<String>,
@@ -1292,16 +1294,18 @@ impl BridgeSessionManager {
         let connect_timeout = Duration::from_secs(10);
         let http = build_direct_http_client(connect_timeout, Duration::from_secs(30));
         let quic_ca_pem = load_quic_ca_pem(&creds)?;
-        let session = create_session_with_creds(&http, &creds, &profile).await?;
+        let creds_lock = tokio::sync::RwLock::new(creds);
+        let session = create_session_with_creds(&http, &creds_lock, &profile).await?;
         if let Err(err) = find_mcp_server(&session.client.mcp_servers, &target_id) {
-            revoke_session_best_effort(&http, &creds, &session.session_id).await;
+            let latest = creds_lock.read().await.clone();
+            revoke_session_best_effort(&http, &latest, &session.session_id).await;
             return Err(err);
         }
         let tunnel = connect_bridge_tunnel(&session, quic_ca_pem.clone(), connect_timeout).await?;
 
         Ok(Arc::new(Self {
             http,
-            creds,
+            creds: creds_lock,
             profile,
             target_id,
             quic_ca_pem,
@@ -1342,7 +1346,8 @@ impl BridgeSessionManager {
 
         let new_session = create_session_with_creds(&self.http, &self.creds, &self.profile).await?;
         if let Err(err) = find_mcp_server(&new_session.client.mcp_servers, &self.target_id) {
-            revoke_session_best_effort(&self.http, &self.creds, &new_session.session_id).await;
+            let latest = self.creds.read().await.clone();
+            revoke_session_best_effort(&self.http, &latest, &new_session.session_id).await;
             return Err(err);
         }
         let new_tunnel =
@@ -1364,7 +1369,7 @@ impl BridgeSessionManager {
         };
 
         let http = self.http.clone();
-        let creds = self.creds.clone();
+        let creds = self.creds.read().await.clone();
         let old_sid = current.session_id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1384,7 +1389,8 @@ impl BridgeSessionManager {
     async fn shutdown(&self) {
         let cur = self.current().await;
         cur.tunnel.close();
-        revoke_session_best_effort(&self.http, &self.creds, &cur.session_id).await;
+        let latest = self.creds.read().await.clone();
+        revoke_session_best_effort(&self.http, &latest, &cur.session_id).await;
     }
 }
 

@@ -13,7 +13,8 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::ClientCredentials;
+use std::sync::Arc;
+use crate::commands::{ClientCredentials, send_authed_control_request};
 
 // ============================================================================
 // Console & Control-Plane Wire DTOs (matching cx-server & web/src/lib/api.ts)
@@ -408,6 +409,8 @@ pub fn resolve_credentials_from(
         return Ok(ClientCredentials {
             server_url,
             access_token: token.to_string(),
+            access_token_expires_at: None,
+            refresh_token: None,
             quic_ca_path,
             default_profile,
         });
@@ -537,35 +540,38 @@ pub async fn ensure_ok(
 #[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
-    pub creds: ClientCredentials,
+    server_url: String,
+    default_profile: Option<String>,
+    creds: Arc<tokio::sync::RwLock<ClientCredentials>>,
 }
 
 impl ApiClient {
     pub fn from_env() -> anyhow::Result<Self> {
         let creds = ClientCredentials::load()?;
-        Ok(Self {
-            http: build_http_client(),
-            creds,
-        })
+        Ok(Self::new(creds))
     }
 
     pub fn new(creds: ClientCredentials) -> Self {
+        let server_url = creds.server_url.clone();
+        let default_profile = creds.default_profile.clone();
         Self {
             http: build_http_client(),
-            creds,
+            server_url,
+            default_profile,
+            creds: Arc::new(tokio::sync::RwLock::new(creds)),
         }
     }
 
     pub fn server_url(&self) -> &str {
-        &self.creds.server_url
+        &self.server_url
     }
 
     pub fn default_profile(&self) -> Option<&str> {
-        self.creds.default_profile.as_deref()
+        self.default_profile.as_deref()
     }
 
     pub fn resolve_profile(&self, explicit: Option<String>) -> anyhow::Result<String> {
-        resolve_profile_name(explicit, self.creds.default_profile.clone())
+        resolve_profile_name(explicit, self.default_profile.clone())
     }
 
     pub async fn request_raw(
@@ -573,12 +579,11 @@ impl ApiClient {
         method: Method,
         path: &str,
     ) -> anyhow::Result<reqwest::Response> {
-        let url = format!("{}{}", self.creds.server_url, path);
-        let req = self
-            .http
-            .request(method, url)
-            .bearer_auth(&self.creds.access_token);
-        send_control_request(req, &self.creds.server_url).await
+        send_authed_control_request(&self.http, &self.creds, |h, base, tok| {
+            h.request(method.clone(), format!("{base}{path}"))
+                .bearer_auth(tok)
+        })
+        .await
     }
 
     pub async fn request_raw_query<Q: Serialize + ?Sized>(
@@ -587,13 +592,12 @@ impl ApiClient {
         path: &str,
         query: &Q,
     ) -> anyhow::Result<reqwest::Response> {
-        let url = format!("{}{}", self.creds.server_url, path);
-        let req = self
-            .http
-            .request(method, url)
-            .bearer_auth(&self.creds.access_token)
-            .query(query);
-        send_control_request(req, &self.creds.server_url).await
+        send_authed_control_request(&self.http, &self.creds, |h, base, tok| {
+            h.request(method.clone(), format!("{base}{path}"))
+                .bearer_auth(tok)
+                .query(query)
+        })
+        .await
     }
 
     pub async fn get_json<T: DeserializeOwned>(
@@ -603,7 +607,7 @@ impl ApiClient {
         hint: Option<&str>,
     ) -> anyhow::Result<T> {
         let resp = self.request_raw(Method::GET, path).await?;
-        Ok(ensure_ok(resp, action, &self.creds.server_url, hint)
+        Ok(ensure_ok(resp, action, &self.server_url, hint)
             .await?
             .json()
             .await?)
@@ -617,7 +621,7 @@ impl ApiClient {
         hint: Option<&str>,
     ) -> anyhow::Result<T> {
         let resp = self.request_raw_query(Method::GET, path, query).await?;
-        Ok(ensure_ok(resp, action, &self.creds.server_url, hint)
+        Ok(ensure_ok(resp, action, &self.server_url, hint)
             .await?
             .json()
             .await?)
@@ -630,16 +634,11 @@ impl ApiClient {
         action: &str,
         hint: Option<&str>,
     ) -> anyhow::Result<T> {
-        let url = format!("{}{}", self.creds.server_url, path);
-        let resp = send_control_request(
-            self.http
-                .post(url)
-                .bearer_auth(&self.creds.access_token)
-                .json(body),
-            &self.creds.server_url,
-        )
+        let resp = send_authed_control_request(&self.http, &self.creds, |h, base, tok| {
+            h.post(format!("{base}{path}")).bearer_auth(tok).json(body)
+        })
         .await?;
-        Ok(ensure_ok(resp, action, &self.creds.server_url, hint)
+        Ok(ensure_ok(resp, action, &self.server_url, hint)
             .await?
             .json()
             .await?)
@@ -652,16 +651,11 @@ impl ApiClient {
         action: &str,
         hint: Option<&str>,
     ) -> anyhow::Result<()> {
-        let url = format!("{}{}", self.creds.server_url, path);
-        let resp = send_control_request(
-            self.http
-                .post(url)
-                .bearer_auth(&self.creds.access_token)
-                .json(body),
-            &self.creds.server_url,
-        )
+        let resp = send_authed_control_request(&self.http, &self.creds, |h, base, tok| {
+            h.post(format!("{base}{path}")).bearer_auth(tok).json(body)
+        })
         .await?;
-        ensure_ok(resp, action, &self.creds.server_url, hint).await?;
+        ensure_ok(resp, action, &self.server_url, hint).await?;
         Ok(())
     }
 
@@ -672,16 +666,11 @@ impl ApiClient {
         action: &str,
         hint: Option<&str>,
     ) -> anyhow::Result<T> {
-        let url = format!("{}{}", self.creds.server_url, path);
-        let resp = send_control_request(
-            self.http
-                .put(url)
-                .bearer_auth(&self.creds.access_token)
-                .json(body),
-            &self.creds.server_url,
-        )
+        let resp = send_authed_control_request(&self.http, &self.creds, |h, base, tok| {
+            h.put(format!("{base}{path}")).bearer_auth(tok).json(body)
+        })
         .await?;
-        Ok(ensure_ok(resp, action, &self.creds.server_url, hint)
+        Ok(ensure_ok(resp, action, &self.server_url, hint)
             .await?
             .json()
             .await?)
@@ -694,7 +683,7 @@ impl ApiClient {
         hint: Option<&str>,
     ) -> anyhow::Result<()> {
         let resp = self.request_raw(Method::DELETE, path).await?;
-        ensure_ok(resp, action, &self.creds.server_url, hint).await?;
+        ensure_ok(resp, action, &self.server_url, hint).await?;
         Ok(())
     }
 
@@ -706,7 +695,7 @@ impl ApiClient {
         hint: Option<&str>,
     ) -> anyhow::Result<()> {
         let resp = self.request_raw_query(Method::DELETE, path, query).await?;
-        ensure_ok(resp, action, &self.creds.server_url, hint).await?;
+        ensure_ok(resp, action, &self.server_url, hint).await?;
         Ok(())
     }
 
@@ -714,7 +703,7 @@ impl ApiClient {
         let started = Instant::now();
         let res = self
             .http
-            .get(format!("{}/healthz", self.creds.server_url))
+            .get(format!("{}/healthz", self.server_url))
             .timeout(Duration::from_secs(5))
             .send()
             .await;
@@ -736,7 +725,7 @@ impl ApiClient {
     pub async fn fetch_auth_config(&self) -> Option<ConsoleAuthConfig> {
         let resp = self
             .http
-            .get(format!("{}/v1/console/auth-config", self.creds.server_url))
+            .get(format!("{}/v1/console/auth-config", self.server_url))
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -966,6 +955,8 @@ mod tests {
         ClientCredentials {
             server_url: server.into(),
             access_token: token.into(),
+            access_token_expires_at: None,
+            refresh_token: None,
             quic_ca_path: Some("/tmp/ca.pem".into()),
             default_profile: profile.map(str::to_string),
         }

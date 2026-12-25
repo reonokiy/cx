@@ -414,6 +414,7 @@ async fn start_test_control_plane(tmp_dir: &Path) -> (String, Arc<dyn ServerStor
             extra_upstream_ca_pem: None,
             aws_oidc_rsa_bits: 2048,
             aws_oidc_issuer: None,
+            ..SecurityConfig::default()
         },
         dirs: DirsConfig {
             providers: None,
@@ -1405,6 +1406,79 @@ async fn e2e_cli_admin_full_control_plane_parity() {
         .await;
     assert!(logout_out.success);
     assert!(!xdg_login.join("cx").join("credentials.json").exists());
+
+    // 10b. Automatic refresh token rotation on expired access token + server-side logout revocation
+    let admin_principal = store
+        .verify_access_token(ADMIN_TOKEN)
+        .await
+        .unwrap()
+        .expect("bootstrap admin token should exist");
+    let rt_initial = "cx_rt_e2e_initial_refresh_token_0001";
+    store
+        .insert_refresh_token(&admin_principal.user.id, "oidc-cli-login", rt_initial, None)
+        .await
+        .unwrap();
+    let xdg_refresh = tmp.path().join("xdg-refresh");
+    std::fs::create_dir_all(xdg_refresh.join("cx")).unwrap();
+    let creds_path = xdg_refresh.join("cx").join("credentials.json");
+    std::fs::write(
+        &creds_path,
+        serde_json::json!({
+            "server_url": server_url,
+            "access_token": "cx_at_expired_or_invalid_token",
+            "access_token_expires_at": 1,
+            "refresh_token": rt_initial,
+            "default_profile": "dev"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // First `cx whoami` should transparently rotate the refresh token and succeed
+    let refreshed_whoami = cx
+        .run_with(&["whoami", "--json"], None, None, None, Some(&xdg_refresh))
+        .await;
+    assert!(
+        refreshed_whoami.success,
+        "whoami with expired access_token + valid refresh_token failed: {}",
+        refreshed_whoami.stderr
+    );
+    let refreshed_whoami_json: Value = serde_json::from_str(&refreshed_whoami.stdout).unwrap();
+    assert_eq!(refreshed_whoami_json["email"], "alice@example.com");
+
+    // Verify rotated credentials were persisted to disk
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&creds_path).unwrap()).unwrap();
+    let rotated_at = persisted["access_token"].as_str().unwrap().to_string();
+    let rotated_rt = persisted["refresh_token"].as_str().unwrap().to_string();
+    assert!(rotated_at.starts_with("cx_at_"));
+    assert_ne!(rotated_at, "cx_at_expired_or_invalid_token");
+    assert!(rotated_rt.starts_with("cx_rt_"));
+    assert_ne!(rotated_rt, rt_initial);
+    assert_eq!(persisted["default_profile"], "dev");
+
+    // Second `cx whoami` succeeds with the rotated access token
+    let second_whoami = cx
+        .run_with(&["whoami", "--json"], None, None, None, Some(&xdg_refresh))
+        .await;
+    assert!(second_whoami.success, "second whoami failed: {}", second_whoami.stderr);
+
+    // `cx logout` revokes the rotated refresh token server-side and deletes credentials.json
+    let refresh_logout = cx
+        .run_with(&["logout"], None, None, None, Some(&xdg_refresh))
+        .await;
+    assert!(refresh_logout.success);
+    assert!(!creds_path.exists());
+
+    // Confirm the revoked refresh token can no longer be used
+    let http = reqwest::Client::new();
+    let post_logout_refresh = http
+        .post(format!("{server_url}/v1/auth/cli/refresh"))
+        .json(&serde_json::json!({ "refresh_token": rotated_rt }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_logout_refresh.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Delete staging profile
     cx.ok(&["profile", "delete", "staging"]).await;

@@ -190,6 +190,7 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
             extra_upstream_ca_pem: Some(gh_ca_pem),
             aws_oidc_rsa_bits: 2048,
             aws_oidc_issuer: None,
+            ..SecurityConfig::default()
         },
         dirs: DirsConfig {
             providers: None,
@@ -259,6 +260,8 @@ async fn daemon_proxy_rotates_expired_session_and_shell_activation_works_e2e() {
     let creds = ClientCredentials {
         server_url: http_base.clone(),
         access_token: "cx_alice_daemon_token".into(),
+        access_token_expires_at: None,
+        refresh_token: None,
         quic_ca_path: Some(quic_cert_path.clone()),
         default_profile: Some("dev".into()),
     };
