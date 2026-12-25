@@ -109,8 +109,9 @@ export interface PlatformSpec {
 }
 
 export interface Oauth2ConnectInfo {
+  flow: "authorization_code" | "device_code"
   authorize_url: string
-  callback_url: string
+  callback_url?: string | null
   default_scopes: string[]
   client_credentials_ready: boolean
   can_connect: boolean
@@ -119,6 +120,20 @@ export interface Oauth2ConnectInfo {
 export interface Oauth2ConnectStartResponse {
   authorize_url: string
   callback_url: string
+}
+
+export interface Oauth2DeviceStartResponse {
+  tx_id: string
+  user_code: string
+  verification_uri: string
+  verification_uri_complete?: string | null
+  expires_in: number
+  interval: number
+}
+
+export interface Oauth2DevicePollResponse {
+  status: "pending" | "slow_down" | "connected" | "expired" | "denied"
+  error?: string | null
 }
 
 export interface PlatformOverview {
@@ -433,6 +448,16 @@ export interface CxApiClient {
     platformId: string,
     scopes: string[]
   ): Promise<Oauth2ConnectStartResponse>
+  startPlatformOauth2Device(
+    profile: string,
+    platformId: string,
+    scopes: string[]
+  ): Promise<Oauth2DeviceStartResponse>
+  pollPlatformOauth2Device(
+    profile: string,
+    platformId: string,
+    txId: string
+  ): Promise<Oauth2DevicePollResponse>
   listVirtualKeys(profile?: string, signal?: AbortSignal): Promise<VirtualKeySummary[]>
   createVirtualKey(payload: CreateVirtualKeyRequest): Promise<CreateVirtualKeyResponse>
   revokeVirtualKey(id: string): Promise<void>
@@ -598,6 +623,22 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
         {
           method: "POST",
           body: JSON.stringify({ scopes }),
+        }
+      ),
+    startPlatformOauth2Device: (profile, platformId, scopes) =>
+      request<Oauth2DeviceStartResponse>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/platforms/${encodeURIComponent(platformId)}/oauth2/device/start`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scopes }),
+        }
+      ),
+    pollPlatformOauth2Device: (profile, platformId, txId) =>
+      request<Oauth2DevicePollResponse>(
+        `/v1/console/profiles/${encodeURIComponent(profile)}/platforms/${encodeURIComponent(platformId)}/oauth2/device/poll`,
+        {
+          method: "POST",
+          body: JSON.stringify({ tx_id: txId }),
         }
       ),
     listVirtualKeys: (profile, signal) => {

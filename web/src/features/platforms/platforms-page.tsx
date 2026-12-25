@@ -21,6 +21,7 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react"
+import { useQueryClient } from "@tanstack/react-query"
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { toast } from "sonner"
 import {
@@ -149,6 +150,7 @@ import {
 } from "@/hooks/use-console-queries"
 import {
   getErrorMessage,
+  type Oauth2DeviceStartResponse,
   type PlatformDetail,
   type PlatformSpec,
   type PolicyRule,
@@ -481,17 +483,40 @@ export function Oauth2ConnectPanel({
   connect: NonNullable<PlatformDetail["oauth2_connect"]>
 }) {
   const { t } = useI18n()
-  const { api } = useAuth()
+  const { api, refreshContext } = useAuth()
+  const queryClient = useQueryClient()
   const [scopesText, setScopesText] = useState(() =>
     connect.default_scopes.join("\n")
   )
   const [submitting, setSubmitting] = useState(false)
+  const [deviceSession, setDeviceSession] =
+    useState<Oauth2DeviceStartResponse | null>(null)
+  const pollTimerRef = useRef<number | null>(null)
+
+  const clearPollTimer = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current)
+      pollTimerRef.current = null
+    }
+  }
 
   useEffect(() => {
     setScopesText(connect.default_scopes.join("\n"))
+    clearPollTimer()
+    setDeviceSession(null)
+    setSubmitting(false)
   }, [platformId, connect.default_scopes])
 
+  useEffect(() => clearPollTimer, [])
+
+  const parseScopes = () =>
+    scopesText
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+
   const handleCopyCallback = async () => {
+    if (!connect.callback_url) return
     try {
       await navigator.clipboard.writeText(connect.callback_url)
       toast.success(t("platforms.oauth2CallbackCopied"))
@@ -500,21 +525,97 @@ export function Oauth2ConnectPanel({
     }
   }
 
+  const handleCopyUserCode = async () => {
+    if (!deviceSession) return
+    try {
+      await navigator.clipboard.writeText(deviceSession.user_code)
+      toast.success(t("platforms.oauth2DeviceCodeCopied"))
+    } catch {
+      toast.error(deviceSession.user_code)
+    }
+  }
+
+  const handleCancelDevice = () => {
+    clearPollTimer()
+    setDeviceSession(null)
+    setSubmitting(false)
+  }
+
+  const scheduleDevicePoll = (txId: string, intervalSecs: number) => {
+    clearPollTimer()
+    pollTimerRef.current = window.setTimeout(async () => {
+      if (!api) return
+      try {
+        const res = await api.pollPlatformOauth2Device(
+          profileName,
+          platformId,
+          txId
+        )
+        if (res.status === "pending") {
+          scheduleDevicePoll(txId, intervalSecs)
+          return
+        }
+        if (res.status === "slow_down") {
+          scheduleDevicePoll(txId, Math.min(intervalSecs + 5, 30))
+          return
+        }
+        clearPollTimer()
+        setDeviceSession(null)
+        setSubmitting(false)
+        if (res.status === "connected") {
+          toast.success(
+            t("platforms.oauth2ConnectedToast", { platform: platformId })
+          )
+          await refreshContext()
+          await queryClient.invalidateQueries({
+            queryKey: ["console", "profile"],
+          })
+        } else if (res.status === "expired") {
+          toast.error(t("platforms.oauth2DeviceExpired"))
+        } else if (res.status === "denied") {
+          toast.error(
+            t("platforms.oauth2DeviceDenied", {
+              detail: res.error || "access_denied",
+            })
+          )
+        }
+      } catch (error) {
+        clearPollTimer()
+        setDeviceSession(null)
+        setSubmitting(false)
+        toast.error(getErrorMessage(error))
+      }
+    }, Math.max(intervalSecs, 2) * 1000)
+  }
+
   const handleConnect = async () => {
     if (!api) return
-    const scopes = scopesText
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const scopes = parseScopes()
     setSubmitting(true)
     try {
-      const res = await api.startPlatformOauth2(profileName, platformId, scopes)
-      window.location.assign(res.authorize_url)
+      if (connect.flow === "device_code") {
+        const res = await api.startPlatformOauth2Device(
+          profileName,
+          platformId,
+          scopes
+        )
+        setDeviceSession(res)
+        scheduleDevicePoll(res.tx_id, res.interval || 5)
+      } else {
+        const res = await api.startPlatformOauth2(
+          profileName,
+          platformId,
+          scopes
+        )
+        window.location.assign(res.authorize_url)
+      }
     } catch (error) {
       toast.error(getErrorMessage(error))
       setSubmitting(false)
     }
   }
+
+  const isDeviceFlow = connect.flow === "device_code"
 
   return (
     <div className="rounded-lg border bg-card p-4 flex flex-col gap-3">
@@ -525,34 +626,37 @@ export function Oauth2ConnectPanel({
         </div>
       </div>
 
-      <div className="flex flex-col gap-1.5">
-        <span className="text-xs text-muted-foreground">
-          {t("platforms.oauth2CallbackLabel")}
-        </span>
-        <div className="flex items-center gap-2">
-          <code className="flex-1 rounded-md border bg-muted/50 px-2.5 py-1.5 font-mono text-xs break-all">
-            {connect.callback_url}
-          </code>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleCopyCallback}
-          >
-            <Copy className="size-3.5" />
-          </Button>
+      {!isDeviceFlow && connect.callback_url && (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs text-muted-foreground">
+            {t("platforms.oauth2CallbackLabel")}
+          </span>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 rounded-md border bg-muted/50 px-2.5 py-1.5 font-mono text-xs break-all">
+              {connect.callback_url}
+            </code>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleCopyCallback}
+            >
+              <Copy className="size-3.5" />
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="flex flex-col gap-1.5">
         <span className="text-xs text-muted-foreground">
           {t("platforms.oauth2ScopesLabel")}
         </span>
         <textarea
-          rows={3}
+          rows={isDeviceFlow ? 2 : 3}
           value={scopesText}
+          disabled={Boolean(deviceSession)}
           onChange={(e) => setScopesText(e.target.value)}
-          className="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
         />
       </div>
 
@@ -562,19 +666,74 @@ export function Oauth2ConnectPanel({
         </p>
       )}
 
-      <div className="flex justify-end">
-        <Button
-          type="button"
-          size="sm"
-          disabled={!connect.can_connect || submitting}
-          onClick={handleConnect}
-        >
-          <ExternalLink className="size-3.5" />
-          {submitting
-            ? t("platforms.oauth2Connecting")
-            : t("platforms.oauth2ConnectButton")}
-        </Button>
-      </div>
+      {deviceSession ? (
+        <div className="rounded-md border bg-muted/40 p-3 flex flex-col gap-2.5">
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-muted-foreground">
+              {t("platforms.oauth2DeviceCodeLabel")}
+            </span>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 rounded-md border bg-background px-3 py-1.5 font-mono text-sm font-semibold tracking-wider">
+                {deviceSession.user_code}
+              </code>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCopyUserCode}
+              >
+                <Copy className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <RefreshCw className="size-3.5 animate-spin" />
+              <span>{t("platforms.oauth2DeviceWaiting")}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCancelDevice}
+              >
+                {t("platforms.oauth2DeviceCancel")}
+              </Button>
+              <Button asChild size="sm">
+                <a
+                  href={
+                    deviceSession.verification_uri_complete ||
+                    deviceSession.verification_uri
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <ExternalLink className="size-3.5" />
+                  {t("platforms.oauth2DeviceOpenLink")}
+                </a>
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            size="sm"
+            disabled={!connect.can_connect || submitting}
+            onClick={handleConnect}
+          >
+            <ExternalLink className="size-3.5" />
+            {submitting
+              ? t("platforms.oauth2Connecting")
+              : isDeviceFlow
+                ? t("platforms.oauth2DeviceStartButton")
+                : t("platforms.oauth2ConnectButton")}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

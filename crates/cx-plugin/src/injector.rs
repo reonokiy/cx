@@ -53,7 +53,9 @@ pub struct AwsSigV4Info<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct Oauth2RefreshInfo<'a> {
     pub authorize_url: Option<&'a str>,
+    pub device_authorize_url: Option<&'a str>,
     pub token_url: &'a str,
+    pub static_client_id: Option<&'a str>,
     pub client_id_field: &'a str,
     pub client_secret_field: Option<&'a str>,
     pub refresh_token_field: &'a str,
@@ -204,7 +206,9 @@ impl AuthInjector for BearerHeaderInjector {
 pub struct Oauth2RefreshInjector {
     pub inner: BearerHeaderInjector,
     pub authorize_url: Option<String>,
+    pub device_authorize_url: Option<String>,
     pub token_url: String,
+    pub static_client_id: Option<String>,
     pub client_id_field: String,
     pub client_secret_field: Option<String>,
     pub refresh_token_field: String,
@@ -230,7 +234,9 @@ impl AuthInjector for Oauth2RefreshInjector {
     fn oauth2_refresh_info(&self) -> Option<Oauth2RefreshInfo<'_>> {
         Some(Oauth2RefreshInfo {
             authorize_url: self.authorize_url.as_deref(),
+            device_authorize_url: self.device_authorize_url.as_deref(),
             token_url: &self.token_url,
+            static_client_id: self.static_client_id.as_deref(),
             client_id_field: &self.client_id_field,
             client_secret_field: self.client_secret_field.as_deref(),
             refresh_token_field: &self.refresh_token_field,

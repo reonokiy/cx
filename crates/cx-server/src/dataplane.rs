@@ -88,6 +88,38 @@ impl DataPlaneHandler {
         Ok(TlsConnector::from(Arc::new(tls_cfg)))
     }
 
+    async fn persist_rotated_refresh_token(
+        &self,
+        bindings: &BTreeMap<String, SecretBinding>,
+        slot: &str,
+        owner_user_id: &str,
+        new_refresh_token: &str,
+        platform_id: &str,
+    ) {
+        let Some(SecretBinding::Db { scope, name, field }) = bindings.get(slot) else {
+            return;
+        };
+        let (scope_str, owner) = match scope {
+            SecretScope::Shared => ("shared", None),
+            SecretScope::Personal => ("personal", Some(owner_user_id)),
+        };
+        let key = field.as_deref().unwrap_or(slot).to_string();
+        let mut fields = BTreeMap::new();
+        fields.insert(key, new_refresh_token.to_string());
+        if let Err(err) = self
+            .store
+            .upsert_encrypted_secret(name, scope_str, owner, &fields)
+            .await
+        {
+            warn!(
+                platform = %platform_id,
+                secret = %name,
+                error = %err,
+                "failed persisting rotated OAuth2 refresh_token"
+            );
+        }
+    }
+
     async fn resolve_secret_map(
         &self,
         bindings: &BTreeMap<String, SecretBinding>,
@@ -622,7 +654,11 @@ impl TunnelHandler for DataPlaneHandler {
                     let Some(info) = inj.oauth2_refresh_info() else {
                         continue;
                     };
-                    let Some(client_id) = secret_map.get(info.client_id_field) else {
+                    let client_id_owned = if let Some(static_cid) = info.static_client_id {
+                        static_cid.to_string()
+                    } else if let Some(client_id) = secret_map.get(info.client_id_field) {
+                        client_id.expose_secret().to_string()
+                    } else {
                         let msg = format!(
                             "missing required OAuth2 secret field '{}'",
                             info.client_id_field
@@ -688,7 +724,6 @@ impl TunnelHandler for DataPlaneHandler {
                         let _ = write_l7_error(&mut send, 502, "SECRET_UNAVAILABLE", &msg).await;
                         return;
                     };
-                    let client_id_owned = client_id.expose_secret().to_string();
                     let refresh_token_owned = refresh_token.expose_secret().to_string();
                     match self
                         .oauth2_refresh
@@ -701,11 +736,21 @@ impl TunnelHandler for DataPlaneHandler {
                         })
                         .await
                     {
-                        Ok(tok) => {
+                        Ok(outcome) => {
                             secret_map.insert(
                                 info.access_token_field.to_string(),
-                                SecretString::from(tok.access_token().to_string()),
+                                SecretString::from(outcome.token.access_token().to_string()),
                             );
+                            if let Some(rotated) = outcome.rotated_refresh_token {
+                                self.persist_rotated_refresh_token(
+                                    owner.secret_bindings,
+                                    info.refresh_token_field,
+                                    &session.claims.uid,
+                                    rotated.expose_secret(),
+                                    owner.id,
+                                )
+                                .await;
+                            }
                         }
                         Err(e) => {
                             let msg = format!("OAuth2 refresh token exchange failed: {e}");

@@ -52,6 +52,22 @@ pub struct PendingOauth2Connect {
     pub expires_at: i64,
 }
 
+pub struct PendingOauth2DeviceConnect {
+    pub user_id: String,
+    pub profile: String,
+    pub platform_id: String,
+    pub secret_scope: String,
+    pub secret_owner_user_id: Option<String>,
+    pub secret_name: String,
+    pub refresh_token_field: String,
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: Option<secrecy::SecretString>,
+    pub device_code: secrecy::SecretString,
+    pub requested_scopes: Vec<String>,
+    pub expires_at: i64,
+}
+
 pub struct ControlPlaneState {
     pub external_url: String,
     pub quic_public_addr: String,
@@ -68,6 +84,7 @@ pub struct ControlPlaneState {
     pub aws_oidc: Option<Arc<AwsOidcIssuer>>,
     pub oauth2_refresh: Option<Arc<Oauth2RefreshClient>>,
     pub oauth2_pending: tokio::sync::RwLock<HashMap<String, PendingOauth2Connect>>,
+    pub oauth2_device_pending: tokio::sync::RwLock<HashMap<String, PendingOauth2DeviceConnect>>,
     pub profiles: Arc<ArcSwap<BTreeMap<String, Arc<ResolvedProfile>>>>,
     pub registry: ProviderRegistry,
     pub profile_write: tokio::sync::Mutex<()>,
@@ -1684,6 +1701,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             aws_oidc: Some(AwsOidcIssuer::new(&external_url, Arc::clone(&store))),
             oauth2_refresh: None,
             oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            oauth2_device_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(profiles)),
             registry,
             profile_write: tokio::sync::Mutex::new(()),

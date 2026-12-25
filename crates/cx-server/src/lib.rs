@@ -360,6 +360,7 @@ pub async fn start_server_with_store(
         aws_oidc: Some(aws_oidc),
         oauth2_refresh: Some(oauth2_refresh),
         oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+        oauth2_device_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         profiles,
         registry,
         profile_write: tokio::sync::Mutex::new(()),

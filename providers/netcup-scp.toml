@@ -1,0 +1,47 @@
+id = "netcup-scp"
+name = "Netcup SCP"
+icon = "netcup"
+version = "1.0.0"
+description = "Netcup Server Control Panel (SCP) REST API — VPS & Root Server management via Keycloak OAuth2 Device Flow & refresh_token"
+
+[virtual_key]
+format = "random"
+prefix = "cx_nc_scp_"
+length = 32
+charset = "alnum"
+
+[params]
+host = { default = "www.servercontrolpanel.de", label = "SCP 域名", description = "Netcup Server Control Panel 域名（不含协议），默认 www.servercontrolpanel.de" }
+realm = { default = "scp", label = "Keycloak Realm", description = "Netcup SCP OIDC Realm 名称，默认 scp" }
+env_var = { default = "NETCUP_SCP_TOKEN", label = "Token 环境变量名", description = "cx exec / cx activate 注入虚拟访问令牌时使用的环境变量名" }
+
+[env]
+"{{env_var}}" = "{{virtual_key}}"
+
+# Tier 1: 服务端使用 Keycloak offline refresh_token 自动换取短期 access_token 并注入 Bearer 头
+[[inject]]
+id = "netcup-scp-oauth2"
+mode = "oauth2_refresh"
+device_authorize_url = "https://{{host}}/realms/{{realm}}/protocol/openid-connect/auth/device"
+token_url = "https://{{host}}/realms/{{realm}}/protocol/openid-connect/token"
+client_id = "scp"
+secret = "refresh_token"
+oauth_default_scopes = [
+    "openid",
+    "offline_access",
+]
+hosts = ["{{host}}"]
+
+# Preset `readonly`: 仅允许查询服务器、任务、网络、镜像与监控指标
+[[presets.readonly]]
+effect = "allow"
+methods = ["GET", "HEAD"]
+hosts = ["{{host}}"]
+paths = ["/scp-core/api/**"]
+
+# Preset `full`: 允许全部 SCP REST API 操作（含开关机、快照、防火墙、rDNS 与重装等）
+[[presets.full]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/scp-core/api/**"]

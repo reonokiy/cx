@@ -15,6 +15,7 @@ pub const BUILTIN_S3_TOML: &str = include_str!("../../../providers/s3.toml");
 pub const BUILTIN_GOOGLE_WORKSPACE_TOML: &str =
     include_str!("../../../providers/google-workspace.toml");
 pub const BUILTIN_TELEGRAM_BOT_TOML: &str = include_str!("../../../providers/telegram-bot.toml");
+pub const BUILTIN_NETCUP_SCP_TOML: &str = include_str!("../../../providers/netcup-scp.toml");
 
 /// Clean declarative service provider manifest (`providers/<id>.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,10 +275,20 @@ pub struct InjectRuleConfig {
     /// built-in OAuth2 Connect flow to obtain and store a `refresh_token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize_url: Option<String>,
+    /// `oauth2_refresh`: optional HTTPS OAuth2 Device Authorization endpoint URL (RFC 8628,
+    /// e.g. `https://www.servercontrolpanel.de/realms/scp/protocol/openid-connect/auth/device`)
+    /// used by public CLI/device clients to obtain a `refresh_token` without a redirect URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorize_url: Option<String>,
     /// `oauth2_refresh`: HTTPS OAuth2 token endpoint URL (e.g. `https://oauth2.googleapis.com/token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
-    /// `oauth2_refresh`: secret field holding the OAuth2 `client_id` (default `client_id`).
+    /// `oauth2_refresh`: optional static public OAuth2 `client_id` (e.g. `"scp"` for Keycloak
+    /// public clients). When set, `client_id` is not required as a secret slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// `oauth2_refresh`: secret field holding the OAuth2 `client_id` (default `client_id`,
+    /// ignored when static `client_id` is configured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id_secret: Option<String>,
     /// `oauth2_refresh`: optional secret field holding the OAuth2 `client_secret`.
@@ -320,6 +331,14 @@ impl InjectRuleConfig {
             .to_string()
     }
 
+    /// Static public OAuth2 `client_id` configured directly on the injector, if any.
+    pub fn static_client_id(&self) -> Option<&str> {
+        self.client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Effective client-id secret field for `oauth2_refresh`.
     pub fn effective_client_id_field(&self) -> String {
         self.client_id_secret
@@ -351,7 +370,9 @@ impl InjectRuleConfig {
                 }
             }
             InjectMode::Oauth2Refresh => {
-                out.push(self.effective_client_id_field());
+                if self.static_client_id().is_none() {
+                    out.push(self.effective_client_id_field());
+                }
                 if let Some(cs) = self.effective_client_secret_field()
                     && !out.contains(&cs)
                 {

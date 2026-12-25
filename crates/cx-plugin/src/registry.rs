@@ -20,9 +20,10 @@ use crate::injector::{
 use crate::manifest::{
     BUILTIN_AWS_TOML, BUILTIN_FORGEJO_TOML, BUILTIN_GENERIC_HTTP_TOML, BUILTIN_GITHUB_TOML,
     BUILTIN_GOOGLE_WORKSPACE_TOML, BUILTIN_HUGGINGFACE_TOML, BUILTIN_MCP_HTTP_TOML,
-    BUILTIN_OPENAI_TOML, BUILTIN_S3_TOML, BUILTIN_TELEGRAM_BOT_TOML, FileRuleTemplate, InjectMode,
-    InjectRuleConfig, McpAuthMode, McpEndpointTemplate, McpServerSpec, PolicyRuleConfig,
-    ProviderManifest, build_mcp_preset_rules, render_client_template, render_params,
+    BUILTIN_NETCUP_SCP_TOML, BUILTIN_OPENAI_TOML, BUILTIN_S3_TOML, BUILTIN_TELEGRAM_BOT_TOML,
+    FileRuleTemplate, InjectMode, InjectRuleConfig, McpAuthMode, McpEndpointTemplate,
+    McpServerSpec, PolicyRuleConfig, ProviderManifest, build_mcp_preset_rules,
+    render_client_template, render_params,
 };
 use crate::mcp::{is_valid_mcp_alias, parse_mcp_endpoint_url};
 use crate::policy::{CompiledPolicy, PolicyCompileError};
@@ -1748,6 +1749,7 @@ impl ProviderRegistry {
                 ("builtin:s3.toml", BUILTIN_S3_TOML),
                 ("builtin:google-workspace.toml", BUILTIN_GOOGLE_WORKSPACE_TOML),
                 ("builtin:telegram-bot.toml", BUILTIN_TELEGRAM_BOT_TOML),
+                ("builtin:netcup-scp.toml", BUILTIN_NETCUP_SCP_TOML),
             ] {
                 let m = parse_manifest(name, src)?;
                 base.insert(m.id.clone(), (m, ProviderSource::Builtin));
@@ -2166,7 +2168,9 @@ fn validate_inject_oauth2_refresh(
 ) -> Result<(), PluginError> {
     if inj.mode != InjectMode::Oauth2Refresh {
         if inj.authorize_url.is_some()
+            || inj.device_authorize_url.is_some()
             || inj.token_url.is_some()
+            || inj.client_id.is_some()
             || inj.client_id_secret.is_some()
             || inj.client_secret_secret.is_some()
             || inj.oauth_scope.is_some()
@@ -2190,6 +2194,33 @@ fn validate_inject_oauth2_refresh(
         let rendered_auth = render_params(raw_auth, params);
         if !rendered_auth.trim().is_empty() {
             validate_oauth2_token_url(&rendered_auth, inj_id)?;
+        }
+    }
+    if let Some(raw_device) = inj.device_authorize_url.as_deref() {
+        let rendered_device = render_params(raw_device, params);
+        if !rendered_device.trim().is_empty() {
+            validate_oauth2_token_url(&rendered_device, inj_id)?;
+        }
+    }
+    if let Some(raw_cid) = inj.client_id.as_deref() {
+        let rendered_cid = render_params(raw_cid, params);
+        if rendered_cid.trim().is_empty()
+            || rendered_cid
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(PluginError::InvalidManifest(format!(
+                "oauth2_refresh injector '{inj_id}' has invalid static `client_id`"
+            )));
+        }
+        if inj
+            .client_id_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(PluginError::InvalidManifest(format!(
+                "oauth2_refresh injector '{inj_id}' cannot set both static `client_id` and `client_id_secret`"
+            )));
         }
     }
     if let Some(scope) = &inj.oauth_scope {
@@ -2605,6 +2636,19 @@ fn build_injector(
             if let Some(auth_url) = &authorize_url {
                 validate_oauth2_token_url(auth_url, &id)?;
             }
+            let device_authorize_url = cfg
+                .device_authorize_url
+                .as_deref()
+                .map(|u| render_params(u, params).trim().to_string())
+                .filter(|u| !u.is_empty());
+            if let Some(dev_url) = &device_authorize_url {
+                validate_oauth2_token_url(dev_url, &id)?;
+            }
+            let static_client_id = cfg
+                .client_id
+                .as_deref()
+                .map(|c| render_params(c, params).trim().to_string())
+                .filter(|c| !c.is_empty());
             let scope = cfg
                 .oauth_scope
                 .as_deref()
@@ -2642,7 +2686,9 @@ fn build_injector(
                     secret_field: access_token_field,
                 },
                 authorize_url,
+                device_authorize_url,
                 token_url,
+                static_client_id,
                 client_id_field: cfg.effective_client_id_field(),
                 client_secret_field: cfg.effective_client_secret_field(),
                 refresh_token_field: cfg.effective_secret_field(),
@@ -4148,7 +4194,7 @@ paths = ["/**"]
 
         // reload() preserves custom providers
         let count = reg.reload().unwrap();
-        assert_eq!(count, 12); // 10 builtins + file-svc + custom-git
+        assert_eq!(count, 13); // 11 builtins + file-svc + custom-git
         assert!(
             reg.list_provider_catalog()
                 .iter()
@@ -5312,5 +5358,132 @@ secret = "token"
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn netcup_scp_provider_resolves_static_client_id_device_flow_and_presets() {
+        let reg = ProviderRegistry::new(None, true, HostPatternValidator::default()).unwrap();
+        let catalog = reg.list_provider_catalog();
+        let entry = catalog
+            .iter()
+            .find(|p| p.id == "netcup-scp")
+            .expect("built-in netcup-scp provider");
+        assert_eq!(entry.name, "Netcup SCP");
+        assert_eq!(entry.icon.as_deref(), Some("netcup"));
+        // Static `client_id = "scp"` means only `refresh_token` is required as a secret slot.
+        assert_eq!(entry.secret_fields, vec!["refresh_token".to_string()]);
+        assert!(entry.presets.contains_key("readonly"));
+        assert!(entry.presets.contains_key("full"));
+
+        let make_profile = |preset: &str| {
+            let mut secrets = BTreeMap::new();
+            secrets.insert(
+                "refresh_token".into(),
+                SecretBinding::Inline {
+                    value: "rt-initial".into(),
+                },
+            );
+            reg.resolve_profile(&ProfileSpec {
+                name: format!("nc-{preset}"),
+                description: String::new(),
+                allowed_groups: vec![],
+                allowed_users: vec![],
+                deny_hosts: vec![],
+                fallback: DefaultRouteAction::ClientPassthrough,
+                platforms: vec![PlatformSpec {
+                    id: "netcup-scp".into(),
+                    provider_id: "netcup-scp".into(),
+                    params: BTreeMap::new(),
+                    secrets,
+                    virtual_key_override: None,
+                    preset: Some(preset.into()),
+                    rules: vec![],
+                    routing: PlatformRoutingOverride::default(),
+                    allow_insecure_http: false,
+                }],
+                mcp_servers: vec![],
+            })
+            .unwrap()
+        };
+
+        let ro = make_profile("readonly");
+        let full = make_profile("full");
+        let p = &ro.platforms["netcup-scp"];
+        assert_eq!(p.injectors.len(), 1);
+        let info = p.injectors[0]
+            .oauth2_refresh_info()
+            .expect("oauth2_refresh_info");
+        assert_eq!(info.static_client_id, Some("scp"));
+        assert_eq!(info.client_secret_field, None);
+        assert_eq!(info.refresh_token_field, "refresh_token");
+        assert_eq!(
+            info.device_authorize_url,
+            Some("https://www.servercontrolpanel.de/realms/scp/protocol/openid-connect/auth/device")
+        );
+        assert_eq!(
+            info.token_url,
+            "https://www.servercontrolpanel.de/realms/scp/protocol/openid-connect/token"
+        );
+        assert_eq!(
+            info.default_scopes,
+            &["openid".to_string(), "offline_access".to_string()]
+        );
+
+        // Policy presets: readonly allows GET /scp-core/api/**, blocks POST & Keycloak realm paths.
+        assert_eq!(
+            ro.platforms["netcup-scp"]
+                .policy
+                .evaluate("GET", "www.servercontrolpanel.de", "/scp-core/api/v1/servers"),
+            crate::policy::PolicyDecision::Allow
+        );
+        assert!(matches!(
+            ro.platforms["netcup-scp"].policy.evaluate(
+                "POST",
+                "www.servercontrolpanel.de",
+                "/scp-core/api/v1/servers/1/restart"
+            ),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            ro.platforms["netcup-scp"].policy.evaluate(
+                "GET",
+                "www.servercontrolpanel.de",
+                "/realms/scp/protocol/openid-connect/certs"
+            ),
+            crate::policy::PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            full.platforms["netcup-scp"].policy.evaluate(
+                "POST",
+                "www.servercontrolpanel.de",
+                "/scp-core/api/v1/servers/1/restart"
+            ),
+            crate::policy::PolicyDecision::Allow
+        );
+
+        // Validation: reject setting both static client_id and client_id_secret, and non-HTTPS device_authorize_url.
+        let both_cid = r#"
+id = "bad-oauth-both"
+[[inject]]
+id = "o"
+hosts = ["api.example.com"]
+mode = "oauth2_refresh"
+token_url = "https://auth.example.com/token"
+client_id = "pub"
+client_id_secret = "cid"
+"#;
+        assert!(reg.validate_custom_manifest(both_cid).is_err());
+
+        let http_device = r#"
+id = "bad-oauth-device"
+[[inject]]
+id = "o"
+hosts = ["api.example.com"]
+mode = "oauth2_refresh"
+device_authorize_url = "http://auth.example.com/device"
+token_url = "https://auth.example.com/token"
+client_id = "pub"
+"#;
+        assert!(reg.validate_custom_manifest(http_device).is_err());
     }
 }

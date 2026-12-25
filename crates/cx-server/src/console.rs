@@ -21,10 +21,13 @@ use uuid::Uuid;
 
 use crate::controlplane::{
     CONSOLE_OAUTH2_TX_COOKIE, CONSOLE_OIDC_TX_COOKIE, CONSOLE_SESSION_COOKIE, ControlPlaneState,
-    PendingOauth2Connect, WEB_OIDC_PENDING_STATUS, authenticate_request, build_cookie,
-    check_console_csrf, extract_cookie, is_https_external_url,
+    PendingOauth2Connect, PendingOauth2DeviceConnect, WEB_OIDC_PENDING_STATUS,
+    authenticate_request, build_cookie, check_console_csrf, extract_cookie, is_https_external_url,
 };
-use crate::oauth2_refresh::{Oauth2CodeExchangeRequest, build_authorize_url};
+use crate::oauth2_refresh::{
+    Oauth2CodeExchangeRequest, Oauth2DeviceAuthRequest, Oauth2DevicePollOutcome,
+    Oauth2DevicePollRequest, build_authorize_url,
+};
 use crate::store::{
     AuditEntry, AuditFilter, AuthPrincipal, CliLoginRecord, SecretMeta, StoreError,
     StoredCustomProvider, StoredProfile,
@@ -62,6 +65,14 @@ pub fn router() -> Router<Arc<ControlPlaneState>> {
         .route(
             "/v1/console/profiles/{profile}/platforms/{platform}/oauth2/start",
             post(oauth2_connect_start),
+        )
+        .route(
+            "/v1/console/profiles/{profile}/platforms/{platform}/oauth2/device/start",
+            post(oauth2_device_start),
+        )
+        .route(
+            "/v1/console/profiles/{profile}/platforms/{platform}/oauth2/device/poll",
+            post(oauth2_device_poll),
         )
         .route("/v1/console/oauth2/callback", get(oauth2_connect_callback))
         .route(
@@ -282,8 +293,10 @@ struct SecretSlotStatus {
 
 #[derive(Serialize)]
 struct Oauth2ConnectInfo {
+    flow: String,
     authorize_url: String,
-    callback_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callback_url: Option<String>,
     default_scopes: Vec<String>,
     client_credentials_ready: bool,
     can_connect: bool,
@@ -698,7 +711,20 @@ async fn build_oauth2_connect_info(
         .injectors
         .iter()
         .find_map(|inj| inj.oauth2_refresh_info())?;
-    let authorize_url = info.authorize_url?;
+    let (flow, authorize_url, callback_url) = if let Some(auth_url) = info.authorize_url {
+        (
+            "authorization_code".to_string(),
+            auth_url.to_string(),
+            Some(format!(
+                "{}/v1/console/oauth2/callback",
+                external_url.trim_end_matches('/')
+            )),
+        )
+    } else if let Some(dev_url) = info.device_authorize_url {
+        ("device_code".to_string(), dev_url.to_string(), None)
+    } else {
+        return None;
+    };
     let slot_ready = |field: &str| {
         secrets
             .iter()
@@ -706,7 +732,7 @@ async fn build_oauth2_connect_info(
             .map(|s| s.configured)
             .unwrap_or(false)
     };
-    let client_id_ready = slot_ready(info.client_id_field);
+    let client_id_ready = info.static_client_id.is_some() || slot_ready(info.client_id_field);
     let client_secret_ready = info.client_secret_field.map(slot_ready).unwrap_or(true);
     let client_credentials_ready = client_id_ready && client_secret_ready;
     let can_edit_refresh = secrets
@@ -714,10 +740,6 @@ async fn build_oauth2_connect_info(
         .find(|s| s.slot == info.refresh_token_field)
         .map(|s| s.can_edit && s.source == "db")
         .unwrap_or(false);
-    let callback_url = format!(
-        "{}/v1/console/oauth2/callback",
-        external_url.trim_end_matches('/')
-    );
     let mut effective_scopes = info.default_scopes.to_vec();
     if let Some(SecretBinding::Db { scope, name, .. }) =
         plat.secret_bindings.get(info.refresh_token_field)
@@ -735,7 +757,8 @@ async fn build_oauth2_connect_info(
         }
     }
     Some(Oauth2ConnectInfo {
-        authorize_url: authorize_url.to_string(),
+        flow,
+        authorize_url,
         callback_url,
         default_scopes: effective_scopes,
         client_credentials_ready,
@@ -1306,15 +1329,28 @@ async fn resolve_db_secret_field(
     }
 }
 
-async fn oauth2_connect_start(
-    State(state): State<Arc<ControlPlaneState>>,
-    headers: HeaderMap,
-    Path((profile_name, platform_id)): Path<(String, String)>,
-    Json(req): Json<Oauth2ConnectStartRequest>,
-) -> Result<Response, ApiError> {
-    check_console_csrf(&headers)?;
-    let principal = authenticate_request(&state, &headers).await?;
-    let admin = is_admin(&state, &principal);
+struct ResolvedOauth2ConnectTarget {
+    authorize_url: Option<String>,
+    device_authorize_url: Option<String>,
+    token_url: String,
+    extra_auth_params: BTreeMap<String, String>,
+    secret_scope: String,
+    secret_owner_user_id: Option<String>,
+    secret_name: String,
+    refresh_token_field: String,
+    client_id: String,
+    client_secret: Option<secrecy::SecretString>,
+    scopes: Vec<String>,
+}
+
+async fn resolve_oauth2_connect_target(
+    state: &ControlPlaneState,
+    principal: &AuthPrincipal,
+    profile_name: &str,
+    platform_id: &str,
+    requested_scopes: Vec<String>,
+) -> Result<ResolvedOauth2ConnectTarget, ApiError> {
+    let admin = is_admin(state, principal);
 
     if !state.store.has_master_key() {
         return Err((
@@ -1326,7 +1362,7 @@ async fn oauth2_connect_start(
 
     let resolved_map = state.profiles.load();
     let resolved = resolved_map
-        .get(&profile_name)
+        .get(profile_name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("profile '{profile_name}' not found")))?;
     let permitted = resolved.user_has_access(
         &principal.user.id,
@@ -1335,12 +1371,12 @@ async fn oauth2_connect_start(
     ) && principal
         .allowed_profiles
         .as_ref()
-        .map(|set| set.contains(&profile_name))
+        .map(|set| set.iter().any(|p| p == profile_name))
         .unwrap_or(true);
     if !admin && !permitted {
         return Err((StatusCode::FORBIDDEN, "access denied to profile".into()));
     }
-    let plat = resolved.platforms.get(&platform_id).ok_or_else(|| {
+    let plat = resolved.platforms.get(platform_id).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             format!("platform '{platform_id}' not found in profile '{profile_name}'"),
@@ -1356,12 +1392,6 @@ async fn oauth2_connect_start(
                 format!("platform '{platform_id}' does not use oauth2_refresh"),
             )
         })?;
-    let authorize_url_base = info.authorize_url.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("platform '{platform_id}' has no OAuth2 authorize_url configured"),
-        )
-    })?;
 
     // Check permission & DB binding for storing refresh_token.
     let refresh_binding = plat
@@ -1373,7 +1403,8 @@ async fn oauth2_connect_start(
                 format!("missing secret binding for '{}'", info.refresh_token_field),
             )
         })?;
-    let (secret_scope, secret_owner_user_id, secret_name, refresh_field) = match refresh_binding {
+    let (secret_scope, secret_owner_user_id, secret_name, refresh_token_field) = match refresh_binding
+    {
         SecretBinding::Db { scope, name, field } => match scope {
             SecretScope::Shared => {
                 if !admin {
@@ -1418,18 +1449,21 @@ async fn oauth2_connect_start(
         }
     };
 
-    let client_id_binding = plat
-        .secret_bindings
-        .get(info.client_id_field)
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("missing secret binding for '{}'", info.client_id_field),
-            )
-        })?;
-    let client_id =
-        resolve_db_secret_field(&state, client_id_binding, &principal.user.id, info.client_id_field)
-            .await?;
+    let client_id = if let Some(static_cid) = info.static_client_id {
+        static_cid.to_string()
+    } else {
+        let client_id_binding = plat
+            .secret_bindings
+            .get(info.client_id_field)
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("missing secret binding for '{}'", info.client_id_field),
+                )
+            })?;
+        resolve_db_secret_field(state, client_id_binding, &principal.user.id, info.client_id_field)
+            .await?
+    };
 
     let client_secret = match info.client_secret_field {
         Some(cs_field) => {
@@ -1440,21 +1474,108 @@ async fn oauth2_connect_start(
                 )
             })?;
             Some(secrecy::SecretString::from(
-                resolve_db_secret_field(&state, cs_binding, &principal.user.id, cs_field).await?,
+                resolve_db_secret_field(state, cs_binding, &principal.user.id, cs_field).await?,
             ))
         }
         None => None,
     };
 
-    let scopes: Vec<String> = if req.scopes.is_empty() {
+    let scopes: Vec<String> = if requested_scopes.is_empty() {
         info.default_scopes.to_vec()
     } else {
-        req.scopes
+        requested_scopes
             .into_iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
     };
+
+    Ok(ResolvedOauth2ConnectTarget {
+        authorize_url: info.authorize_url.map(str::to_string),
+        device_authorize_url: info.device_authorize_url.map(str::to_string),
+        token_url: info.token_url.to_string(),
+        extra_auth_params: info.extra_auth_params.clone(),
+        secret_scope,
+        secret_owner_user_id,
+        secret_name,
+        refresh_token_field,
+        client_id,
+        client_secret,
+        scopes,
+    })
+}
+
+async fn persist_oauth2_refresh_token(
+    state: &ControlPlaneState,
+    profile: &str,
+    platform_id: &str,
+    secret_scope: &str,
+    secret_owner_user_id: Option<&str>,
+    secret_name: &str,
+    refresh_token_field: &str,
+    refresh_token: &str,
+    granted_scopes: Vec<String>,
+    requested_scopes: Vec<String>,
+) -> Result<(), String> {
+    let mut fields = BTreeMap::new();
+    fields.insert(refresh_token_field.to_string(), refresh_token.to_string());
+    state
+        .store
+        .upsert_encrypted_secret(secret_name, secret_scope, secret_owner_user_id, &fields)
+        .await
+        .map_err(|err| {
+            tracing::error!(
+                profile = %profile,
+                platform = %platform_id,
+                error = %err,
+                "failed persisting OAuth2 refresh_token"
+            );
+            "failed_to_save_refresh_token".to_string()
+        })?;
+
+    let scopes_to_save = if !granted_scopes.is_empty() {
+        granted_scopes
+    } else {
+        requested_scopes
+    };
+    if !scopes_to_save.is_empty()
+        && let Ok(serialized) = serde_json::to_string(&scopes_to_save)
+    {
+        let key = oauth2_scopes_setting_key(secret_scope, secret_owner_user_id, secret_name);
+        if let Err(err) = state.store.set_setting(&key, &serialized).await {
+            tracing::warn!(
+                profile = %profile,
+                platform = %platform_id,
+                error = %err,
+                "failed persisting granted OAuth2 scopes"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn oauth2_connect_start(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, platform_id)): Path<(String, String)>,
+    Json(req): Json<Oauth2ConnectStartRequest>,
+) -> Result<Response, ApiError> {
+    check_console_csrf(&headers)?;
+    let principal = authenticate_request(&state, &headers).await?;
+    let target = resolve_oauth2_connect_target(
+        &state,
+        &principal,
+        &profile_name,
+        &platform_id,
+        req.scopes,
+    )
+    .await?;
+    let authorize_url_base = target.authorize_url.as_deref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("platform '{platform_id}' has no OAuth2 authorize_url configured"),
+        )
+    })?;
 
     let callback_url = format!(
         "{}/v1/console/oauth2/callback",
@@ -1468,12 +1589,12 @@ async fn oauth2_connect_start(
 
     let authorize_url = build_authorize_url(
         authorize_url_base,
-        &client_id,
+        &target.client_id,
         &callback_url,
-        &scopes,
+        &target.scopes,
         &oauth_state,
         &pkce_verifier,
-        info.extra_auth_params,
+        &target.extra_auth_params,
     );
 
     {
@@ -1486,16 +1607,16 @@ async fn oauth2_connect_start(
                 user_id: principal.user.id.clone(),
                 profile: profile_name,
                 platform_id,
-                secret_scope,
-                secret_owner_user_id,
-                secret_name,
-                refresh_token_field: refresh_field,
-                token_url: info.token_url.to_string(),
-                client_id,
-                client_secret,
+                secret_scope: target.secret_scope,
+                secret_owner_user_id: target.secret_owner_user_id,
+                secret_name: target.secret_name,
+                refresh_token_field: target.refresh_token_field,
+                token_url: target.token_url,
+                client_id: target.client_id,
+                client_secret: target.client_secret,
                 redirect_uri: callback_url.clone(),
                 pkce_verifier,
-                requested_scopes: scopes,
+                requested_scopes: target.scopes,
                 expires_at: now + expires_in_secs,
             },
         );
@@ -1516,6 +1637,215 @@ async fn oauth2_connect_start(
         response.headers_mut().append(header::SET_COOKIE, val);
     }
     Ok(response)
+}
+
+#[derive(Serialize)]
+struct Oauth2DeviceStartResponse {
+    tx_id: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: u64,
+}
+
+#[derive(Deserialize)]
+struct Oauth2DevicePollInput {
+    tx_id: String,
+}
+
+#[derive(Serialize)]
+struct Oauth2DevicePollResponse {
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn oauth2_device_start(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, platform_id)): Path<(String, String)>,
+    Json(req): Json<Oauth2ConnectStartRequest>,
+) -> Result<Json<Oauth2DeviceStartResponse>, ApiError> {
+    check_console_csrf(&headers)?;
+    let principal = authenticate_request(&state, &headers).await?;
+    let target = resolve_oauth2_connect_target(
+        &state,
+        &principal,
+        &profile_name,
+        &platform_id,
+        req.scopes,
+    )
+    .await?;
+    let device_authorize_url = target.device_authorize_url.as_deref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("platform '{platform_id}' has no OAuth2 device_authorize_url configured"),
+        )
+    })?;
+    let oauth2_client = state.oauth2_refresh.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OAuth2 client unavailable".into(),
+        )
+    })?;
+
+    let started = oauth2_client
+        .start_device_authorization(&Oauth2DeviceAuthRequest {
+            device_authorize_url,
+            client_id: &target.client_id,
+            client_secret: target.client_secret.as_ref().map(|s| s.expose_secret()),
+            scopes: &target.scopes,
+        })
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?;
+
+    let tx_id = generate_random_token("cxo2dev_", 24);
+    let now = Utc::now().timestamp();
+    {
+        let mut pending = state.oauth2_device_pending.write().await;
+        pending.retain(|_, tx| tx.expires_at > now);
+        pending.insert(
+            tx_id.clone(),
+            PendingOauth2DeviceConnect {
+                user_id: principal.user.id.clone(),
+                profile: profile_name,
+                platform_id,
+                secret_scope: target.secret_scope,
+                secret_owner_user_id: target.secret_owner_user_id,
+                secret_name: target.secret_name,
+                refresh_token_field: target.refresh_token_field,
+                token_url: target.token_url,
+                client_id: target.client_id,
+                client_secret: target.client_secret,
+                device_code: started.device_code,
+                requested_scopes: target.scopes,
+                expires_at: now + started.expires_in as i64,
+            },
+        );
+    }
+
+    Ok(Json(Oauth2DeviceStartResponse {
+        tx_id,
+        user_code: started.user_code,
+        verification_uri: started.verification_uri,
+        verification_uri_complete: started.verification_uri_complete,
+        expires_in: started.expires_in,
+        interval: started.interval,
+    }))
+}
+
+async fn oauth2_device_poll(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path((profile_name, platform_id)): Path<(String, String)>,
+    Json(req): Json<Oauth2DevicePollInput>,
+) -> Result<Json<Oauth2DevicePollResponse>, ApiError> {
+    check_console_csrf(&headers)?;
+    let principal = authenticate_request(&state, &headers).await?;
+    let oauth2_client = state.oauth2_refresh.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OAuth2 client unavailable".into(),
+        )
+    })?;
+
+    let now = Utc::now().timestamp();
+    let (token_url, client_id, client_secret, device_code) = {
+        let mut pending = state.oauth2_device_pending.write().await;
+        let Some(tx) = pending.get(&req.tx_id) else {
+            return Ok(Json(Oauth2DevicePollResponse {
+                status: "expired".into(),
+                error: Some("device authorization session not found or expired".into()),
+            }));
+        };
+        if tx.user_id != principal.user.id
+            || tx.profile != profile_name
+            || tx.platform_id != platform_id
+        {
+            return Err((StatusCode::FORBIDDEN, "device transaction mismatch".into()));
+        }
+        if now > tx.expires_at {
+            pending.remove(&req.tx_id);
+            return Ok(Json(Oauth2DevicePollResponse {
+                status: "expired".into(),
+                error: None,
+            }));
+        }
+        (
+            tx.token_url.clone(),
+            tx.client_id.clone(),
+            tx.client_secret.clone(),
+            tx.device_code.clone(),
+        )
+    };
+
+    let outcome = oauth2_client
+        .poll_device_token(&Oauth2DevicePollRequest {
+            token_url: &token_url,
+            client_id: &client_id,
+            client_secret: client_secret.as_ref().map(|s| s.expose_secret()),
+            device_code: device_code.expose_secret(),
+        })
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?;
+
+    match outcome {
+        Oauth2DevicePollOutcome::Pending => Ok(Json(Oauth2DevicePollResponse {
+            status: "pending".into(),
+            error: None,
+        })),
+        Oauth2DevicePollOutcome::SlowDown => Ok(Json(Oauth2DevicePollResponse {
+            status: "slow_down".into(),
+            error: None,
+        })),
+        Oauth2DevicePollOutcome::Expired => {
+            state.oauth2_device_pending.write().await.remove(&req.tx_id);
+            Ok(Json(Oauth2DevicePollResponse {
+                status: "expired".into(),
+                error: None,
+            }))
+        }
+        Oauth2DevicePollOutcome::Denied(detail) => {
+            state.oauth2_device_pending.write().await.remove(&req.tx_id);
+            Ok(Json(Oauth2DevicePollResponse {
+                status: "denied".into(),
+                error: Some(detail),
+            }))
+        }
+        Oauth2DevicePollOutcome::Complete(exchanged) => {
+            let tx = state
+                .oauth2_device_pending
+                .write()
+                .await
+                .remove(&req.tx_id)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::GONE,
+                        "device authorization transaction already consumed".into(),
+                    )
+                })?;
+            persist_oauth2_refresh_token(
+                &state,
+                &tx.profile,
+                &tx.platform_id,
+                &tx.secret_scope,
+                tx.secret_owner_user_id.as_deref(),
+                &tx.secret_name,
+                &tx.refresh_token_field,
+                exchanged.refresh_token.expose_secret(),
+                exchanged.granted_scopes,
+                tx.requested_scopes,
+            )
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            Ok(Json(Oauth2DevicePollResponse {
+                status: "connected".into(),
+                error: None,
+            }))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1631,56 +1961,21 @@ async fn oauth2_connect_callback(
         }
     };
 
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        tx.refresh_token_field.clone(),
-        exchanged.refresh_token.expose_secret().to_string(),
-    );
-    if let Err(err) = state
-        .store
-        .upsert_encrypted_secret(
-            &tx.secret_name,
-            &tx.secret_scope,
-            tx.secret_owner_user_id.as_deref(),
-            &fields,
-        )
-        .await
+    if let Err(err) = persist_oauth2_refresh_token(
+        &state,
+        &tx.profile,
+        &tx.platform_id,
+        &tx.secret_scope,
+        tx.secret_owner_user_id.as_deref(),
+        &tx.secret_name,
+        &tx.refresh_token_field,
+        exchanged.refresh_token.expose_secret(),
+        exchanged.granted_scopes,
+        tx.requested_scopes,
+    )
+    .await
     {
-        tracing::error!(
-            profile = %tx.profile,
-            platform = %tx.platform_id,
-            error = %err,
-            "failed persisting OAuth2 refresh_token"
-        );
-        return oauth2_redirect(
-            Some(&tx.profile),
-            "oauth2_error",
-            "failed_to_save_refresh_token",
-            secure,
-        );
-    }
-
-    let scopes_to_save = if !exchanged.granted_scopes.is_empty() {
-        exchanged.granted_scopes
-    } else {
-        tx.requested_scopes
-    };
-    if !scopes_to_save.is_empty()
-        && let Ok(serialized) = serde_json::to_string(&scopes_to_save)
-    {
-        let key = oauth2_scopes_setting_key(
-            &tx.secret_scope,
-            tx.secret_owner_user_id.as_deref(),
-            &tx.secret_name,
-        );
-        if let Err(err) = state.store.set_setting(&key, &serialized).await {
-            tracing::warn!(
-                profile = %tx.profile,
-                platform = %tx.platform_id,
-                error = %err,
-                "failed persisting granted OAuth2 scopes"
-            );
-        }
+        return oauth2_redirect(Some(&tx.profile), "oauth2_error", &err, secure);
     }
 
     oauth2_redirect(
@@ -2569,6 +2864,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             aws_oidc: None,
             oauth2_refresh: None,
             oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            oauth2_device_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),
@@ -2942,6 +3238,7 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
             aws_oidc: None,
             oauth2_refresh: None,
             oauth2_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            oauth2_device_pending: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             profiles: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             registry,
             profile_write: tokio::sync::Mutex::new(()),

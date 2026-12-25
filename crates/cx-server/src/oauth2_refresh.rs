@@ -54,6 +54,14 @@ pub struct Oauth2RefreshRequest<'a> {
     pub scope: Option<&'a str>,
 }
 
+#[derive(Debug)]
+pub struct Oauth2RefreshOutcome {
+    pub token: Arc<CachedAccessToken>,
+    /// Populated only on a live refresh when the upstream OAuth2 server rotates the
+    /// `refresh_token` and returns a new value distinct from the presented one.
+    pub rotated_refresh_token: Option<SecretString>,
+}
+
 pub struct Oauth2CodeExchangeRequest<'a> {
     pub token_url: &'a str,
     pub client_id: &'a str,
@@ -67,6 +75,39 @@ pub struct Oauth2CodeExchangeRequest<'a> {
 pub struct Oauth2CodeExchangeResult {
     pub refresh_token: SecretString,
     pub granted_scopes: Vec<String>,
+}
+
+pub struct Oauth2DeviceAuthRequest<'a> {
+    pub device_authorize_url: &'a str,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub scopes: &'a [String],
+}
+
+#[derive(Debug, Clone)]
+pub struct Oauth2DeviceAuthResponse {
+    pub device_code: SecretString,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+pub struct Oauth2DevicePollRequest<'a> {
+    pub token_url: &'a str,
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub device_code: &'a str,
+}
+
+#[derive(Debug)]
+pub enum Oauth2DevicePollOutcome {
+    Pending,
+    SlowDown,
+    Complete(Oauth2CodeExchangeResult),
+    Denied(String),
+    Expired,
 }
 
 pub fn build_authorize_url(
@@ -132,13 +173,16 @@ impl Oauth2RefreshClient {
     pub async fn exchange_refresh_token(
         &self,
         req: &Oauth2RefreshRequest<'_>,
-    ) -> Result<Arc<CachedAccessToken>, String> {
+    ) -> Result<Oauth2RefreshOutcome, String> {
         let cache_key = build_cache_key(req);
         let now = Instant::now();
         if let Some(cached) = self.cache.read().await.get(&cache_key).cloned()
             && !cached.needs_refresh(now)
         {
-            return Ok(cached);
+            return Ok(Oauth2RefreshOutcome {
+                token: cached,
+                rotated_refresh_token: None,
+            });
         }
 
         let parsed = parse_https_token_url(req.token_url)?;
@@ -158,6 +202,13 @@ impl Oauth2RefreshClient {
         let resp_body = self.post_form(&parsed, form_body).await?;
         let token_resp = parse_token_response(&resp_body)?;
 
+        let rotated_refresh_token = token_resp
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != req.refresh_token)
+            .map(|s| SecretString::from(s.to_string()));
+
         let expires_in = token_resp.expires_in.unwrap_or(DEFAULT_EXPIRES_IN_SECS);
         let margin = (expires_in / 2).min(REFRESH_MARGIN_SECS);
         let ttl = expires_in.saturating_sub(margin).max(1);
@@ -174,7 +225,62 @@ impl Oauth2RefreshClient {
             }
         }
         guard.insert(cache_key, Arc::clone(&cached));
-        Ok(cached)
+        if let Some(rotated) = &rotated_refresh_token {
+            let rotated_key = build_cache_key(&Oauth2RefreshRequest {
+                token_url: req.token_url,
+                client_id: req.client_id,
+                client_secret: req.client_secret,
+                refresh_token: rotated.expose_secret(),
+                scope: req.scope,
+            });
+            guard.insert(rotated_key, Arc::clone(&cached));
+        }
+        Ok(Oauth2RefreshOutcome {
+            token: cached,
+            rotated_refresh_token,
+        })
+    }
+
+    pub async fn start_device_authorization(
+        &self,
+        req: &Oauth2DeviceAuthRequest<'_>,
+    ) -> Result<Oauth2DeviceAuthResponse, String> {
+        let parsed = parse_https_token_url(req.device_authorize_url)?;
+        let scope_str = req
+            .scopes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut pairs: Vec<(&str, &str)> = vec![("client_id", req.client_id)];
+        if let Some(secret) = req.client_secret.filter(|s| !s.is_empty()) {
+            pairs.push(("client_secret", secret));
+        }
+        if !scope_str.is_empty() {
+            pairs.push(("scope", &scope_str));
+        }
+        let form_body = form_encode_pairs(&pairs);
+        let resp_body = self.post_form(&parsed, form_body).await?;
+        parse_device_auth_response(&resp_body)
+    }
+
+    pub async fn poll_device_token(
+        &self,
+        req: &Oauth2DevicePollRequest<'_>,
+    ) -> Result<Oauth2DevicePollOutcome, String> {
+        let parsed = parse_https_token_url(req.token_url)?;
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", req.device_code),
+            ("client_id", req.client_id),
+        ];
+        if let Some(secret) = req.client_secret.filter(|s| !s.is_empty()) {
+            pairs.push(("client_secret", secret));
+        }
+        let form_body = form_encode_pairs(&pairs);
+        let (status, resp_body) = self.post_form_raw(&parsed, form_body).await?;
+        parse_device_poll_response(status, &resp_body)
     }
 
     pub async fn exchange_authorization_code(
@@ -224,6 +330,22 @@ impl Oauth2RefreshClient {
     }
 
     async fn post_form(&self, target: &ParsedTokenUrl, body: String) -> Result<String, String> {
+        let (status, text) = self.post_form_raw(target, body).await?;
+        if !status.is_success() {
+            return Err(format!(
+                "OAuth2 token HTTP {}: {}",
+                status.as_u16(),
+                extract_oauth2_error(&text)
+            ));
+        }
+        Ok(text)
+    }
+
+    async fn post_form_raw(
+        &self,
+        target: &ParsedTokenUrl,
+        body: String,
+    ) -> Result<(http::StatusCode, String), String> {
         let tcp = tokio::time::timeout(
             Duration::from_secs(10),
             ssrf_safe_connect(&target.host, target.port, &self.ssrf_policy),
@@ -278,14 +400,7 @@ impl Oauth2RefreshClient {
             .map_err(|e| format!("OAuth2 token response read failed: {e}"))?
             .to_bytes();
         let text = String::from_utf8_lossy(&bytes).to_string();
-        if !status.is_success() {
-            return Err(format!(
-                "OAuth2 token HTTP {}: {}",
-                status.as_u16(),
-                extract_oauth2_error(&text)
-            ));
-        }
-        Ok(text)
+        Ok((status, text))
     }
 }
 
@@ -342,6 +457,102 @@ struct Oauth2TokenResponse {
     access_token: String,
     #[serde(default)]
     expires_in: Option<u64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Oauth2DeviceAuthRawResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    #[serde(default)]
+    verification_uri_complete: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    interval: Option<u64>,
+}
+
+fn parse_device_auth_response(body: &str) -> Result<Oauth2DeviceAuthResponse, String> {
+    let parsed: Oauth2DeviceAuthRawResponse = serde_json::from_str(body)
+        .map_err(|e| format!("failed to parse OAuth2 device authorization JSON: {e}"))?;
+    if parsed.device_code.trim().is_empty()
+        || parsed.user_code.trim().is_empty()
+        || parsed.verification_uri.trim().is_empty()
+    {
+        return Err("OAuth2 device authorization response missing required fields".to_string());
+    }
+    Ok(Oauth2DeviceAuthResponse {
+        device_code: SecretString::from(parsed.device_code),
+        user_code: parsed.user_code,
+        verification_uri: parsed.verification_uri,
+        verification_uri_complete: parsed
+            .verification_uri_complete
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        expires_in: parsed.expires_in.unwrap_or(600).clamp(30, 3600),
+        interval: parsed.interval.unwrap_or(5).clamp(1, 30),
+    })
+}
+
+fn parse_device_poll_response(
+    status: http::StatusCode,
+    body: &str,
+) -> Result<Oauth2DevicePollOutcome, String> {
+    if status.is_success() {
+        let parsed_resp: Oauth2CodeTokenResponse = serde_json::from_str(body)
+            .map_err(|e| format!("failed to parse OAuth2 device token response JSON: {e}"))?;
+        let Some(refresh_token) = parsed_resp
+            .refresh_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "OAuth2 provider did not return a refresh_token (ensure offline_access scope is requested)"
+                    .to_string(),
+            );
+        };
+        let granted_scopes: Vec<String> = parsed_resp
+            .scope
+            .as_deref()
+            .map(|s| {
+                s.split_whitespace()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(Oauth2DevicePollOutcome::Complete(Oauth2CodeExchangeResult {
+            refresh_token: SecretString::from(refresh_token),
+            granted_scopes,
+        }));
+    }
+
+    if let Ok(err) = serde_json::from_str::<Oauth2ErrorResponse>(body)
+        && let Some(code) = err.error.as_deref()
+    {
+        match code {
+            "authorization_pending" => return Ok(Oauth2DevicePollOutcome::Pending),
+            "slow_down" => return Ok(Oauth2DevicePollOutcome::SlowDown),
+            "expired_token" => return Ok(Oauth2DevicePollOutcome::Expired),
+            "access_denied" => {
+                let detail = err
+                    .error_description
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "access_denied".to_string());
+                return Ok(Oauth2DevicePollOutcome::Denied(detail));
+            }
+            _ => {}
+        }
+    }
+
+    Err(format!(
+        "OAuth2 token HTTP {}: {}",
+        status.as_u16(),
+        extract_oauth2_error(body)
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -504,5 +715,82 @@ mod tests {
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("prompt=consent"));
         assert!(url.contains("state=cxoa2_state"));
+    }
+
+    #[test]
+    fn parses_device_auth_and_poll_outcomes() {
+        let started = parse_device_auth_response(
+            r#"{
+                "device_code": "dev-secret-123",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://www.servercontrolpanel.de/realms/scp/device",
+                "verification_uri_complete": "https://www.servercontrolpanel.de/realms/scp/device?user_code=ABCD-EFGH",
+                "expires_in": 600,
+                "interval": 5
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(started.device_code.expose_secret(), "dev-secret-123");
+        assert_eq!(started.user_code, "ABCD-EFGH");
+        assert_eq!(started.expires_in, 600);
+        assert_eq!(started.interval, 5);
+        assert!(started.verification_uri_complete.is_some());
+
+        assert!(matches!(
+            parse_device_poll_response(
+                http::StatusCode::BAD_REQUEST,
+                r#"{"error":"authorization_pending"}"#,
+            )
+            .unwrap(),
+            Oauth2DevicePollOutcome::Pending
+        ));
+        assert!(matches!(
+            parse_device_poll_response(
+                http::StatusCode::BAD_REQUEST,
+                r#"{"error":"slow_down"}"#,
+            )
+            .unwrap(),
+            Oauth2DevicePollOutcome::SlowDown
+        ));
+        assert!(matches!(
+            parse_device_poll_response(
+                http::StatusCode::BAD_REQUEST,
+                r#"{"error":"expired_token"}"#,
+            )
+            .unwrap(),
+            Oauth2DevicePollOutcome::Expired
+        ));
+        assert!(matches!(
+            parse_device_poll_response(
+                http::StatusCode::BAD_REQUEST,
+                r#"{"error":"access_denied","error_description":"User cancelled"}"#,
+            )
+            .unwrap(),
+            Oauth2DevicePollOutcome::Denied(ref msg) if msg == "User cancelled"
+        ));
+
+        match parse_device_poll_response(
+            http::StatusCode::OK,
+            r#"{"access_token":"at","refresh_token":"rt-offline-1","scope":"openid offline_access"}"#,
+        )
+        .unwrap()
+        {
+            Oauth2DevicePollOutcome::Complete(res) => {
+                assert_eq!(res.refresh_token.expose_secret(), "rt-offline-1");
+                assert_eq!(res.granted_scopes, vec!["openid", "offline_access"]);
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_rotated_refresh_token_from_token_response() {
+        let resp = parse_token_response(
+            r#"{"access_token":"at-new","expires_in":300,"refresh_token":"rt-rotated"}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.access_token, "at-new");
+        assert_eq!(resp.expires_in, Some(300));
+        assert_eq!(resp.refresh_token.as_deref(), Some("rt-rotated"));
     }
 }
