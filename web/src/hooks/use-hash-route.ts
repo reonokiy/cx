@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from "react"
 
-export type AccountRoute = "profiles" | "tokens"
+export type AccountRoute = "profiles" | "devices" | "tokens"
 export type ProfileRoute = "overview" | "platforms" | "mcp" | "vkeys" | "audit" | "settings"
 export type AppRoute = AccountRoute | ProfileRoute
 
-const ACCOUNT_ROUTES = new Set<AccountRoute>(["profiles", "tokens"])
+const ACCOUNT_ROUTES = new Set<AccountRoute>(["profiles", "devices", "tokens"])
 
 export function isAccountRoute(route: AppRoute): route is AccountRoute {
   return ACCOUNT_ROUTES.has(route as AccountRoute)
@@ -12,6 +12,7 @@ export function isAccountRoute(route: AppRoute): route is AccountRoute {
 
 const VALID_ROUTES = new Set<AppRoute>([
   "profiles",
+  "devices",
   "tokens",
   "overview",
   "platforms",

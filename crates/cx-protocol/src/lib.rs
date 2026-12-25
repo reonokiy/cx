@@ -349,6 +349,18 @@ pub struct ClientLaunchSpec {
 
 // --- Control Plane REST DTOs ---
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CliLoginStartRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliLoginStartResponse {
     pub login_id: String,
@@ -465,6 +477,30 @@ pub struct ScopedTokenSummary {
     pub created_at: i64,
     pub expires_at: i64,
     #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummary {
+    pub id: String,
+    pub user_id: String,
+    pub user_email: String,
+    pub user_display_name: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
+    /// `None` means all profiles accessible to the user; `Some(list)` restricts this device to those profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_profiles: Option<Vec<String>>,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
 }
 

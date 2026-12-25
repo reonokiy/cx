@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use cx_protocol::{
-    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CliLogoutRequest,
-    CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
+    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartRequest, CliLoginStartResponse,
+    CliLogoutRequest, CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
     CreateVirtualKeyRequest, CreateVirtualKeyResponse, ProfileSummary, ScopedTokenSummary,
     UserSummary, VirtualKeySummary,
@@ -263,6 +263,31 @@ fn format_groups(groups: &[String]) -> String {
     } else {
         groups.join(", ")
     }
+}
+
+fn detect_device_hostname() -> Option<String> {
+    if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(env_host) = std::env::var("HOSTNAME") {
+        let trimmed = env_host.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 fn now_unix_secs() -> i64 {
@@ -696,17 +721,19 @@ pub async fn cmd_login(
             );
         }
         let user: UserSummary = resp.json().await?;
-        println!(
-            "Authenticated as {} ({}) [groups: {}]",
-            user.email,
-            user.display_name,
-            format_groups(&user.groups)
-        );
+        println!("Authenticated as {} ({})", user.email, user.display_name);
         (tok, None, None)
     } else {
         // Server-relayed OIDC login (works on headless Linux SSH and desktop!)
+        let device_meta = CliLoginStartRequest {
+            device_name: detect_device_hostname(),
+            os: Some(std::env::consts::OS.to_string()),
+            arch: Some(std::env::consts::ARCH.to_string()),
+            cli_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
         let start_resp = send_control_request(
-            http.post(format!("{server_url}/v1/auth/cli/start")),
+            http.post(format!("{server_url}/v1/auth/cli/start"))
+                .json(&device_meta),
             &server_url,
         )
         .await?;
@@ -762,12 +789,7 @@ pub async fn cmd_login(
                         .access_token
                         .context("server approved login without access_token")?;
                     if let Some(user) = poll.user {
-                        println!(
-                            "Signed in as {} ({}) [groups: {}]",
-                            user.email,
-                            user.display_name,
-                            format_groups(&user.groups)
-                        );
+                        println!("Signed in as {} ({})", user.email, user.display_name);
                     }
                     break (tok, poll.access_token_expires_at, poll.refresh_token);
                 }

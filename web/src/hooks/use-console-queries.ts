@@ -21,6 +21,7 @@ export const queryKeys = {
   auditRecent: (profile?: string) =>
     ["console", "audit", "recent", profile ?? "all"] as const,
   scopedTokens: ["console", "tokens"] as const,
+  devices: (all: boolean) => ["console", "devices", all ? "all" : "mine"] as const,
   virtualKeys: (profile?: string) =>
     ["console", "virtual-keys", profile ?? "all"] as const,
 }
@@ -308,6 +309,27 @@ export function useDeleteMcpServerMutation(profile: string) {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.profileDetail(profile),
       })
+    },
+  })
+}
+
+export function useDevicesQuery(all: boolean) {
+  const { api } = useAuth()
+  return useQuery({
+    queryKey: queryKeys.devices(all),
+    queryFn: ({ signal }) => api!.listDevices(all, signal),
+    enabled: !!api,
+    staleTime: 10_000,
+  })
+}
+
+export function useRevokeDeviceMutation() {
+  const { api } = useAuth()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api!.revokeDevice(id),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["console", "devices"] })
     },
   })
 }

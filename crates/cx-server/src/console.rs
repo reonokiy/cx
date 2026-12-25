@@ -131,6 +131,11 @@ async fn oidc_start(State(state): State<Arc<ControlPlaneState>>) -> Response {
             approved_access_token_expires_at: None,
             approved_refresh_token: None,
             approved_user_id: None,
+            device_name: None,
+            device_os: None,
+            device_arch: None,
+            device_cli_version: None,
+            client_ip: None,
             expires_at,
         })
         .await

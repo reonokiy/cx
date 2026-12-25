@@ -349,6 +349,22 @@ export interface ScopedTokenSummary {
   revoked_at: number | null
 }
 
+export interface DeviceSummary {
+  id: string
+  user_id: string
+  user_email: string
+  user_display_name: string
+  device_name: string
+  os?: string | null
+  arch?: string | null
+  cli_version?: string | null
+  last_ip?: string | null
+  allowed_profiles?: string[] | null
+  created_at: number
+  last_seen_at: number
+  revoked_at?: number | null
+}
+
 export interface UpsertSecretRequest {
   name: string
   scope: SecretScope
@@ -423,6 +439,8 @@ export interface CxApiClient {
   listScopedTokens(signal?: AbortSignal): Promise<ScopedTokenSummary[]>
   createScopedToken(payload: CreateScopedTokenRequest): Promise<CreateScopedTokenResponse>
   revokeScopedToken(id: string): Promise<void>
+  listDevices(all?: boolean, signal?: AbortSignal): Promise<DeviceSummary[]>
+  revokeDevice(id: string): Promise<void>
   revokeSession(sessionId: string): Promise<void>
   logout(): Promise<void>
 }
@@ -604,6 +622,14 @@ export function createApiClient(onUnauthorized?: () => void): CxApiClient {
       }),
     revokeScopedToken: (id) =>
       request<void>(`/v1/tokens/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    listDevices: (all, signal) =>
+      request<DeviceSummary[]>(all ? "/v1/devices?scope=all" : "/v1/devices", {
+        signal,
+      }),
+    revokeDevice: (id) =>
+      request<void>(`/v1/devices/${encodeURIComponent(id)}`, {
         method: "DELETE",
       }),
     revokeSession: (sessionId) =>

@@ -8,7 +8,7 @@ use cx_plugin::{
     McpAuthMode, McpServerSpec, PlatformRoutingOverride, PlatformSpec, PolicyRuleConfig,
     ProfileSpec, SecretBinding, SecretScope,
 };
-use cx_protocol::{DefaultRouteAction, ScopedTokenSummary, VirtualKeySummary};
+use cx_protocol::{DefaultRouteAction, DeviceSummary, ScopedTokenSummary, VirtualKeySummary};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -57,8 +57,22 @@ pub struct UserRecord {
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal {
     pub user: UserRecord,
-    /// Optional profile restriction when authenticated via a scoped PAT.
+    /// Optional profile restriction when authenticated via a scoped PAT or restricted device.
     pub allowed_profiles: Option<Vec<String>>,
+    /// Linked CLI device ID when authenticated via a CLI login access token.
+    pub device_id: Option<String>,
+}
+
+fn merge_allowed_profiles(
+    token_profiles: Option<Vec<String>>,
+    device_profiles: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    match (token_profiles, device_profiles) {
+        (Some(t), Some(d)) => Some(t.into_iter().filter(|p| d.contains(p)).collect()),
+        (Some(t), None) => Some(t),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +88,11 @@ pub struct CliLoginRecord {
     pub approved_access_token_expires_at: Option<i64>,
     pub approved_refresh_token: Option<String>,
     pub approved_user_id: Option<String>,
+    pub device_name: Option<String>,
+    pub device_os: Option<String>,
+    pub device_arch: Option<String>,
+    pub device_cli_version: Option<String>,
+    pub client_ip: Option<String>,
     pub expires_at: i64,
 }
 
@@ -203,6 +222,26 @@ pub trait ServerStore: Send + Sync {
         raw_token: &str,
         allowed_profiles: Option<&[String]>,
         expires_at: i64,
+    ) -> Result<String, StoreError> {
+        self.insert_access_token_for_device(
+            user_id,
+            name,
+            raw_token,
+            allowed_profiles,
+            expires_at,
+            None,
+        )
+        .await
+    }
+
+    async fn insert_access_token_for_device(
+        &self,
+        user_id: &str,
+        name: &str,
+        raw_token: &str,
+        allowed_profiles: Option<&[String]>,
+        expires_at: i64,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError>;
 
     async fn verify_access_token(&self, raw_token: &str) -> Result<Option<AuthPrincipal>, StoreError>;
@@ -220,12 +259,34 @@ pub trait ServerStore: Send + Sync {
         is_admin: bool,
     ) -> Result<RevokeOutcome, StoreError>;
 
+    async fn create_device(
+        &self,
+        user_id: &str,
+        device_name: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        cli_version: Option<&str>,
+        last_ip: Option<&str>,
+    ) -> Result<String, StoreError>;
+
+    async fn list_devices(&self, user_id: Option<&str>) -> Result<Vec<DeviceSummary>, StoreError>;
+
+    async fn touch_device(&self, device_id: &str, client_ip: Option<&str>) -> Result<(), StoreError>;
+
+    async fn revoke_device_by_id(
+        &self,
+        device_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError>;
+
     async fn insert_refresh_token(
         &self,
         user_id: &str,
         name: &str,
         raw_token: &str,
         expires_at: Option<i64>,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError>;
 
     async fn rotate_refresh_token(
@@ -235,6 +296,7 @@ pub trait ServerStore: Send + Sync {
         new_refresh_expires_at: Option<i64>,
         new_raw_access_token: &str,
         new_access_expires_at: i64,
+        client_ip: Option<&str>,
     ) -> Result<Option<UserRecord>, StoreError>;
 
     async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError>;
@@ -483,6 +545,11 @@ impl PostgresStore {
             approved_access_token_expires_at: r.get("approved_access_token_expires_at"),
             approved_refresh_token: r.get("approved_refresh_token"),
             approved_user_id: r.get("approved_user_id"),
+            device_name: r.get("device_name"),
+            device_os: r.get("device_os"),
+            device_arch: r.get("device_arch"),
+            device_cli_version: r.get("device_cli_version"),
+            client_ip: r.get("client_ip"),
             expires_at: r.get("expires_at"),
         }))
     }
@@ -708,13 +775,14 @@ impl ServerStore for PostgresStore {
         }))
     }
 
-    async fn insert_access_token(
+    async fn insert_access_token_for_device(
         &self,
         user_id: &str,
         name: &str,
         raw_token: &str,
         allowed_profiles: Option<&[String]>,
         expires_at: i64,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let id = Uuid::new_v4().to_string();
         let token_hash = hash_secret_hex(raw_token);
@@ -723,14 +791,15 @@ impl ServerStore for PostgresStore {
 
         let row = sqlx::query(
             r#"
-            INSERT INTO access_tokens (id, user_id, name, token_hash, allowed_profiles, expires_at, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO access_tokens (id, user_id, name, token_hash, allowed_profiles, expires_at, created_at, device_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (token_hash) DO UPDATE SET
                 user_id = EXCLUDED.user_id,
                 name = EXCLUDED.name,
                 allowed_profiles = EXCLUDED.allowed_profiles,
                 expires_at = EXCLUDED.expires_at,
-                revoked_at = NULL
+                revoked_at = NULL,
+                device_id = EXCLUDED.device_id
             RETURNING id
             "#,
         )
@@ -741,6 +810,7 @@ impl ServerStore for PostgresStore {
         .bind(profiles)
         .bind(expires_at)
         .bind(now)
+        .bind(device_id)
         .fetch_one(&self.pool)
         .await?;
 
@@ -753,10 +823,12 @@ impl ServerStore for PostgresStore {
 
         let row = sqlx::query(
             r#"
-            SELECT t.allowed_profiles, t.expires_at, t.revoked_at,
+            SELECT t.allowed_profiles, t.expires_at, t.revoked_at, t.device_id,
+                   d.revoked_at AS device_revoked_at, d.allowed_profiles AS device_allowed_profiles,
                    u.id, u.oidc_issuer, u.oidc_subject, u.email, u.display_name, u.avatar_url, u.groups, u.status
             FROM access_tokens t
             JOIN users u ON u.id = t.user_id
+            LEFT JOIN devices d ON d.id = t.device_id
             WHERE t.token_hash = $1
             "#,
         )
@@ -768,14 +840,21 @@ impl ServerStore for PostgresStore {
             return Ok(None);
         };
         let revoked_at: Option<i64> = r.get("revoked_at");
+        let device_revoked_at: Option<i64> = r.get("device_revoked_at");
         let expires_at: i64 = r.get("expires_at");
         let status: String = r.get("status");
-        if revoked_at.is_some() || now > expires_at || status != "active" {
+        if revoked_at.is_some()
+            || device_revoked_at.is_some()
+            || now > expires_at
+            || status != "active"
+        {
             return Ok(None);
         }
 
         let groups: Json<Vec<String>> = r.get("groups");
         let allowed_profiles: Option<Json<Vec<String>>> = r.get("allowed_profiles");
+        let device_allowed_profiles: Option<Json<Vec<String>>> = r.get("device_allowed_profiles");
+        let device_id: Option<String> = r.get("device_id");
         Ok(Some(AuthPrincipal {
             user: UserRecord {
                 id: r.get("id"),
@@ -787,7 +866,11 @@ impl ServerStore for PostgresStore {
                 groups: groups.0,
                 status,
             },
-            allowed_profiles: allowed_profiles.map(|j| j.0),
+            allowed_profiles: merge_allowed_profiles(
+                allowed_profiles.map(|j| j.0),
+                device_allowed_profiles.map(|j| j.0),
+            ),
+            device_id,
         }))
     }
 
@@ -869,12 +952,159 @@ impl ServerStore for PostgresStore {
         Ok(RevokeOutcome::Revoked)
     }
 
+    async fn create_device(
+        &self,
+        user_id: &str,
+        device_name: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        cli_version: Option<&str>,
+        last_ip: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let now = Utc::now().timestamp();
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO devices (id, user_id, device_name, os, arch, cli_version, last_ip, created_at, last_seen_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+            "#,
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(device_name)
+        .bind(os)
+        .bind(arch)
+        .bind(cli_version)
+        .bind(last_ip)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    async fn list_devices(&self, user_id: Option<&str>) -> Result<Vec<DeviceSummary>, StoreError> {
+        let rows = if let Some(uid) = user_id {
+            sqlx::query(
+                r#"
+                SELECT d.id, d.user_id, u.email AS user_email, u.display_name AS user_display_name,
+                       d.device_name, d.os, d.arch, d.cli_version, d.last_ip,
+                       d.allowed_profiles, d.created_at, d.last_seen_at, d.revoked_at
+                FROM devices d
+                JOIN users u ON u.id = d.user_id
+                WHERE d.user_id = $1
+                ORDER BY (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC, d.created_at DESC, d.id DESC
+                "#,
+            )
+            .bind(uid)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT d.id, d.user_id, u.email AS user_email, u.display_name AS user_display_name,
+                       d.device_name, d.os, d.arch, d.cli_version, d.last_ip,
+                       d.allowed_profiles, d.created_at, d.last_seen_at, d.revoked_at
+                FROM devices d
+                JOIN users u ON u.id = d.user_id
+                ORDER BY (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC, d.created_at DESC, d.id DESC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        rows.into_iter()
+            .map(|r| {
+                let allowed_profiles: Option<Json<Vec<String>>> =
+                    r.try_get("allowed_profiles")?;
+                Ok(DeviceSummary {
+                    id: r.try_get("id")?,
+                    user_id: r.try_get("user_id")?,
+                    user_email: r.try_get("user_email")?,
+                    user_display_name: r.try_get("user_display_name")?,
+                    device_name: r.try_get("device_name")?,
+                    os: r.try_get("os")?,
+                    arch: r.try_get("arch")?,
+                    cli_version: r.try_get("cli_version")?,
+                    last_ip: r.try_get("last_ip")?,
+                    allowed_profiles: allowed_profiles.map(|j| j.0),
+                    created_at: r.try_get("created_at")?,
+                    last_seen_at: r.try_get("last_seen_at")?,
+                    revoked_at: r.try_get("revoked_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn touch_device(&self, device_id: &str, client_ip: Option<&str>) -> Result<(), StoreError> {
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            r#"
+            UPDATE devices
+            SET last_seen_at = $2,
+                last_ip = COALESCE($3, last_ip)
+            WHERE id = $1
+            "#,
+        )
+        .bind(device_id)
+        .bind(now)
+        .bind(client_ip)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn revoke_device_by_id(
+        &self,
+        device_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let row = sqlx::query("SELECT user_id FROM devices WHERE id = $1")
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        let owner_id: String = row.try_get("user_id")?;
+        if !is_admin && owner_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        let now = Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE devices SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1",
+        )
+        .bind(device_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE access_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(RevokeOutcome::Revoked)
+    }
+
     async fn insert_refresh_token(
         &self,
         user_id: &str,
         name: &str,
         raw_token: &str,
         expires_at: Option<i64>,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let now = Utc::now().timestamp();
         let id = Uuid::new_v4().to_string();
@@ -882,8 +1112,8 @@ impl ServerStore for PostgresStore {
 
         sqlx::query(
             r#"
-            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at, device_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(&id)
@@ -892,6 +1122,7 @@ impl ServerStore for PostgresStore {
         .bind(&token_hash)
         .bind(expires_at)
         .bind(now)
+        .bind(device_id)
         .execute(&self.pool)
         .await?;
 
@@ -905,6 +1136,7 @@ impl ServerStore for PostgresStore {
         new_refresh_expires_at: Option<i64>,
         new_raw_access_token: &str,
         new_access_expires_at: i64,
+        client_ip: Option<&str>,
     ) -> Result<Option<UserRecord>, StoreError> {
         let now = Utc::now().timestamp();
         let old_hash = hash_secret_hex(raw_refresh_token);
@@ -916,10 +1148,12 @@ impl ServerStore for PostgresStore {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
-            SELECT rt.id AS rt_id, rt.name AS rt_name, rt.expires_at, rt.revoked_at,
+            SELECT rt.id AS rt_id, rt.name AS rt_name, rt.expires_at, rt.revoked_at, rt.device_id,
+                   d.revoked_at AS device_revoked_at, d.allowed_profiles AS device_allowed_profiles,
                    u.id, u.oidc_issuer, u.oidc_subject, u.email, u.display_name, u.avatar_url, u.groups, u.status
             FROM refresh_tokens rt
             JOIN users u ON u.id = rt.user_id
+            LEFT JOIN devices d ON d.id = rt.device_id
             WHERE rt.token_hash = $1
             FOR UPDATE OF rt
             "#,
@@ -936,8 +1170,12 @@ impl ServerStore for PostgresStore {
         let rt_name: String = r.get("rt_name");
         let expires_at: Option<i64> = r.get("expires_at");
         let revoked_at: Option<i64> = r.get("revoked_at");
+        let device_id: Option<String> = r.get("device_id");
+        let device_revoked_at: Option<i64> = r.get("device_revoked_at");
+        let device_allowed_profiles: Option<Json<Vec<String>>> = r.get("device_allowed_profiles");
         let status: String = r.get("status");
         if revoked_at.is_some()
+            || device_revoked_at.is_some()
             || expires_at.is_some_and(|exp| now > exp)
             || status != "active"
         {
@@ -965,8 +1203,8 @@ impl ServerStore for PostgresStore {
         let user_id: String = r.get("id");
         sqlx::query(
             r#"
-            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO refresh_tokens (id, user_id, name, token_hash, expires_at, created_at, device_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(&new_rt_id)
@@ -975,23 +1213,42 @@ impl ServerStore for PostgresStore {
         .bind(&new_rt_hash)
         .bind(new_refresh_expires_at)
         .bind(now)
+        .bind(device_id.as_deref())
         .execute(&mut *tx)
         .await?;
 
         sqlx::query(
             r#"
-            INSERT INTO access_tokens (id, user_id, name, token_hash, allowed_profiles, expires_at, created_at)
-            VALUES ($1, $2, $3, $4, NULL, $5, $6)
+            INSERT INTO access_tokens (id, user_id, name, token_hash, allowed_profiles, expires_at, created_at, device_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         )
         .bind(&new_at_id)
         .bind(&user_id)
         .bind("oidc-cli-login")
         .bind(&new_at_hash)
+        .bind(device_allowed_profiles)
         .bind(new_access_expires_at)
         .bind(now)
+        .bind(device_id.as_deref())
         .execute(&mut *tx)
         .await?;
+
+        if let Some(ref did) = device_id {
+            sqlx::query(
+                r#"
+                UPDATE devices
+                SET last_seen_at = $2,
+                    last_ip = COALESCE($3, last_ip)
+                WHERE id = $1
+                "#,
+            )
+            .bind(did)
+            .bind(now)
+            .bind(client_ip)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
 
@@ -1011,21 +1268,43 @@ impl ServerStore for PostgresStore {
     async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError> {
         let token_hash = hash_secret_hex(raw_refresh_token);
         let now = Utc::now().timestamp();
-        sqlx::query(
-            "UPDATE refresh_tokens SET revoked_at = $2 WHERE token_hash = $1 AND revoked_at IS NULL",
+        let row = sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE token_hash = $1 RETURNING device_id",
         )
         .bind(&token_hash)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
+        if let Some(r) = row {
+            let device_id: Option<String> = r.try_get("device_id")?;
+            if let Some(did) = device_id {
+                sqlx::query(
+                    "UPDATE devices SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1",
+                )
+                .bind(&did)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+                sqlx::query(
+                    "UPDATE access_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE device_id = $1",
+                )
+                .bind(&did)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
     async fn create_cli_login(&self, rec: &CliLoginRecord) -> Result<(), StoreError> {
         sqlx::query(
             r#"
-            INSERT INTO cli_logins (login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO cli_logins (
+                login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier,
+                status, device_name, device_os, device_arch, device_cli_version, client_ip, expires_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             "#,
         )
         .bind(&rec.login_id)
@@ -1035,6 +1314,11 @@ impl ServerStore for PostgresStore {
         .bind(&rec.oidc_nonce)
         .bind(&rec.pkce_verifier)
         .bind(&rec.status)
+        .bind(&rec.device_name)
+        .bind(&rec.device_os)
+        .bind(&rec.device_arch)
+        .bind(&rec.device_cli_version)
+        .bind(&rec.client_ip)
         .bind(rec.expires_at)
         .execute(&self.pool)
         .await?;
@@ -1043,7 +1327,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_code(&self, user_code: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE user_code = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, device_name, device_os, device_arch, device_cli_version, client_ip, expires_at FROM cli_logins WHERE user_code = $1",
             user_code,
         )
         .await
@@ -1051,7 +1335,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_state(&self, oidc_state: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE oidc_state = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, device_name, device_os, device_arch, device_cli_version, client_ip, expires_at FROM cli_logins WHERE oidc_state = $1",
             oidc_state,
         )
         .await
@@ -1059,7 +1343,7 @@ impl ServerStore for PostgresStore {
 
     async fn get_cli_login_by_id(&self, login_id: &str) -> Result<Option<CliLoginRecord>, StoreError> {
         self.query_cli_login(
-            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, expires_at FROM cli_logins WHERE login_id = $1",
+            "SELECT login_id, user_code, poll_secret_hash, oidc_state, oidc_nonce, pkce_verifier, status, approved_token, approved_access_token_expires_at, approved_refresh_token, approved_user_id, device_name, device_os, device_arch, device_cli_version, client_ip, expires_at FROM cli_logins WHERE login_id = $1",
             login_id,
         )
         .await
@@ -1904,8 +2188,25 @@ struct MemAccessToken {
     user_id: String,
     name: String,
     allowed_profiles: Option<Vec<String>>,
+    device_id: Option<String>,
     created_at: i64,
     expires_at: i64,
+    revoked_at: Option<i64>,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct MemDevice {
+    id: String,
+    user_id: String,
+    device_name: String,
+    os: Option<String>,
+    arch: Option<String>,
+    cli_version: Option<String>,
+    last_ip: Option<String>,
+    allowed_profiles: Option<Vec<String>>,
+    created_at: i64,
+    last_seen_at: i64,
     revoked_at: Option<i64>,
     seq: u64,
 }
@@ -1928,6 +2229,7 @@ struct MemRefreshToken {
     _id: String,
     user_id: String,
     name: String,
+    device_id: Option<String>,
     expires_at: Option<i64>,
     revoked_at: Option<i64>,
     replaced_by: Option<String>,
@@ -1938,6 +2240,7 @@ struct MemInner {
     users: HashMap<String, UserRecord>,
     oidc_index: HashMap<(String, String), String>,
     tokens: HashMap<String, MemAccessToken>,
+    devices: HashMap<String, MemDevice>,
     refresh_tokens: HashMap<String, MemRefreshToken>,
     cli_logins: HashMap<String, CliLoginRecord>,
     virtual_keys: Vec<MemVirtualKey>,
@@ -2010,13 +2313,14 @@ impl ServerStore for MemoryStore {
         Ok(self.inner.lock().unwrap().users.get(user_id).cloned())
     }
 
-    async fn insert_access_token(
+    async fn insert_access_token_for_device(
         &self,
         user_id: &str,
         name: &str,
         raw_token: &str,
         allowed_profiles: Option<&[String]>,
         expires_at: i64,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let mut st = self.inner.lock().unwrap();
         let token_hash = hash_secret_hex(raw_token);
@@ -2024,6 +2328,7 @@ impl ServerStore for MemoryStore {
             existing.user_id = user_id.to_string();
             existing.name = name.to_string();
             existing.allowed_profiles = allowed_profiles.map(|s| s.to_vec());
+            existing.device_id = device_id.map(str::to_string);
             existing.expires_at = expires_at;
             existing.revoked_at = None;
             return Ok(existing.id.clone());
@@ -2039,6 +2344,7 @@ impl ServerStore for MemoryStore {
                 user_id: user_id.to_string(),
                 name: name.to_string(),
                 allowed_profiles: allowed_profiles.map(|s| s.to_vec()),
+                device_id: device_id.map(str::to_string),
                 created_at: now,
                 expires_at,
                 revoked_at: None,
@@ -2057,6 +2363,18 @@ impl ServerStore for MemoryStore {
         if entry.revoked_at.is_some() || now > entry.expires_at {
             return Ok(None);
         }
+        let device_profiles = if let Some(ref did) = entry.device_id {
+            if let Some(dev) = st.devices.get(did) {
+                if dev.revoked_at.is_some() {
+                    return Ok(None);
+                }
+                dev.allowed_profiles.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let Some(user) = st.users.get(&entry.user_id).cloned() else {
             return Ok(None);
         };
@@ -2065,7 +2383,8 @@ impl ServerStore for MemoryStore {
         }
         Ok(Some(AuthPrincipal {
             user,
-            allowed_profiles: entry.allowed_profiles.clone(),
+            allowed_profiles: merge_allowed_profiles(entry.allowed_profiles.clone(), device_profiles),
+            device_id: entry.device_id.clone(),
         }))
     }
 
@@ -2161,12 +2480,129 @@ impl ServerStore for MemoryStore {
         Ok(self.inner.lock().unwrap().cli_logins.get(login_id).cloned())
     }
 
+    async fn create_device(
+        &self,
+        user_id: &str,
+        device_name: &str,
+        os: Option<&str>,
+        arch: Option<&str>,
+        cli_version: Option<&str>,
+        last_ip: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        st.devices.insert(
+            id.clone(),
+            MemDevice {
+                id: id.clone(),
+                user_id: user_id.to_string(),
+                device_name: device_name.to_string(),
+                os: os.map(str::to_string),
+                arch: arch.map(str::to_string),
+                cli_version: cli_version.map(str::to_string),
+                last_ip: last_ip.map(str::to_string),
+                allowed_profiles: None,
+                created_at: now,
+                last_seen_at: now,
+                revoked_at: None,
+                seq,
+            },
+        );
+        Ok(id)
+    }
+
+    async fn list_devices(&self, user_id: Option<&str>) -> Result<Vec<DeviceSummary>, StoreError> {
+        let st = self.inner.lock().unwrap();
+        let mut matches: Vec<&MemDevice> = st
+            .devices
+            .values()
+            .filter(|d| user_id.is_none_or(|uid| d.user_id == uid))
+            .collect();
+        matches.sort_by(|a, b| {
+            let a_rev = a.revoked_at.is_some();
+            let b_rev = b.revoked_at.is_some();
+            a_rev
+                .cmp(&b_rev)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.seq.cmp(&a.seq))
+        });
+        Ok(matches
+            .into_iter()
+            .filter_map(|d| {
+                let user = st.users.get(&d.user_id)?;
+                Some(DeviceSummary {
+                    id: d.id.clone(),
+                    user_id: d.user_id.clone(),
+                    user_email: user.email.clone(),
+                    user_display_name: user.display_name.clone(),
+                    device_name: d.device_name.clone(),
+                    os: d.os.clone(),
+                    arch: d.arch.clone(),
+                    cli_version: d.cli_version.clone(),
+                    last_ip: d.last_ip.clone(),
+                    allowed_profiles: d.allowed_profiles.clone(),
+                    created_at: d.created_at,
+                    last_seen_at: d.last_seen_at,
+                    revoked_at: d.revoked_at,
+                })
+            })
+            .collect())
+    }
+
+    async fn touch_device(&self, device_id: &str, client_ip: Option<&str>) -> Result<(), StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        if let Some(dev) = st.devices.get_mut(device_id) {
+            dev.last_seen_at = Utc::now().timestamp();
+            if let Some(ip) = client_ip {
+                dev.last_ip = Some(ip.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    async fn revoke_device_by_id(
+        &self,
+        device_id: &str,
+        actor_user_id: &str,
+        is_admin: bool,
+    ) -> Result<RevokeOutcome, StoreError> {
+        let mut st = self.inner.lock().unwrap();
+        let Some(owner_id) = st.devices.get(device_id).map(|d| d.user_id.clone()) else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        if !is_admin && owner_id != actor_user_id {
+            return Ok(RevokeOutcome::Forbidden);
+        }
+        let now = Utc::now().timestamp();
+        if let Some(dev) = st.devices.get_mut(device_id) {
+            if dev.revoked_at.is_none() {
+                dev.revoked_at = Some(now);
+            }
+        }
+        for rt in st.refresh_tokens.values_mut() {
+            if rt.device_id.as_deref() == Some(device_id) && rt.revoked_at.is_none() {
+                rt.revoked_at = Some(now);
+            }
+        }
+        for at in st.tokens.values_mut() {
+            if at.device_id.as_deref() == Some(device_id) && at.revoked_at.is_none() {
+                at.revoked_at = Some(now);
+            }
+        }
+        Ok(RevokeOutcome::Revoked)
+    }
+
     async fn insert_refresh_token(
         &self,
         user_id: &str,
         name: &str,
         raw_token: &str,
         expires_at: Option<i64>,
+        device_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let mut st = self.inner.lock().unwrap();
         let id = Uuid::new_v4().to_string();
@@ -2177,6 +2613,7 @@ impl ServerStore for MemoryStore {
                 _id: id.clone(),
                 user_id: user_id.to_string(),
                 name: name.to_string(),
+                device_id: device_id.map(str::to_string),
                 expires_at,
                 revoked_at: None,
                 replaced_by: None,
@@ -2192,11 +2629,12 @@ impl ServerStore for MemoryStore {
         new_refresh_expires_at: Option<i64>,
         new_raw_access_token: &str,
         new_access_expires_at: i64,
+        client_ip: Option<&str>,
     ) -> Result<Option<UserRecord>, StoreError> {
         let mut st = self.inner.lock().unwrap();
         let now = Utc::now().timestamp();
         let old_hash = hash_secret_hex(raw_refresh_token);
-        let (user_id, rt_name) = {
+        let (user_id, rt_name, device_id) = {
             let Some(existing) = st.refresh_tokens.get(&old_hash) else {
                 return Ok(None);
             };
@@ -2205,7 +2643,23 @@ impl ServerStore for MemoryStore {
             {
                 return Ok(None);
             }
-            (existing.user_id.clone(), existing.name.clone())
+            (
+                existing.user_id.clone(),
+                existing.name.clone(),
+                existing.device_id.clone(),
+            )
+        };
+        let device_allowed_profiles = if let Some(ref did) = device_id {
+            if let Some(dev) = st.devices.get(did) {
+                if dev.revoked_at.is_some() {
+                    return Ok(None);
+                }
+                dev.allowed_profiles.clone()
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let Some(user) = st.users.get(&user_id).cloned() else {
             return Ok(None);
@@ -2226,6 +2680,7 @@ impl ServerStore for MemoryStore {
                 _id: new_rt_id,
                 user_id: user_id.clone(),
                 name: rt_name,
+                device_id: device_id.clone(),
                 expires_at: new_refresh_expires_at,
                 revoked_at: None,
                 replaced_by: None,
@@ -2240,7 +2695,8 @@ impl ServerStore for MemoryStore {
                 id: Uuid::new_v4().to_string(),
                 user_id,
                 name: "oidc-cli-login".into(),
-                allowed_profiles: None,
+                allowed_profiles: device_allowed_profiles,
+                device_id: device_id.clone(),
                 created_at: now,
                 expires_at: new_access_expires_at,
                 revoked_at: None,
@@ -2248,14 +2704,39 @@ impl ServerStore for MemoryStore {
             },
         );
 
+        if let Some(ref did) = device_id {
+            if let Some(dev) = st.devices.get_mut(did) {
+                dev.last_seen_at = now;
+                if let Some(ip) = client_ip {
+                    dev.last_ip = Some(ip.to_string());
+                }
+            }
+        }
+
         Ok(Some(user))
     }
 
     async fn revoke_refresh_token(&self, raw_refresh_token: &str) -> Result<(), StoreError> {
         let mut st = self.inner.lock().unwrap();
-        if let Some(entry) = st.refresh_tokens.get_mut(&hash_secret_hex(raw_refresh_token)) {
+        let now = Utc::now().timestamp();
+        let device_id = if let Some(entry) = st.refresh_tokens.get_mut(&hash_secret_hex(raw_refresh_token)) {
             if entry.revoked_at.is_none() {
-                entry.revoked_at = Some(Utc::now().timestamp());
+                entry.revoked_at = Some(now);
+            }
+            entry.device_id.clone()
+        } else {
+            None
+        };
+        if let Some(did) = device_id {
+            if let Some(dev) = st.devices.get_mut(&did) {
+                if dev.revoked_at.is_none() {
+                    dev.revoked_at = Some(now);
+                }
+            }
+            for at in st.tokens.values_mut() {
+                if at.device_id.as_deref() == Some(did.as_str()) && at.revoked_at.is_none() {
+                    at.revoked_at = Some(now);
+                }
             }
         }
         Ok(())

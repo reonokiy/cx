@@ -1,16 +1,22 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import {
-  ArrowLeft,
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronRight,
+  CircleAlert,
   Copy,
   KeyRound,
+  MoreHorizontal,
+  Pencil,
   Plug,
   Plus,
+  RefreshCw,
+  Save,
   Search,
-  Shield,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -34,6 +40,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb"
 import { Button } from "@/components/ui/button"
+import { ButtonGroup } from "@/components/ui/button-group"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -43,6 +50,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import {
   Empty,
   EmptyContent,
@@ -59,6 +73,12 @@ import {
   FieldTitle,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group"
 import {
   Item,
   ItemActions,
@@ -88,6 +108,11 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { IDENTIFIER_RE } from "@/features/platforms/custom-provider-toml"
 import { PlatformSimulator } from "@/features/platforms/platform-simulator"
 import {
@@ -195,6 +220,115 @@ function buildSnippetCommands(profileName: string, mcpId: string) {
     codexSnippet,
     coveSnippet,
   }
+}
+
+function McpConnectDialog({
+  open,
+  onOpenChange,
+  profileName,
+  mcpId,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  profileName: string
+  mcpId: string
+}) {
+  const { t } = useI18n()
+  const { copiedKey, copy } = useCopyToClipboard()
+  const snippets = useMemo(
+    () => buildSnippetCommands(profileName, mcpId),
+    [profileName, mcpId]
+  )
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>{t("mcp.connectTitle", { id: mcpId })}</DialogTitle>
+          <DialogDescription>{t("mcp.connectDesc")}</DialogDescription>
+        </DialogHeader>
+
+        <Tabs defaultValue="claude" className="gap-3">
+          <TabsList className="w-full justify-start">
+            <TabsTrigger value="claude">Claude / Cursor</TabsTrigger>
+            <TabsTrigger value="codex">Codex</TabsTrigger>
+            <TabsTrigger value="cove">Cove Code</TabsTrigger>
+            <TabsTrigger value="cli">CLI</TabsTrigger>
+          </TabsList>
+
+          {(
+            [
+              ["claude", snippets.claudeSnippet],
+              ["codex", snippets.codexSnippet],
+              ["cove", snippets.coveSnippet],
+            ] as const
+          ).map(([key, body]) => (
+            <TabsContent key={key} value={key} className="flex flex-col gap-2">
+              <div className="relative">
+                <pre className="overflow-x-auto rounded-lg border bg-muted/30 p-3.5 pr-12 font-mono text-xs leading-relaxed">
+                  {body}
+                </pre>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("common.copy")}
+                  className="absolute top-2 right-2"
+                  onClick={() => void copy(body, { key, toast: true })}
+                >
+                  {copiedKey === key ? (
+                    <Check className="size-3.5" />
+                  ) : (
+                    <Copy className="size-3.5" />
+                  )}
+                </Button>
+              </div>
+            </TabsContent>
+          ))}
+
+          <TabsContent value="cli" className="flex flex-col gap-2">
+            {(
+              [
+                ["tools", snippets.toolsCmd],
+                ["stdio", snippets.stdioCmd],
+                ["mcpx", snippets.mcpxCmd],
+              ] as const
+            ).map(([k, cmd]) => (
+              <div
+                key={k}
+                className="flex items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2 font-mono text-xs"
+              >
+                <span className="truncate">{cmd}</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("common.copy")}
+                  onClick={() => void copy(cmd, { key: k, toast: true })}
+                >
+                  {copiedKey === k ? (
+                    <Check className="size-3.5" />
+                  ) : (
+                    <Copy className="size-3.5" />
+                  )}
+                </Button>
+              </div>
+            ))}
+          </TabsContent>
+        </Tabs>
+
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+          >
+            {t("common.done")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 function AddMcpServerDialog({
@@ -627,7 +761,6 @@ function McpDetailView({
   encryptionReady,
   initialTab,
   initialSim,
-  onBack,
   onRequestRemove,
 }: {
   profile: ProfileDetail
@@ -636,16 +769,15 @@ function McpDetailView({
   encryptionReady: boolean
   initialTab?: "rules" | "secrets" | "settings"
   initialSim?: InitialSimParams
-  onBack: () => void
   onRequestRemove: () => void
 }) {
   const { locale, t } = useI18n()
-  const { copiedKey, copy } = useCopyToClipboard()
   const updateMcp = useUpdateMcpServerMutation(profile.name)
 
   const [tab, setTab] = useState<"rules" | "secrets" | "settings">(
     initialTab ?? "rules"
   )
+  const [connectOpen, setConnectOpen] = useState(false)
   const [draftPreset, setDraftPreset] = useState<string>(
     mcp.spec.preset ?? "none"
   )
@@ -662,6 +794,7 @@ function McpDetailView({
   const [secretTarget, setSecretTarget] = useState<SecretValueTarget | null>(
     null
   )
+  const defaultSecretName = `${profile.name}/mcp/${mcp.spec.id}`
   const [bindSource, setBindSource] = useState<"db" | "env">(
     mcp.spec.secret?.source === "env" ? "env" : "db"
   )
@@ -669,9 +802,7 @@ function McpDetailView({
     mcp.spec.secret?.source === "db" ? mcp.spec.secret.scope : "shared"
   )
   const [bindName, setBindName] = useState(
-    mcp.spec.secret?.source === "db"
-      ? mcp.spec.secret.name
-      : `${profile.name}/mcp/${mcp.spec.id}`
+    mcp.spec.secret?.source === "db" ? mcp.spec.secret.name : defaultSecretName
   )
   const [bindField, setBindField] = useState(
     mcp.spec.secret?.source === "db" ? (mcp.spec.secret.field ?? "token") : "token"
@@ -698,7 +829,7 @@ function McpDetailView({
     mcp.spec.allow_insecure_http
   )
 
-  useEffect(() => {
+  function resetDrafts() {
     setDraftPreset(mcp.spec.preset ?? "none")
     setDraftRules(mcp.spec.rules)
     setBindSource(mcp.spec.secret?.source === "env" ? "env" : "db")
@@ -706,9 +837,7 @@ function McpDetailView({
       mcp.spec.secret?.source === "db" ? mcp.spec.secret.scope : "shared"
     )
     setBindName(
-      mcp.spec.secret?.source === "db"
-        ? mcp.spec.secret.name
-        : `${profile.name}/mcp/${mcp.spec.id}`
+      mcp.spec.secret?.source === "db" ? mcp.spec.secret.name : defaultSecretName
     )
     setBindField(
       mcp.spec.secret?.source === "db"
@@ -725,6 +854,11 @@ function McpDetailView({
     setDraftAuthScheme(mcp.spec.auth_scheme ?? "")
     setDraftProtocol(mcp.spec.protocol ?? "")
     setDraftAllowHttp(mcp.spec.allow_insecure_http)
+  }
+
+  useEffect(() => {
+    resetDrafts()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mcp, profile.name])
 
   useEffect(() => {
@@ -737,6 +871,39 @@ function McpDetailView({
       JSON.stringify(draftRules) !== JSON.stringify(mcp.spec.rules)
     )
   }, [draftPreset, draftRules, mcp.spec])
+
+  const secretDirty = useMemo(() => {
+    if (draftAuthMode === "none") return false
+    const curSource = mcp.spec.secret?.source === "env" ? "env" : "db"
+    if (bindSource !== curSource) return true
+    if (bindSource === "env") {
+      const curVar =
+        mcp.spec.secret?.source === "env" ? mcp.spec.secret.var : ""
+      return bindEnvVar.trim() !== curVar
+    }
+    const curScope =
+      mcp.spec.secret?.source === "db" ? mcp.spec.secret.scope : "shared"
+    const curName =
+      mcp.spec.secret?.source === "db" ? mcp.spec.secret.name : defaultSecretName
+    const curField =
+      mcp.spec.secret?.source === "db"
+        ? (mcp.spec.secret.field ?? "token")
+        : "token"
+    return (
+      bindScope !== curScope ||
+      bindName.trim() !== curName ||
+      (bindField.trim() || "token") !== curField
+    )
+  }, [
+    draftAuthMode,
+    bindSource,
+    bindScope,
+    bindName,
+    bindField,
+    bindEnvVar,
+    mcp.spec.secret,
+    defaultSecretName,
+  ])
 
   const settingsDirty = useMemo(() => {
     return (
@@ -763,76 +930,39 @@ function McpDetailView({
     mcp.spec,
   ])
 
-  const isDirty = isAdmin && (rulesDirty || settingsDirty)
-  useUnsavedChangesGuard("mcp-workspace", isDirty, () => {
-    setDraftPreset(mcp.spec.preset ?? "none")
-    setDraftRules(mcp.spec.rules)
-    setDraftName(mcp.spec.name)
-    setDraftDesc(mcp.spec.description)
-    setDraftUrl(mcp.spec.url)
-    setDraftEnabled(mcp.spec.enabled)
-    setDraftAuthMode(mcp.spec.auth_mode)
-    setDraftAuthHeader(mcp.spec.auth_header ?? "")
-    setDraftAuthScheme(mcp.spec.auth_scheme ?? "")
-    setDraftProtocol(mcp.spec.protocol ?? "")
-    setDraftAllowHttp(mcp.spec.allow_insecure_http)
-  })
+  const isDirty = isAdmin && (rulesDirty || secretDirty || settingsDirty)
+  useUnsavedChangesGuard("mcp-workspace", isDirty, resetDrafts)
 
   const simCustomRules = useMemo(
     () => draftRules.map((r) => scopeMcpRuleForSim(mcp, r)),
     [draftRules, mcp]
   )
 
-  const snippets = useMemo(
-    () => buildSnippetCommands(profile.name, mcp.spec.id),
-    [profile.name, mcp.spec.id]
-  )
-
-  async function saveSpec(nextSpec: McpServerSpec) {
-    try {
-      await updateMcp.mutateAsync({ id: mcp.spec.id, spec: nextSpec })
-      toast.success(t("mcp.toastSaved", { id: mcp.spec.id }))
-    } catch (err) {
-      toast.error(getErrorMessage(err))
-    }
-  }
-
-  function handleSavePolicy() {
-    void saveSpec({
-      ...mcp.spec,
-      preset: draftPreset,
-      rules: draftRules,
+  function moveRule(index: number, delta: -1 | 1) {
+    setDraftRules((prev) => {
+      const target = index + delta
+      if (target < 0 || target >= prev.length) return prev
+      const next = [...prev]
+      const [item] = next.splice(index, 1)
+      next.splice(target, 0, item)
+      return next
     })
   }
 
-  function handleSaveCredentials() {
-    if (mcp.spec.auth_mode === "none") return
-    let nextSecret: SecretBinding
-    if (bindSource === "env") {
-      if (!bindEnvVar.trim()) {
-        toast.error("Environment variable name is required")
-        return
-      }
-      nextSecret = { source: "env", var: bindEnvVar.trim() }
-    } else {
-      if (!bindName.trim()) {
-        toast.error("Secret name is required")
-        return
-      }
-      nextSecret = {
-        source: "db",
-        scope: bindScope,
-        name: bindName.trim(),
-        field: bindField.trim() || "token",
-      }
-    }
-    void saveSpec({
-      ...mcp.spec,
-      secret: nextSecret,
+  function duplicateRule(index: number) {
+    setDraftRules((prev) => {
+      const cloned = structuredClone(prev[index])
+      const next = [...prev]
+      next.splice(index + 1, 0, cloned)
+      return next
     })
   }
 
-  function handleSaveSettings() {
+  function deleteRule(index: number) {
+    setDraftRules((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  async function handleSaveAll() {
     if (!isValidMcpUrl(draftUrl, draftAllowHttp)) {
       toast.error(t("mcp.errUrlRequired"))
       return
@@ -841,7 +971,30 @@ function McpDetailView({
       toast.error(t("mcp.errHeaderRequired"))
       return
     }
-    void saveSpec({
+
+    let nextSecret: SecretBinding | null = null
+    if (draftAuthMode !== "none") {
+      if (bindSource === "env") {
+        if (!bindEnvVar.trim()) {
+          toast.error("Environment variable name is required")
+          return
+        }
+        nextSecret = { source: "env", var: bindEnvVar.trim() }
+      } else {
+        if (!bindName.trim()) {
+          toast.error("Secret name is required")
+          return
+        }
+        nextSecret = {
+          source: "db",
+          scope: bindScope,
+          name: bindName.trim(),
+          field: bindField.trim() || "token",
+        }
+      }
+    }
+
+    const nextSpec: McpServerSpec = {
       ...mcp.spec,
       name: draftName.trim() || mcp.spec.id,
       description: draftDesc.trim(),
@@ -849,68 +1002,104 @@ function McpDetailView({
       enabled: draftEnabled,
       auth_mode: draftAuthMode,
       auth_header: draftAuthMode === "header" ? draftAuthHeader.trim() : null,
-      auth_scheme:
-        draftAuthMode === "none" ? null : draftAuthScheme.trim(),
-      secret: draftAuthMode === "none" ? null : mcp.spec.secret,
+      auth_scheme: draftAuthMode === "none" ? null : draftAuthScheme.trim(),
+      secret: nextSecret,
       protocol: draftProtocol.trim() || null,
+      preset: draftPreset,
+      rules: draftRules,
       allow_insecure_http: draftAllowHttp,
-    })
+    }
+
+    try {
+      await updateMcp.mutateAsync({ id: mcp.spec.id, spec: nextSpec })
+      toast.success(t("mcp.toastSaved", { id: mcp.spec.id }))
+    } catch (err) {
+      toast.error(getErrorMessage(err))
+    }
   }
 
   const slotStatus = mcp.secrets[0]
+  const displayName = mcp.spec.name && mcp.spec.name !== mcp.spec.id ? mcp.spec.name : mcp.spec.id
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <Breadcrumb>
-            <BreadcrumbList>
-              <BreadcrumbItem>
-                <BreadcrumbLink
-                  href="#/mcp"
-                  onClick={(e) => {
-                    e.preventDefault()
-                    onBack()
-                  }}
-                >
-                  {t("nav.mcp")}
-                </BreadcrumbLink>
-              </BreadcrumbItem>
-              <BreadcrumbSeparator />
-              <BreadcrumbItem>
-                <BreadcrumbPage className="font-mono">
-                  {mcp.spec.id}
-                </BreadcrumbPage>
-              </BreadcrumbItem>
-            </BreadcrumbList>
-          </Breadcrumb>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex size-8 items-center justify-center rounded-lg border bg-muted/40">
+        <Item className="min-w-0 flex-nowrap p-0">
+          <ItemMedia>
+            <div className="flex size-10 items-center justify-center rounded-lg border bg-muted/40">
               <Plug className="size-4 text-muted-foreground" />
             </div>
-            <h1 className="text-xl font-semibold tracking-tight">
-              {mcp.spec.name || mcp.spec.id}
-            </h1>
-            <Badge
-              variant={mcp.spec.enabled ? "secondary" : "outline"}
-              className="font-mono text-xs"
-            >
-              {mcp.spec.enabled ? t("mcp.enabledBadge") : t("mcp.disabledBadge")}
-            </Badge>
-            <Badge variant="outline" className="font-mono text-xs">
-              {mcp.spec.auth_mode}
-            </Badge>
-          </div>
-          <p className="truncate font-mono text-xs text-muted-foreground">
-            {mcp.spec.url}
-          </p>
-        </div>
+          </ItemMedia>
+          <ItemContent className="min-w-0">
+            <ItemTitle className="line-clamp-none w-full flex-wrap font-heading text-base font-medium">
+              <span
+                className={cn(
+                  "truncate",
+                  displayName === mcp.spec.id && "font-mono"
+                )}
+              >
+                {displayName}
+              </span>
+              {displayName !== mcp.spec.id && (
+                <Badge variant="secondary" className="font-mono text-xs">
+                  {mcp.spec.id}
+                </Badge>
+              )}
+              <Badge
+                variant={mcp.spec.enabled ? "secondary" : "outline"}
+                className="text-xs"
+              >
+                {mcp.spec.enabled
+                  ? t("mcp.enabledBadge")
+                  : t("mcp.disabledBadge")}
+              </Badge>
+              <Badge variant="outline" className="font-mono text-xs">
+                {mcp.spec.auth_mode}
+              </Badge>
+            </ItemTitle>
+            <ItemDescription className="line-clamp-1 font-mono text-xs">
+              {mcp.spec.url}
+            </ItemDescription>
+          </ItemContent>
+        </Item>
 
-        <Button type="button" variant="outline" size="sm" onClick={onBack}>
-          <ArrowLeft data-icon="inline-start" />
-          {t("mcp.backToList")}
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setConnectOpen(true)}
+          >
+            <Terminal className="size-3.5" data-icon="inline-start" />
+            {t("mcp.connectBtn")}
+          </Button>
+          {isDirty && (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={updateMcp.isPending}
+                onClick={resetDrafts}
+              >
+                {t("mcp.discardChanges")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={updateMcp.isPending}
+                onClick={() => void handleSaveAll()}
+              >
+                {updateMcp.isPending ? (
+                  <Spinner data-icon="inline-start" />
+                ) : (
+                  <Save className="size-3.5" data-icon="inline-start" />
+                )}
+                {t("mcp.saveChanges")}
+              </Button>
+            </>
+          )}
+        </div>
       </div>
 
       <Tabs
@@ -919,30 +1108,27 @@ function McpDetailView({
         className="gap-5"
       >
         <TabsList>
-          <TabsTrigger value="rules">
-            <Shield className="size-3.5" />
-            {t("mcp.tabRules")}
-          </TabsTrigger>
-          <TabsTrigger value="secrets">
-            <KeyRound className="size-3.5" />
-            {t("mcp.tabSecrets")}
-          </TabsTrigger>
-          <TabsTrigger value="settings">
-            <Terminal className="size-3.5" />
-            {t("mcp.tabSettings")}
-          </TabsTrigger>
+          <TabsTrigger value="rules">{t("mcp.tabRules")}</TabsTrigger>
+          <TabsTrigger value="secrets">{t("mcp.tabSecrets")}</TabsTrigger>
+          <TabsTrigger value="settings">{t("mcp.tabSettings")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="rules" className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-end justify-between gap-3 rounded-lg border p-4">
-            <Field className="max-w-sm flex-1">
-              <FieldTitle>{t("mcp.presetLabel")}</FieldTitle>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Field orientation="horizontal" className="w-auto gap-3">
+              <FieldLabel htmlFor="mcp-preset-select" className="shrink-0">
+                {t("mcp.presetLabel")}
+              </FieldLabel>
               <Select
                 value={draftPreset}
                 onValueChange={setDraftPreset}
                 disabled={!isAdmin}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  id="mcp-preset-select"
+                  size="sm"
+                  className="w-44 font-mono text-xs"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -961,30 +1147,19 @@ function McpDetailView({
             </Field>
 
             {isAdmin && (
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setEditingRuleIdx(null)
-                    setPrefillRule(undefined)
-                    setRuleDialogOpen(true)
-                  }}
-                >
-                  <Plus data-icon="inline-start" />
-                  {t("mcp.addRule")}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!rulesDirty || updateMcp.isPending}
-                  onClick={handleSavePolicy}
-                >
-                  {updateMcp.isPending && <Spinner data-icon="inline-start" />}
-                  {t("mcp.savePolicy")}
-                </Button>
-              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setEditingRuleIdx(null)
+                  setPrefillRule(undefined)
+                  setRuleDialogOpen(true)
+                }}
+              >
+                <Plus data-icon="inline-start" />
+                {t("mcp.addRule")}
+              </Button>
             )}
           </div>
 
@@ -1001,6 +1176,7 @@ function McpDetailView({
                 <Table>
                   <TableHeader className="bg-muted/40">
                     <TableRow>
+                      <TableHead className="w-10">#</TableHead>
                       <TableHead className="w-28">
                         {t("platforms.colAction")}
                       </TableHead>
@@ -1010,12 +1186,15 @@ function McpDetailView({
                       <TableHead>{t("platforms.colHost")}</TableHead>
                       <TableHead>{t("platforms.colPath")}</TableHead>
                       <TableHead>{t("platforms.colMcp")}</TableHead>
-                      {isAdmin && <TableHead className="w-24 text-right" />}
+                      {isAdmin && <TableHead className="w-28 text-right" />}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {draftRules.map((rule, idx) => (
                       <TableRow key={idx}>
+                        <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
+                          {idx + 1}
+                        </TableCell>
                         <TableCell>
                           <RuleDecisionBadge decision={rule.effect} />
                         </TableCell>
@@ -1033,31 +1212,82 @@ function McpDetailView({
                         </TableCell>
                         {isAdmin && (
                           <TableCell className="text-right">
-                            <div className="inline-flex items-center gap-1">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => {
-                                  setEditingRuleIdx(idx)
-                                  setPrefillRule(rule)
-                                  setRuleDialogOpen(true)
-                                }}
-                              >
-                                {t("common.edit")}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                onClick={() =>
-                                  setDraftRules((prev) =>
-                                    prev.filter((_, i) => i !== idx)
-                                  )
-                                }
-                              >
-                                <Trash2 className="size-3.5 text-destructive" />
-                              </Button>
+                            <div className="flex items-center justify-end gap-1">
+                              <ButtonGroup>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="icon-xs"
+                                      aria-label={t("platforms.moveUp")}
+                                      disabled={idx === 0}
+                                      onClick={() => moveRule(idx, -1)}
+                                    >
+                                      <ArrowUp />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t("platforms.moveUp")}
+                                  </TooltipContent>
+                                </Tooltip>
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="icon-xs"
+                                      aria-label={t("platforms.moveDown")}
+                                      disabled={idx === draftRules.length - 1}
+                                      onClick={() => moveRule(idx, 1)}
+                                    >
+                                      <ArrowDown />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t("platforms.moveDown")}
+                                  </TooltipContent>
+                                </Tooltip>
+                              </ButtonGroup>
+
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={t("platforms.actions")}
+                                  >
+                                    <MoreHorizontal />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end">
+                                  <DropdownMenuItem
+                                    onSelect={() => {
+                                      setEditingRuleIdx(idx)
+                                      setPrefillRule(rule)
+                                      setRuleDialogOpen(true)
+                                    }}
+                                  >
+                                    <Pencil />
+                                    {t("platforms.editRule")}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onSelect={() => duplicateRule(idx)}
+                                  >
+                                    <Copy />
+                                    {t("platforms.duplicateRule")}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    variant="destructive"
+                                    onSelect={() => deleteRule(idx)}
+                                  >
+                                    <Trash2 />
+                                    {t("platforms.deleteRule")}
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
                             </div>
                           </TableCell>
                         )}
@@ -1114,7 +1344,7 @@ function McpDetailView({
         </TabsContent>
 
         <TabsContent value="secrets" className="flex flex-col gap-4">
-          {mcp.spec.auth_mode === "none" ? (
+          {draftAuthMode === "none" ? (
             <Alert>
               <AlertDescription>{t("mcp.secretNotRequired")}</AlertDescription>
             </Alert>
@@ -1142,7 +1372,7 @@ function McpDetailView({
                         ? `${slotStatus.scope}:${slotStatus.name} · ${slotStatus.field}`
                         : slotStatus?.source === "env"
                           ? `env:${slotStatus.name}`
-                          : `${profile.name}/mcp/${mcp.spec.id}`}
+                          : defaultSecretName}
                       {slotStatus?.updated_at
                         ? ` · ${formatRelativeTime(slotStatus.updated_at, locale)}`
                         : ""}
@@ -1158,9 +1388,7 @@ function McpDetailView({
                         setSecretTarget({
                           slot: "token",
                           field: bindField.trim() || "token",
-                          secretName:
-                            bindName.trim() ||
-                            `${profile.name}/mcp/${mcp.spec.id}`,
+                          secretName: bindName.trim() || defaultSecretName,
                           scope: bindScope,
                           configured: Boolean(slotStatus?.configured),
                         })
@@ -1265,19 +1493,6 @@ function McpDetailView({
                         </Field>
                       </>
                     )}
-                  </div>
-                  <div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={updateMcp.isPending}
-                      onClick={handleSaveCredentials}
-                    >
-                      {updateMcp.isPending && (
-                        <Spinner data-icon="inline-start" />
-                      )}
-                      {t("mcp.saveCredentials")}
-                    </Button>
                   </div>
                 </div>
               )}
@@ -1416,99 +1631,38 @@ function McpDetailView({
                 {t("mcp.allowHttpLabel")}
               </FieldLabel>
             </Field>
-
-            {isAdmin && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!settingsDirty || updateMcp.isPending}
-                  onClick={handleSaveSettings}
-                >
-                  {updateMcp.isPending && <Spinner data-icon="inline-start" />}
-                  {t("mcp.saveSettings")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={onRequestRemove}
-                >
-                  <Trash2 data-icon="inline-start" />
-                  {t("mcp.removeServer")}
-                </Button>
-              </div>
-            )}
           </div>
 
-          <div className="flex flex-col gap-3 rounded-lg border p-4">
-            <h2 className="text-sm font-medium">{t("mcp.liveCliTitle")}</h2>
-            {(
-              [
-                ["tools", snippets.toolsCmd],
-                ["stdio", snippets.stdioCmd],
-                ["mcpx", snippets.mcpxCmd],
-              ] as const
-            ).map(([k, cmd]) => (
-              <div
-                key={k}
-                className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 font-mono text-xs"
+          {isAdmin && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 p-4">
+              <div className="flex flex-col gap-0.5">
+                <h2 className="text-sm font-medium text-destructive">
+                  {t("mcp.dangerZone")}
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  {t("mcp.dangerDesc")}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={onRequestRemove}
               >
-                <span className="truncate">{cmd}</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => void copy(cmd, { key: k, toast: true })}
-                >
-                  {copiedKey === k ? (
-                    <Check className="size-3.5" />
-                  ) : (
-                    <Copy className="size-3.5" />
-                  )}
-                </Button>
-              </div>
-            ))}
-          </div>
-
-          <div className="flex flex-col gap-3 rounded-lg border p-4">
-            <h2 className="text-sm font-medium">
-              {t("mcp.stdioSnippetsTitle")}
-            </h2>
-            {(
-              [
-                ["Claude / Cursor (JSON)", "claude", snippets.claudeSnippet],
-                ["OpenAI Codex (TOML)", "codex", snippets.codexSnippet],
-                ["Cove Code (JSON)", "cove", snippets.coveSnippet],
-              ] as const
-            ).map(([label, key, body]) => (
-              <div key={key} className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    {label}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void copy(body, { key, toast: true })}
-                  >
-                    {copiedKey === key ? (
-                      <Check data-icon="inline-start" />
-                    ) : (
-                      <Copy data-icon="inline-start" />
-                    )}
-                    {t("common.copy")}
-                  </Button>
-                </div>
-                <pre className="overflow-x-auto rounded-md border bg-muted/30 p-3 font-mono text-xs">
-                  {body}
-                </pre>
-              </div>
-            ))}
-          </div>
+                <Trash2 data-icon="inline-start" />
+                {t("mcp.removeServer")}
+              </Button>
+            </div>
+          )}
         </TabsContent>
       </Tabs>
+
+      <McpConnectDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        profileName={profile.name}
+        mcpId={mcp.spec.id}
+      />
 
       <RuleEditorDialog
         open={ruleDialogOpen}
@@ -1603,98 +1757,121 @@ export function McpPage({
     }
   }
 
-  if (detailQuery.isLoading && !detail) {
-    return (
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-9 w-48" />
-        <Skeleton className="h-32 w-full" />
-      </div>
-    )
-  }
+  return (
+    <div className="flex flex-col gap-6">
+      {selected ? (
+        <Breadcrumb>
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              <BreadcrumbLink asChild>
+                <button
+                  type="button"
+                  onClick={() => selectMcp(undefined)}
+                  className="cursor-pointer"
+                >
+                  {t("nav.mcp")}
+                </button>
+              </BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage className="font-mono">
+                {selected.spec.id}
+              </BreadcrumbPage>
+            </BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            {servers.length > 0 && (
+              <InputGroup className="w-full sm:max-w-xs">
+                <InputGroupAddon align="inline-start">
+                  <Search className="size-3.5 text-muted-foreground" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t("mcp.searchPlaceholder")}
+                />
+                {search && (
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label={t("common.clearSearch")}
+                      onClick={() => setSearch("")}
+                    >
+                      <X className="size-3.5" />
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                )}
+              </InputGroup>
+            )}
+          </div>
 
-  if (selected && detail) {
-    return (
-      <>
+          <div className="flex items-center gap-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label={t("common.refresh")}
+                  onClick={() => void detailQuery.refetch()}
+                  disabled={detailQuery.isFetching}
+                >
+                  <RefreshCw
+                    className={cn(detailQuery.isFetching && "animate-spin")}
+                  />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t("common.refresh")}</TooltipContent>
+            </Tooltip>
+            {isAdmin && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setAddOpen(true)}
+              >
+                <Plus data-icon="inline-start" />
+                {t("mcp.addServer")}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {detailQuery.isError && (
+        <Alert variant="destructive" role="alert">
+          <CircleAlert />
+          <AlertDescription>{getErrorMessage(detailQuery.error)}</AlertDescription>
+        </Alert>
+      )}
+
+      {detailQuery.isLoading || !detail ? (
+        selectedId ? (
+          <Skeleton className="h-96 rounded-xl" />
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <Skeleton key={i} className="h-24 rounded-lg" />
+            ))}
+          </div>
+        )
+      ) : selected ? (
         <McpDetailView
+          key={`${detail.name}:mcp:${selected.spec.id}`}
           profile={detail}
           mcp={selected}
           isAdmin={isAdmin}
           encryptionReady={encryptionReady}
           initialTab={initialTab}
           initialSim={initialSim}
-          onBack={() => selectMcp(undefined)}
           onRequestRemove={() => setRemoveId(selected.spec.id)}
         />
-        <AlertDialog
-          open={Boolean(removeId)}
-          onOpenChange={(open) => !open && setRemoveId(null)}
-        >
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>
-                {t("mcp.removeTitle", { id: removeId ?? "" })}
-              </AlertDialogTitle>
-              <AlertDialogDescription>
-                {t("mcp.removeDesc", { profile: activeProfile })}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel disabled={deleteMcp.isPending}>
-                {t("common.cancel")}
-              </AlertDialogCancel>
-              <AlertDialogAction
-                variant="destructive"
-                disabled={deleteMcp.isPending}
-                onClick={(e) => {
-                  e.preventDefault()
-                  void handleConfirmRemove()
-                }}
-              >
-                {deleteMcp.isPending && <Spinner data-icon="inline-start" />}
-                {t("mcp.removeServer")}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      </>
-    )
-  }
-
-  return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight">
-              {t("mcp.title")}
-            </h1>
-            <Badge variant="outline">{servers.length}</Badge>
-          </div>
-          <p className="text-sm text-muted-foreground">{t("mcp.subtitle")}</p>
-        </div>
-
-        {isAdmin && (
-          <Button type="button" onClick={() => setAddOpen(true)}>
-            <Plus data-icon="inline-start" />
-            {t("mcp.addServer")}
-          </Button>
-        )}
-      </div>
-
-      {servers.length > 0 && (
-        <div className="relative max-w-sm">
-          <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("mcp.searchPlaceholder")}
-            className="pl-9"
-          />
-        </div>
-      )}
-
-      {servers.length === 0 ? (
-        <Empty>
+      ) : servers.length === 0 ? (
+        <Empty className="border py-14">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <Plug />
@@ -1704,7 +1881,11 @@ export function McpPage({
           </EmptyHeader>
           {isAdmin && (
             <EmptyContent>
-              <Button type="button" onClick={() => setAddOpen(true)}>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setAddOpen(true)}
+              >
                 <Plus data-icon="inline-start" />
                 {t("mcp.addServer")}
               </Button>
@@ -1712,23 +1893,28 @@ export function McpPage({
           )}
         </Empty>
       ) : filtered.length === 0 ? (
-        <Empty>
+        <Empty className="border py-14">
           <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <Search />
+            </EmptyMedia>
             <EmptyTitle>{t("mcp.emptySearch")}</EmptyTitle>
           </EmptyHeader>
         </Empty>
       ) : (
-        <ItemGroup className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+        <ItemGroup className="grid gap-3 md:grid-cols-2">
           {filtered.map((m) => {
             const missingSecret =
               m.spec.auth_mode !== "none" &&
               m.secrets.some((s) => !s.configured)
+            const hasDistinctName =
+              Boolean(m.spec.name) && m.spec.name !== m.spec.id
             return (
               <Item
                 key={m.spec.id}
                 variant="outline"
                 asChild
-                className="cursor-pointer transition-colors hover:bg-accent/50"
+                className="cursor-pointer flex-nowrap text-left hover:bg-muted/50"
               >
                 <button
                   type="button"
@@ -1741,18 +1927,30 @@ export function McpPage({
                     </div>
                   </ItemMedia>
                   <ItemContent className="min-w-0">
-                    <ItemTitle className="w-full flex-wrap gap-1.5">
-                      <span className="truncate font-mono">{m.spec.id}</span>
-                      <Badge
-                        variant={m.spec.enabled ? "secondary" : "outline"}
-                        className="text-xs"
+                    <ItemTitle className="line-clamp-none w-full flex-wrap gap-1.5">
+                      <span
+                        className={cn(
+                          "truncate",
+                          !hasDistinctName && "font-mono"
+                        )}
                       >
-                        {m.spec.enabled
-                          ? t("mcp.enabledBadge")
-                          : t("mcp.disabledBadge")}
-                      </Badge>
+                        {hasDistinctName ? m.spec.name : m.spec.id}
+                      </span>
+                      {hasDistinctName && (
+                        <Badge
+                          variant="secondary"
+                          className="font-mono text-xs"
+                        >
+                          {m.spec.id}
+                        </Badge>
+                      )}
+                      {!m.spec.enabled && (
+                        <Badge variant="outline" className="text-xs">
+                          {t("mcp.disabledBadge")}
+                        </Badge>
+                      )}
                       {missingSecret && (
-                        <Badge variant="outline" className="ml-auto text-xs">
+                        <Badge variant="outline" className="ml-auto shrink-0">
                           {t("overview.secretPending")}
                         </Badge>
                       )}
@@ -1761,7 +1959,7 @@ export function McpPage({
                       {m.spec.url}
                     </ItemDescription>
                   </ItemContent>
-                  <ItemActions>
+                  <ItemActions className="shrink-0">
                     <ChevronRight className="size-4 text-muted-foreground" />
                   </ItemActions>
                 </button>
@@ -1781,6 +1979,38 @@ export function McpPage({
           onCreated={(id) => selectMcp(id)}
         />
       )}
+
+      <AlertDialog
+        open={Boolean(removeId)}
+        onOpenChange={(open) => !open && setRemoveId(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("mcp.removeTitle", { id: removeId ?? "" })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("mcp.removeDesc", { profile: activeProfile })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleteMcp.isPending}>
+              {t("common.cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deleteMcp.isPending}
+              onClick={(e) => {
+                e.preventDefault()
+                void handleConfirmRemove()
+              }}
+            >
+              {deleteMcp.isPending && <Spinner data-icon="inline-start" />}
+              {t("mcp.removeServer")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

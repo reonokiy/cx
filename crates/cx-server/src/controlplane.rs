@@ -14,11 +14,11 @@ use cx_crypto::{
 };
 use cx_plugin::{ProviderRegistry, ResolvedProfile, SecretScope};
 use cx_protocol::{
-    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartResponse, CliLogoutRequest,
-    CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
+    CliLoginPollRequest, CliLoginPollResponse, CliLoginStartRequest, CliLoginStartResponse,
+    CliLogoutRequest, CliRefreshTokenRequest, CliRefreshTokenResponse, CreateScopedTokenRequest,
     CreateScopedTokenResponse, CreateSessionRequest, CreateSessionResponse,
-    CreateVirtualKeyRequest, CreateVirtualKeyResponse, ProfilePlatformSummary, ProfileSummary,
-    ScopedTokenSummary, UpsertSecretRequest, UserSummary, VirtualKeySummary,
+    CreateVirtualKeyRequest, CreateVirtualKeyResponse, DeviceSummary, ProfilePlatformSummary,
+    ProfileSummary, ScopedTokenSummary, UpsertSecretRequest, UserSummary, VirtualKeySummary,
 };
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -93,6 +93,8 @@ pub fn build_router(state: Arc<ControlPlaneState>) -> Router {
             get(list_scoped_tokens).post(create_scoped_token),
         )
         .route("/v1/tokens/{id}", delete(revoke_scoped_token))
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/devices/{id}", delete(revoke_device))
         .route(
             "/v1/virtual-keys",
             get(list_virtual_keys).post(create_virtual_key),
@@ -305,8 +307,28 @@ fn to_user_summary(u: &UserRecord) -> UserSummary {
 
 // --- OIDC Server-Relayed CLI Login ---
 
+fn clean_device_field(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 async fn cli_login_start(
     State(state): State<Arc<ControlPlaneState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Option<Json<CliLoginStartRequest>>,
 ) -> Result<Json<CliLoginStartResponse>, (StatusCode, String)> {
     if state.oidc.is_none() {
         return Err((
@@ -314,6 +336,8 @@ async fn cli_login_start(
             "OIDC is not configured on this server; use `cx login --token <pat>`".into(),
         ));
     }
+    let meta = body.map(|Json(req)| req).unwrap_or_default();
+    let client_ip = Some(extract_client_ip(peer, &headers, &state.trusted_proxies));
     let login_id = Uuid::new_v4().to_string();
     let user_code = format!(
         "{}-{}",
@@ -341,6 +365,11 @@ async fn cli_login_start(
             approved_access_token_expires_at: None,
             approved_refresh_token: None,
             approved_user_id: None,
+            device_name: clean_device_field(meta.device_name.as_deref(), 128),
+            device_os: clean_device_field(meta.os.as_deref(), 64),
+            device_arch: clean_device_field(meta.arch.as_deref(), 64),
+            device_cli_version: clean_device_field(meta.cli_version.as_deref(), 64),
+            client_ip,
             expires_at,
         })
         .await
@@ -659,11 +688,38 @@ async fn oidc_callback(
     };
 
     let now = Utc::now().timestamp();
+    let device_name = rec.device_name.as_deref().unwrap_or("CLI device");
+    let device_id = match state
+        .store
+        .create_device(
+            &user.id,
+            device_name,
+            rec.device_os.as_deref(),
+            rec.device_arch.as_deref(),
+            rec.device_cli_version.as_deref(),
+            rec.client_ip.as_deref(),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::error!(%error, "failed creating CLI device record");
+            return cli_auth_redirect("error", Some("server_error"), None, None);
+        }
+    };
+
     let raw_access_token = generate_random_token("cx_at_", 40);
     let token_exp = now + state.cli_access_token_ttl_secs.max(60) as i64;
     if let Err(error) = state
         .store
-        .insert_access_token(&user.id, "oidc-cli-login", &raw_access_token, None, token_exp)
+        .insert_access_token_for_device(
+            &user.id,
+            "oidc-cli-login",
+            &raw_access_token,
+            None,
+            token_exp,
+            Some(&device_id),
+        )
         .await
     {
         tracing::error!(%error, "failed storing CLI access token");
@@ -677,7 +733,13 @@ async fn oidc_callback(
         .map(|ttl| now + ttl as i64);
     if let Err(error) = state
         .store
-        .insert_refresh_token(&user.id, "oidc-cli-login", &raw_refresh_token, refresh_exp)
+        .insert_refresh_token(
+            &user.id,
+            "oidc-cli-login",
+            &raw_refresh_token,
+            refresh_exp,
+            Some(&device_id),
+        )
         .await
     {
         tracing::error!(%error, "failed storing CLI refresh token");
@@ -762,6 +824,8 @@ async fn cli_login_poll(
 
 async fn cli_token_refresh(
     State(state): State<Arc<ControlPlaneState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<CliRefreshTokenRequest>,
 ) -> Result<Json<CliRefreshTokenResponse>, (StatusCode, String)> {
     let raw_rt = req.refresh_token.trim();
@@ -777,6 +841,7 @@ async fn cli_token_refresh(
         .cli_refresh_token_ttl_secs
         .filter(|&ttl| ttl > 0)
         .map(|ttl| now + ttl as i64);
+    let client_ip = Some(extract_client_ip(peer, &headers, &state.trusted_proxies));
 
     let user = state
         .store
@@ -786,6 +851,7 @@ async fn cli_token_refresh(
             new_refresh_expires_at,
             &new_access_token,
             new_access_expires_at,
+            client_ip.as_deref(),
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -924,6 +990,9 @@ async fn create_session(
     let now = Utc::now().timestamp();
     let exp = now + state.session_ttl_secs as i64;
     let client_ip = extract_client_ip(peer, &headers, &state.trusted_proxies);
+    if let Some(ref device_id) = principal.device_id {
+        let _ = state.store.touch_device(device_id, Some(&client_ip)).await;
+    }
 
     let claims = SessionClaims {
         sid: session_id.clone(),
@@ -1100,6 +1169,66 @@ async fn revoke_scoped_token(
         RevokeOutcome::NotFound => Err((StatusCode::NOT_FOUND, "token not found".into())),
         RevokeOutcome::Forbidden => {
             Err((StatusCode::FORBIDDEN, "forbidden to revoke this token".into()))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListDevicesQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn list_devices(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListDevicesQuery>,
+) -> Result<Json<Vec<DeviceSummary>>, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    let all_users = matches!(query.scope.as_deref(), Some("all"));
+    let is_admin = is_admin_principal(&state, &principal);
+    if all_users && !is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "admin privileges required to list all users' devices".into(),
+        ));
+    }
+    let filter_user = if all_users {
+        None
+    } else {
+        Some(principal.user.id.as_str())
+    };
+    let devices = state
+        .store
+        .list_devices(filter_user)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(devices))
+}
+
+async fn revoke_device(
+    State(state): State<Arc<ControlPlaneState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let principal = authenticate_request(&state, &headers).await?;
+    if principal.allowed_profiles.is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "scoped token cannot revoke logged-in devices".into(),
+        ));
+    }
+    let is_admin = is_admin_principal(&state, &principal);
+    match state
+        .store
+        .revoke_device_by_id(&id, &principal.user.id, is_admin)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        RevokeOutcome::Revoked => Ok(StatusCode::NO_CONTENT),
+        RevokeOutcome::NotFound => Err((StatusCode::NOT_FOUND, "device not found".into())),
+        RevokeOutcome::Forbidden => {
+            Err((StatusCode::FORBIDDEN, "forbidden to revoke this device".into()))
         }
     }
 }
@@ -2919,5 +3048,190 @@ r49a8s8FnaNbeuNPfdPIBXSLROjI7BWGVChJmETldRIkW5Lu3Tm8C6IG
                 .collect::<Vec<_>>(),
             vec!["shared/ci"]
         );
+    }
+
+    #[tokio::test]
+    async fn device_list_and_revoke_lifecycle() {
+        let (base_url, store) = spawn_test_server(None).await;
+        let now = Utc::now().timestamp();
+
+        let alice = store
+            .upsert_user("iss", "alice-dev", "alice@example.com", "Alice", None, &[])
+            .await
+            .unwrap();
+        let bob = store
+            .upsert_user("iss", "bob-dev", "bob@example.com", "Bob", None, &[])
+            .await
+            .unwrap();
+        let admin = store
+            .upsert_user(
+                "iss",
+                "admin-dev",
+                "admin@example.com",
+                "Admin",
+                None,
+                &["cx-admins".into()],
+            )
+            .await
+            .unwrap();
+
+        let alice_dev_id = store
+            .create_device(
+                &alice.id,
+                "alice-laptop",
+                Some("linux"),
+                Some("x86_64"),
+                Some("0.1.0-beta.12"),
+                Some("10.0.0.2"),
+            )
+            .await
+            .unwrap();
+        let alice_at = "cx_at_alice_dev_token";
+        let alice_rt = "cx_rt_alice_dev_refresh_token";
+        store
+            .insert_access_token_for_device(
+                &alice.id,
+                "oidc-cli-login",
+                alice_at,
+                None,
+                now + 3600,
+                Some(&alice_dev_id),
+            )
+            .await
+            .unwrap();
+        store
+            .insert_refresh_token(
+                &alice.id,
+                "oidc-cli-login",
+                alice_rt,
+                None,
+                Some(&alice_dev_id),
+            )
+            .await
+            .unwrap();
+
+        let bob_dev_id = store
+            .create_device(
+                &bob.id,
+                "bob-macbook",
+                Some("macos"),
+                Some("aarch64"),
+                Some("0.1.0-beta.12"),
+                Some("10.0.0.3"),
+            )
+            .await
+            .unwrap();
+        let bob_at = "cx_at_bob_dev_token";
+        store
+            .insert_access_token_for_device(
+                &bob.id,
+                "oidc-cli-login",
+                bob_at,
+                None,
+                now + 3600,
+                Some(&bob_dev_id),
+            )
+            .await
+            .unwrap();
+
+        let admin_at = "cx_at_admin_console_token";
+        store
+            .insert_access_token(&admin.id, WEB_CONSOLE_TOKEN_NAME, admin_at, None, now + 3600)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+
+        // Alice sees only her own device
+        let alice_devices: Vec<cx_protocol::DeviceSummary> = client
+            .get(format!("{base_url}/v1/devices"))
+            .bearer_auth(alice_at)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_devices.len(), 1);
+        assert_eq!(alice_devices[0].id, alice_dev_id);
+        assert_eq!(alice_devices[0].device_name, "alice-laptop");
+        assert_eq!(alice_devices[0].os.as_deref(), Some("linux"));
+        assert!(alice_devices[0].revoked_at.is_none());
+
+        // Non-admin requesting scope=all -> 403
+        let non_admin_all = client
+            .get(format!("{base_url}/v1/devices?scope=all"))
+            .bearer_auth(alice_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_admin_all.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Alice cannot revoke Bob's device -> 403
+        let alice_revoke_bob = client
+            .delete(format!("{base_url}/v1/devices/{bob_dev_id}"))
+            .bearer_auth(alice_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alice_revoke_bob.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Admin sees all users' devices with scope=all
+        let all_devices: Vec<cx_protocol::DeviceSummary> = client
+            .get(format!("{base_url}/v1/devices?scope=all"))
+            .bearer_auth(admin_at)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(all_devices.len(), 2);
+
+        // Admin revokes Alice's device -> immediately invalidates both access_token and refresh_token
+        let revoke_resp = client
+            .delete(format!("{base_url}/v1/devices/{alice_dev_id}"))
+            .bearer_auth(admin_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let whoami_after = client
+            .get(format!("{base_url}/v1/whoami"))
+            .bearer_auth(alice_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(whoami_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let refresh_after = client
+            .post(format!("{base_url}/v1/auth/cli/refresh"))
+            .json(&CliRefreshTokenRequest {
+                refresh_token: alice_rt.to_string(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Device remains visible with revoked_at populated
+        let all_after: Vec<cx_protocol::DeviceSummary> = client
+            .get(format!("{base_url}/v1/devices?scope=all"))
+            .bearer_auth(admin_at)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let alice_after = all_after.iter().find(|d| d.id == alice_dev_id).unwrap();
+        assert!(alice_after.revoked_at.is_some());
     }
 }

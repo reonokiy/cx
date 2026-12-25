@@ -8,6 +8,7 @@ import {
   Layers,
   LayoutGrid,
   LogOut,
+  Monitor,
   Moon,
   Plus,
   Search,
@@ -373,6 +374,12 @@ export function AppShell({
                     <span>{t("nav.profiles")}</span>
                   </DropdownMenuItem>
                   <DropdownMenuItem
+                    onSelect={() => handleGuardedNavigate("devices")}
+                  >
+                    <Monitor />
+                    <span>{t("nav.devices")}</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
                     onSelect={() => handleGuardedNavigate("tokens")}
                   >
                     <KeySquare />
@@ -462,6 +469,9 @@ export function AppShell({
                 <>
                   <TabsTrigger value="profiles" className="px-2.5">
                     {t("nav.profiles")}
+                  </TabsTrigger>
+                  <TabsTrigger value="devices" className="px-2.5">
+                    {t("nav.devices")}
                   </TabsTrigger>
                   <TabsTrigger value="tokens" className="px-2.5">
                     {t("nav.tokens")}

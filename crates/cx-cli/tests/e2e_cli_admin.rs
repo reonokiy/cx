@@ -1415,7 +1415,7 @@ async fn e2e_cli_admin_full_control_plane_parity() {
         .expect("bootstrap admin token should exist");
     let rt_initial = "cx_rt_e2e_initial_refresh_token_0001";
     store
-        .insert_refresh_token(&admin_principal.user.id, "oidc-cli-login", rt_initial, None)
+        .insert_refresh_token(&admin_principal.user.id, "oidc-cli-login", rt_initial, None, None)
         .await
         .unwrap();
     let xdg_refresh = tmp.path().join("xdg-refresh");

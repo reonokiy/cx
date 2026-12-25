@@ -48,14 +48,48 @@ function consumeOidcErrorFromUrl(): string | null {
   return code
 }
 
+const SESSION_CACHE_KEY = "cx_console_session_cache_v1"
+
+function readCachedSession(): AuthSession | null {
+  if (typeof window === "undefined") return null
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as AuthSession
+    if (!parsed?.context || typeof parsed.context.email !== "string") {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function writeCachedSession(session: AuthSession | null) {
+  if (typeof window === "undefined") return
+  try {
+    if (session) {
+      window.sessionStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(session))
+    } else {
+      window.sessionStorage.removeItem(SESSION_CACHE_KEY)
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
-  const [session, setSession] = useState<AuthSession | null>(null)
+  const [session, setSession] = useState<AuthSession | null>(() =>
+    readCachedSession()
+  )
   const [authConfig, setAuthConfig] = useState<ConsoleAuthConfig>({
     oidc_enabled: false,
     session_active: false,
   })
-  const [isRestoring, setIsRestoring] = useState<boolean>(true)
+  const [isRestoring, setIsRestoring] = useState<boolean>(
+    () => readCachedSession() === null
+  )
   const [sessionExpired, setSessionExpired] = useState(false)
   const [oidcErrorCode] = useState<string | null>(() =>
     consumeOidcErrorFromUrl()
@@ -67,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (sessionSeqRef.current !== seq) return
       sessionSeqRef.current += 1
       queryClient.clear()
+      writeCachedSession(null)
       setSessionExpired(true)
       setSession(null)
     },
@@ -76,14 +111,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loadSession = useCallback(
     async (signal?: AbortSignal): Promise<AuthSession> => {
       const client = createApiClient()
-      const context = await client.getConsoleContext(signal)
-      let user: UserSummary | null = null
-      try {
-        user = await client.getWhoAmI(signal)
-      } catch {
-        user = null
+      const [contextRes, userRes] = await Promise.allSettled([
+        client.getConsoleContext(signal),
+        client.getWhoAmI(signal),
+      ])
+      if (contextRes.status === "rejected") {
+        throw contextRes.reason
       }
-      return { context, user }
+      const user = userRes.status === "fulfilled" ? userRes.value : null
+      return { context: contextRes.value, user }
     },
     []
   )
@@ -93,21 +129,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let cancelled = false
 
     async function bootstrap() {
-      const cfg = await fetchConsoleAuthConfig(controller.signal)
-      if (!cancelled) setAuthConfig(cfg)
+      const client = createApiClient()
+      const [cfgRes, ctxRes, userRes] = await Promise.allSettled([
+        fetchConsoleAuthConfig(controller.signal),
+        client.getConsoleContext(controller.signal),
+        client.getWhoAmI(controller.signal),
+      ])
+      if (cancelled) return
 
-      if (cfg.session_active) {
-        try {
-          const active = await loadSession(controller.signal)
-          if (!cancelled) {
-            sessionSeqRef.current += 1
-            setSession(active)
-            setSessionExpired(false)
-          }
-        } catch {
-          if (!cancelled) {
-            setSessionExpired(true)
-          }
+      const cfg: ConsoleAuthConfig =
+        cfgRes.status === "fulfilled"
+          ? cfgRes.value
+          : { oidc_enabled: false, session_active: false }
+      setAuthConfig(cfg)
+
+      if (ctxRes.status === "fulfilled") {
+        const active: AuthSession = {
+          context: ctxRes.value,
+          user: userRes.status === "fulfilled" ? userRes.value : null,
+        }
+        sessionSeqRef.current += 1
+        writeCachedSession(active)
+        setSession(active)
+        setSessionExpired(false)
+      } else {
+        writeCachedSession(null)
+        setSession(null)
+        if (cfg.session_active) {
+          setSessionExpired(true)
         }
       }
     }
@@ -120,11 +169,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       cancelled = true
       controller.abort()
     }
-  }, [loadSession])
+  }, [])
 
   const signOut = useCallback(async () => {
     sessionSeqRef.current += 1
     queryClient.clear()
+    writeCachedSession(null)
     setSessionExpired(false)
     setSession(null)
     try {
@@ -139,6 +189,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const seq = sessionSeqRef.current
     const next = await loadSession()
     if (sessionSeqRef.current === seq) {
+      writeCachedSession(next)
       setSession(next)
     }
   }, [session, loadSession])

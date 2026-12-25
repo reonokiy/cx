@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LayoutGrid,
   LogOut,
+  Monitor,
   Moon,
   Plug,
   Plus,
@@ -308,6 +309,22 @@ export function CommandMenu({
               <span>{t("nav.settings")}</span>
             </CommandItem>
           )}
+          <CommandItem
+            value="account-devices"
+            keywords={[
+              "device",
+              "devices",
+              "session",
+              "cli",
+              "login",
+              "设备",
+              "登录设备",
+            ]}
+            onSelect={() => go("devices")}
+          >
+            <Monitor />
+            <span>{t("nav.devices")}</span>
+          </CommandItem>
           <CommandItem
             value="settings-tokens"
             keywords={[

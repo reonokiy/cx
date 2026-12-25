@@ -4,57 +4,34 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { AppShell } from "@/components/layout/app-shell"
+import { ProfilesPage } from "@/features/account/profiles-page"
 import { CliAuthPage } from "@/features/auth/cli-auth-page"
 import { LoginPage } from "@/features/auth/login-page"
+import { DevicesPage } from "@/features/devices/devices-page"
+import { ScopedTokensTab as ScopedTokensPage } from "@/features/keys/scoped-tokens-tab"
+import { VirtualKeysTab as VirtualKeysPage } from "@/features/keys/virtual-keys-tab"
+import { McpPage } from "@/features/mcp/mcp-page"
+import { PlatformsPage } from "@/features/platforms/platforms-page"
+import { SettingsPage } from "@/features/settings/settings-page"
 import {
   isAccountRoute,
   useCliAuthRoute,
   useHashRoute,
 } from "@/hooks/use-hash-route"
 import { AuthProvider, useAuth } from "@/lib/auth"
-import { I18nProvider, useI18n } from "@/lib/i18n"
+import { I18nProvider } from "@/lib/i18n"
 import { ProfileProvider } from "@/lib/profile-context"
 import { ThemeProvider } from "@/lib/theme"
 import { UnsavedChangesProvider } from "@/lib/unsaved-changes"
 
-const ProfilesPage = lazy(() =>
-  import("@/features/account/profiles-page").then((m) => ({
-    default: m.ProfilesPage,
-  }))
-)
-const ScopedTokensPage = lazy(() =>
-  import("@/features/keys/scoped-tokens-tab").then((m) => ({
-    default: m.ScopedTokensTab,
-  }))
-)
 const OverviewPage = lazy(() =>
   import("@/features/overview/overview-page").then((m) => ({
     default: m.OverviewPage,
   }))
 )
-const PlatformsPage = lazy(() =>
-  import("@/features/platforms/platforms-page").then((m) => ({
-    default: m.PlatformsPage,
-  }))
-)
-const McpPage = lazy(() =>
-  import("@/features/mcp/mcp-page").then((m) => ({
-    default: m.McpPage,
-  }))
-)
-const VirtualKeysPage = lazy(() =>
-  import("@/features/keys/virtual-keys-tab").then((m) => ({
-    default: m.VirtualKeysTab,
-  }))
-)
 const AuditPage = lazy(() =>
   import("@/features/audit/audit-page").then((m) => ({
     default: m.AuditPage,
-  }))
-)
-const SettingsPage = lazy(() =>
-  import("@/features/settings/settings-page").then((m) => ({
-    default: m.SettingsPage,
   }))
 )
 
@@ -87,17 +64,30 @@ function PageFallback() {
 function AuthenticatedApp() {
   const { session, isRestoring } = useAuth()
   const { route, params, navigate, replaceParams } = useHashRoute()
-  const { t } = useI18n()
 
   if (isRestoring) {
     return (
-      <div className="flex min-h-svh items-center justify-center bg-background">
-        <div className="flex flex-col items-center gap-3">
-          <Skeleton className="size-10 rounded-xl" />
-          <p className="text-xs text-muted-foreground">
-            {t("app.restoringSession")}
-          </p>
-        </div>
+      <div className="flex min-h-svh flex-col bg-background">
+        <header className="sticky top-0 z-20 border-b bg-background/95">
+          <div className="mx-auto flex h-14 w-full max-w-7xl items-center justify-between gap-2 px-4 sm:px-6">
+            <div className="flex items-center gap-2.5">
+              <Skeleton className="size-6 rounded-md" />
+              <Skeleton className="h-4 w-28" />
+            </div>
+            <div className="flex items-center gap-2">
+              <Skeleton className="h-7 w-16 rounded-md" />
+              <Skeleton className="size-7 rounded-full" />
+            </div>
+          </div>
+          <div className="mx-auto flex w-full max-w-7xl items-center gap-3 px-4 pb-2 sm:px-6">
+            <Skeleton className="h-6 w-14" />
+            <Skeleton className="h-6 w-16" />
+            <Skeleton className="h-6 w-16" />
+          </div>
+        </header>
+        <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 p-4 sm:p-6">
+          <PageFallback />
+        </main>
       </div>
     )
   }
@@ -122,6 +112,7 @@ function AuthenticatedApp() {
               }
             />
           )}
+          {route === "devices" && <DevicesPage />}
           {route === "tokens" && <ScopedTokensPage />}
           {route === "overview" && <OverviewPage onNavigate={navigate} />}
           {route === "platforms" && (
