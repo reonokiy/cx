@@ -39,7 +39,56 @@ methods = ["GET", "HEAD"]
 hosts = ["{{host}}"]
 paths = ["/scp-core/api/**"]
 
-# Preset `full`: 允许全部 SCP REST API 操作（含开关机、快照、防火墙、rDNS 与重装等）
+# Preset `standard`: 日常运维权限（允许查询、开关机、创建快照、防火墙/rDNS/Failover IP、挂载 ISO 与任务管理；
+# 明确拒绝格式化磁盘、重装系统、快照回滚/删除、删除网卡、开启救援系统、修改磁盘驱动、删除账号级镜像/ISO/策略/SSH Key 等高危破坏性操作）
+[[presets.standard]]
+effect = "allow"
+methods = ["*"]
+hosts = ["{{host}}"]
+paths = ["/scp-core/api/**"]
+
+[[presets.standard]]
+effect = "deny"
+methods = ["POST"]
+hosts = ["{{host}}"]
+paths = [
+    "/scp-core/api/v1/servers/*/disks/*:format",
+    "/scp-core/api/v1/servers/*/image",
+    "/scp-core/api/v1/servers/*/user-image",
+    "/scp-core/api/v1/servers/*/snapshots/*/revert",
+    "/scp-core/api/v1/servers/*/rescuesystem",
+]
+
+[[presets.standard]]
+effect = "deny"
+methods = ["PATCH"]
+hosts = ["{{host}}"]
+paths = [
+    "/scp-core/api/v1/servers/*/disks",
+]
+
+[[presets.standard]]
+effect = "deny"
+methods = ["DELETE"]
+hosts = ["{{host}}"]
+paths = [
+    "/scp-core/api/v1/servers/*/snapshots/*",
+    "/scp-core/api/v1/servers/*/interfaces/*",
+    "/scp-core/api/v1/users/*/images/*",
+    "/scp-core/api/v1/users/*/isos/*",
+    "/scp-core/api/v1/users/*/firewall-policies/*",
+    "/scp-core/api/v1/users/*/ssh-keys/*",
+]
+
+[[presets.standard]]
+effect = "deny"
+methods = ["PUT"]
+hosts = ["{{host}}"]
+paths = [
+    "/scp-core/api/v1/users/*",
+]
+
+# Preset `full`: 允许全部 SCP REST API 操作（含格式化磁盘、重装系统、快照回滚/删除等全部高危操作）
 [[presets.full]]
 effect = "allow"
 methods = ["*"]

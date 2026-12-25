@@ -5373,6 +5373,7 @@ secret = "token"
         // Static `client_id = "scp"` means only `refresh_token` is required as a secret slot.
         assert_eq!(entry.secret_fields, vec!["refresh_token".to_string()]);
         assert!(entry.presets.contains_key("readonly"));
+        assert!(entry.presets.contains_key("standard"));
         assert!(entry.presets.contains_key("full"));
 
         let make_profile = |preset: &str| {
@@ -5407,6 +5408,7 @@ secret = "token"
         };
 
         let ro = make_profile("readonly");
+        let std = make_profile("standard");
         let full = make_profile("full");
         let p = &ro.platforms["netcup-scp"];
         assert_eq!(p.injectors.len(), 1);
@@ -5452,11 +5454,53 @@ secret = "token"
             ),
             crate::policy::PolicyDecision::Deny(_)
         ));
+        // Standard preset: allows daily ops (power/attributes, snapshot create, firewall, rDNS),
+        // but denies destructive ops (disk format, reinstall image, snapshot revert/delete, delete NIC, rescue, delete user resources).
+        let std_pol = &std.platforms["netcup-scp"].policy;
+        for (method, path) in [
+            ("GET", "/scp-core/api/v1/servers"),
+            ("PATCH", "/scp-core/api/v1/servers/800718"),
+            ("POST", "/scp-core/api/v1/servers/800718/snapshots"),
+            ("PUT", "/scp-core/api/v1/servers/800718/interfaces/aa:bb:cc/firewall"),
+            ("POST", "/scp-core/api/v1/rdns/ipv4"),
+            ("POST", "/scp-core/api/v1/servers/800718/iso"),
+            ("PUT", "/scp-core/api/v1/tasks/uuid-1:cancel"),
+        ] {
+            assert_eq!(
+                std_pol.evaluate(method, "www.servercontrolpanel.de", path),
+                crate::policy::PolicyDecision::Allow,
+                "standard should allow {method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/scp-core/api/v1/servers/800718/disks/vda:format"),
+            ("PATCH", "/scp-core/api/v1/servers/800718/disks"),
+            ("POST", "/scp-core/api/v1/servers/800718/image"),
+            ("POST", "/scp-core/api/v1/servers/800718/user-image"),
+            ("POST", "/scp-core/api/v1/servers/800718/snapshots/snap1/revert"),
+            ("DELETE", "/scp-core/api/v1/servers/800718/snapshots/snap1"),
+            ("DELETE", "/scp-core/api/v1/servers/800718/interfaces/aa:bb:cc"),
+            ("POST", "/scp-core/api/v1/servers/800718/rescuesystem"),
+            ("DELETE", "/scp-core/api/v1/users/123/images/img1"),
+            ("DELETE", "/scp-core/api/v1/users/123/isos/iso1"),
+            ("DELETE", "/scp-core/api/v1/users/123/firewall-policies/1"),
+            ("DELETE", "/scp-core/api/v1/users/123/ssh-keys/1"),
+            ("PUT", "/scp-core/api/v1/users/123"),
+        ] {
+            assert!(
+                matches!(
+                    std_pol.evaluate(method, "www.servercontrolpanel.de", path),
+                    crate::policy::PolicyDecision::Deny(_)
+                ),
+                "standard should deny {method} {path}"
+            );
+        }
+
         assert_eq!(
             full.platforms["netcup-scp"].policy.evaluate(
                 "POST",
                 "www.servercontrolpanel.de",
-                "/scp-core/api/v1/servers/1/restart"
+                "/scp-core/api/v1/servers/800718/disks/vda:format"
             ),
             crate::policy::PolicyDecision::Allow
         );
