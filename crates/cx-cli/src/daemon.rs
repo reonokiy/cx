@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::cli::ShellArg;
 use crate::client_env::{
     FlockGuard, sync_client_files, verify_private_owned_dir, write_client_shims,
-    write_daemon_mcpx_shim, write_private_file_atomic,
+    write_daemon_mcpx_shim, write_private_file_atomic, write_python_sitecustomize,
 };
 use crate::commands::{
     ClientCredentials, format_table, format_unix_ts, send_authed_control_request,
@@ -525,6 +525,9 @@ pub async fn start_daemon_proxy_with_creds(
     let ca_extra_path = dir.join("ca-extra.pem");
     write_private_file_atomic(&ca_bundle_path, ca.build_merged_system_ca_bundle().as_bytes())?;
     write_private_file_atomic(&ca_extra_path, ca.ca_pem().as_bytes())?;
+    if let Err(e) = write_python_sitecustomize(&dir.join("python")) {
+        warn!(error = %e, "failed to write runtime Python sitecustomize hook");
+    }
 
     if let Err(e) = sync_client_files(&session.client.files) {
         warn!(error = %e, "failed to sync client credential files");
@@ -1396,6 +1399,9 @@ pub async fn ensure_daemon_running(
         }
         write_daemon_mcpx_shim(&bin_dir)?;
         existing.shim_bin_dir = Some(bin_dir);
+        if let Err(e) = write_python_sitecustomize(&dir.join("python")) {
+            warn!(error = %e, "failed to refresh runtime Python sitecustomize hook");
+        }
         return Ok((existing, health, false));
     }
 
@@ -1715,6 +1721,15 @@ pub fn render_activate_script(
     if let Some(ref shim_dir) = shim_dir_str {
         kv_exports.push(("CX_ACTIVE_SHIM_DIR".to_string(), shim_dir.clone()));
     }
+    let python_dir_str = state
+        .ca_bundle_path
+        .parent()
+        .map(|d| d.join("python"))
+        .filter(|d| d.join("sitecustomize.py").is_file())
+        .map(|d| d.display().to_string());
+    if let Some(ref py_dir) = python_dir_str {
+        kv_exports.push(("CX_ACTIVE_PYTHONPATH_DIR".to_string(), py_dir.clone()));
+    }
     for (k, v) in &state.client.env_inject {
         if is_valid_shell_var_name(k) {
             kv_exports.push((k.clone(), v.clone()));
@@ -1779,6 +1794,7 @@ pub fn render_activate_script(
             &kv_exports,
             &no_proxy_prefix,
             shim_dir_str.as_deref(),
+            python_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
             &unset_vars,
@@ -1787,6 +1803,7 @@ pub fn render_activate_script(
             &kv_exports,
             &no_proxy_prefix,
             shim_dir_str.as_deref(),
+            python_dir_str.as_deref(),
             &git_pairs,
             &managed_vars,
             &unset_vars,
@@ -1799,6 +1816,7 @@ fn render_posix_activate(
     kv_exports: &[(String, String)],
     no_proxy_prefix: &str,
     shim_bin_dir: Option<&str>,
+    python_site_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
     unset_vars: &[String],
@@ -1856,6 +1874,14 @@ fn render_posix_activate(
             out,
             "export PATH={}\"${{PATH:+:$PATH}}\"",
             shell_single_quote(shim_dir)
+        )
+        .unwrap();
+    }
+    if let Some(py_dir) = python_site_dir {
+        writeln!(
+            out,
+            "export PYTHONPATH={}\"${{PYTHONPATH:+:$PYTHONPATH}}\"",
+            shell_single_quote(py_dir)
         )
         .unwrap();
     }
@@ -1928,6 +1954,47 @@ fn render_posix_activate(
         writeln!(out, "    unset _cx_p_rem _cx_p_new _cx_p_one").unwrap();
         writeln!(out, "  fi").unwrap();
     }
+    if python_site_dir.is_some() {
+        writeln!(
+            out,
+            "  if [ -n \"${{CX_ACTIVE_PYTHONPATH_DIR:-}}\" ]; then"
+        )
+        .unwrap();
+        writeln!(out, "    _cx_py_rem=\"${{PYTHONPATH:-}}\"").unwrap();
+        writeln!(out, "    _cx_py_new=\"\"").unwrap();
+        writeln!(out, "    while [ -n \"$_cx_py_rem\" ]; do").unwrap();
+        writeln!(out, "      case \"$_cx_py_rem\" in").unwrap();
+        writeln!(
+            out,
+            "        *:*) _cx_py_one=\"${{_cx_py_rem%%:*}}\"; _cx_py_rem=\"${{_cx_py_rem#*:}}\" ;;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        *) _cx_py_one=\"$_cx_py_rem\"; _cx_py_rem=\"\" ;;"
+        )
+        .unwrap();
+        writeln!(out, "      esac").unwrap();
+        writeln!(
+            out,
+            "      if [ -n \"$_cx_py_one\" ] && [ \"$_cx_py_one\" != \"$CX_ACTIVE_PYTHONPATH_DIR\" ]; then"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        _cx_py_new=\"${{_cx_py_new:+$_cx_py_new:}}$_cx_py_one\""
+        )
+        .unwrap();
+        writeln!(out, "      fi").unwrap();
+        writeln!(out, "    done").unwrap();
+        writeln!(
+            out,
+            "    if [ -n \"$_cx_py_new\" ]; then export PYTHONPATH=\"$_cx_py_new\"; else unset PYTHONPATH; fi"
+        )
+        .unwrap();
+        writeln!(out, "    unset _cx_py_rem _cx_py_new _cx_py_one").unwrap();
+        writeln!(out, "  fi").unwrap();
+    }
     if !git_pairs.is_empty() {
         writeln!(out, "  _cx_i=\"${{_cx_git_base:-0}}\"").unwrap();
         writeln!(
@@ -1962,6 +2029,7 @@ fn render_fish_activate(
     kv_exports: &[(String, String)],
     no_proxy_prefix: &str,
     shim_bin_dir: Option<&str>,
+    python_site_dir: Option<&str>,
     git_pairs: &[(String, String)],
     managed_vars: &[String],
     unset_vars: &[String],
@@ -2001,6 +2069,14 @@ fn render_fish_activate(
     if let Some(shim_dir) = shim_bin_dir {
         writeln!(out, "set -gx PATH {} $PATH", fish_quote(shim_dir)).unwrap();
     }
+    if let Some(py_dir) = python_site_dir {
+        let q_py = fish_quote(py_dir);
+        writeln!(
+            out,
+            "if set -q PYTHONPATH; and test -n \"$PYTHONPATH\"; set -gx PYTHONPATH {q_py}\":$PYTHONPATH\"; else; set -gx PYTHONPATH {q_py}; end"
+        )
+        .unwrap();
+    }
 
     if !git_pairs.is_empty() {
         writeln!(out, "set -g _cx_git_base 0").unwrap();
@@ -2031,6 +2107,13 @@ fn render_fish_activate(
         writeln!(
             out,
             "  if set -q CX_ACTIVE_SHIM_DIR; set -gx PATH (string match -v -- \"$CX_ACTIVE_SHIM_DIR\" $PATH); end"
+        )
+        .unwrap();
+    }
+    if python_site_dir.is_some() {
+        writeln!(
+            out,
+            "  if set -q CX_ACTIVE_PYTHONPATH_DIR; set -l _cx_py_rest (string split : -- \"$PYTHONPATH\" | string match -v -- \"$CX_ACTIVE_PYTHONPATH_DIR\" | string match -r '.+'); if test (count $_cx_py_rest) -gt 0; set -gx PYTHONPATH (string join : $_cx_py_rest); else; set -e PYTHONPATH; end; end"
         )
         .unwrap();
     }

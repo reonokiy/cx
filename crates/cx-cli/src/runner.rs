@@ -16,7 +16,9 @@ use tokio::net::lookup_host;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::client_env::{ScopedClientFilesGuard, strip_dir_from_path, write_client_shims};
+use crate::client_env::{
+    ScopedClientFilesGuard, strip_dir_from_path, write_client_shims, write_python_sitecustomize,
+};
 use crate::netns::{create_bootstrap_socketpair, diagnose_netns, recv_tun_fd, send_ready_ack};
 use crate::netstack::{LinuxTunIo, run_netstack};
 use crate::proxy_fallback::LocalFallbackProxy;
@@ -148,6 +150,9 @@ pub async fn execute_command_with_options(
     let runtime_dir = TempRuntimeDir::create()?;
     let merged_ca_path = runtime_dir.write_private("ca-bundle.pem", &ca.build_merged_system_ca_bundle())?;
     let extra_ca_path = runtime_dir.write_private("ca-extra.pem", ca.ca_pem())?;
+    if let Err(e) = write_python_sitecustomize(&runtime_dir.dir.join("python")) {
+        warn!(error = %e, "failed to write runtime Python sitecustomize hook");
+    }
 
     let router = Arc::new(TrafficRouter {
         policy: session.routing.clone(),
@@ -443,6 +448,16 @@ where
     {
         env.insert("PATH".into(), strip_dir_from_path(&path_val, &old_shim_dir));
     }
+    if let Some(old_py_dir) = env.remove("CX_ACTIVE_PYTHONPATH_DIR")
+        && let Some(py_val) = env.get("PYTHONPATH").cloned()
+    {
+        let stripped = strip_dir_from_path(&py_val, &old_py_dir);
+        if stripped.is_empty() {
+            env.remove("PYTHONPATH");
+        } else {
+            env.insert("PYTHONPATH".into(), stripped);
+        }
+    }
 
     // If invoked from inside a `cx activate` shell, clear its host-loopback proxy variables
     // (unreachable inside NetNS) and rewind appended GIT_CONFIG_* entries before injecting ours.
@@ -550,6 +565,19 @@ where
             _ => dir_str,
         };
         env.insert("PATH".into(), updated);
+    }
+
+    if let Some(py_dir) = merged_ca_path
+        .parent()
+        .map(|p| p.join("python"))
+        .filter(|d| d.join("sitecustomize.py").is_file())
+    {
+        let dir_str = py_dir.display().to_string();
+        let updated = match env.get("PYTHONPATH").map(String::as_str) {
+            Some(p) if !p.is_empty() => format!("{dir_str}:{p}"),
+            _ => dir_str,
+        };
+        env.insert("PYTHONPATH".into(), updated);
     }
 
     // Declarative git HTTPS rewrite + host-indexed virtual credential helper via GIT_CONFIG_COUNT
